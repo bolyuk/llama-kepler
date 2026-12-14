@@ -1,0 +1,96 @@
+From 27d371a319bb653d5f9f1fb1701b3ccb2c0f36d9 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Mon, 14 Dec 2026 22:35:42 +0000
+Subject: [PATCH 1/2] ggml-cuda: typed SGEMMs on Kepler (cc < 5.0),
+ cublasGemm*Ex is unsupported there
+
+Force F32 compute in the cuBLAS path and use cublasSgemmStridedBatched / cublasSgemmBatched
+instead of the *Ex variants, which fail with CUBLAS_STATUS_ARCH_MISMATCH on cc < 5.0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/mm.cu | 40 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index d1818eb..25e63ce 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -78,6 +78,11 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
+     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
+ };
+ 
++// Kepler (NVIDIA cc < 5.0): cuBLAS has no cublasGemm*Ex there (CUBLAS_STATUS_ARCH_MISMATCH), only the typed GEMMs
++static bool ggml_cuda_cublas_ex_available(const int cc) {
++    return !GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= 500;
++}
++
+ // the output type of the cuBLAS GEMM for a compute type: F32 or the compute type (the BF16 GEMM writes a BF16 dst directly)
+ static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, const ggml_type type_dst, const int cc) {
+     switch (compute_type) {
+@@ -249,6 +254,21 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+ 
+         // there is no broadcast and src0, src1 are contiguous across dims 2, 3
+         // use cublasGemmStridedBatchedEx
++        bool done = false;
++        if constexpr (compute_type == GGML_TYPE_F32) {
++            if (!ggml_cuda_cublas_ex_available(ggml_cuda_info().devices[ctx.device].cc)) {
++                GGML_ASSERT(dst->type == GGML_TYPE_F32);
++                CUBLAS_CHECK(
++                cublasSgemmStridedBatched(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
++                        ne01, ne11, ne10,
++                        (const float *) alpha, (const float *) src0_ptr, s01, sma,
++                                               (const float *) src1_ptr, s11, smb,
++                        (const float *) beta,  (float       *)  dst_ptr, ldc, ne1*ldc,
++                        ne12*ne13));
++                done = true;
++            }
++        }
++        if (!done) {
+         CUBLAS_CHECK(
+         cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                 ne01, ne11, ne10,
+@@ -258,6 +278,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+                 ne12*ne13,
+                 cu_compute_type,
+                 CUBLAS_GEMM_DEFAULT_TENSOR_OP));
++        }
+     } else {
+         // use cublasGemmBatchedEx
+         const int64_t ne23 = ne12*ne13;
+@@ -287,6 +308,21 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+ 
+         CUDA_CHECK(cudaGetLastError());
+ 
++        bool done = false;
++        if constexpr (compute_type == GGML_TYPE_F32) {
++            if (!ggml_cuda_cublas_ex_available(ggml_cuda_info().devices[ctx.device].cc)) {
++                GGML_ASSERT(dst->type == GGML_TYPE_F32);
++                CUBLAS_CHECK(
++                cublasSgemmBatched(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
++                        ne01, ne11, ne10,
++                        (const float *) alpha, (const float **) (ptrs_src.get() + 0*ne23), s01,
++                                               (const float **) (ptrs_src.get() + 1*ne23), s11,
++                        (const float *) beta,  (      float **) (ptrs_dst.get() + 0*ne23), ldc,
++                        ne23));
++                done = true;
++            }
++        }
++        if (!done)
+         CUBLAS_CHECK(
+         cublasGemmBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                 ne01, ne11, ne10,
+@@ -377,6 +413,10 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+         }
+     }
+ 
++    if (!ggml_cuda_cublas_ex_available(cc)) {
++        compute_type = GGML_TYPE_F32; // only the typed SGEMMs work on Kepler
++    }
++
+     // if the GEMM writes another type than dst, it writes a temporary tensor that is then converted into dst;
+     // the temporary tensor takes this function again so that the F32 GEMM below is chunked for it as well
+     const ggml_type type_cublas = ggml_cuda_cublas_preferred_type(compute_type, dst->type, cc);
+-- 
+2.34.1
+

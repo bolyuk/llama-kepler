@@ -1,0 +1,60 @@
+From c877f80ce8a81b8a7441d4c92c42860559080626 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Mon, 14 Dec 2026 22:35:42 +0000
+Subject: [PATCH 2/2] test-export-graph-ops: EXPORT_TG_ONLY / EXPORT_COUNT env
+ for per-token op profiles (bench tooling)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/test-export-graph-ops.cpp | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/tests/test-export-graph-ops.cpp b/tests/test-export-graph-ops.cpp
+index 46ded13..f5ff92d 100644
+--- a/tests/test-export-graph-ops.cpp
++++ b/tests/test-export-graph-ops.cpp
+@@ -1,3 +1,5 @@
++#include <map>
++#include <cstring>
+ #include "arg.h"
+ #include "common.h"
+ #include "log.h"
+@@ -87,6 +89,7 @@ struct test_object {
+     }
+ };
+ 
++static std::map<test_object, int> g_counts;
+ static void extract_graph_ops(ggml_cgraph * cgraph, const char * label, std::set<test_object> & tests) {
+     int n_nodes = ggml_graph_n_nodes(cgraph);
+     int n_skipped = 0;
+@@ -118,6 +121,7 @@ static void extract_graph_ops(ggml_cgraph * cgraph, const char * label, std::set
+ 
+         test.name = node->name;
+         tests.insert(test);
++        if (getenv("EXPORT_COUNT") && strcmp(label, "tg") == 0) { g_counts[test]++; }
+     }
+ 
+     int n_new = (int) tests.size() - n_before;
+@@ -204,7 +208,7 @@ int main(int argc, char ** argv) {
+         LOG_ERR("failed to reserve prompt processing graph\n");
+         return 1;
+     }
+-    extract_graph_ops(gf_pp, "pp", tests);
++    if (!getenv("EXPORT_TG_ONLY")) { extract_graph_ops(gf_pp, "pp", tests); }
+ 
+     auto * gf_tg = llama_graph_reserve(ctx, n_seqs, n_seqs, n_seqs);
+     if (!gf_tg) {
+@@ -225,6 +229,10 @@ int main(int argc, char ** argv) {
+     for (const auto& test : tests) {
+         test.serialize(f);
+     }
++    if (getenv("EXPORT_COUNT")) {
++        std::ofstream fc(params.out_file + ".counts");
++        for (const auto & test : tests) { fc << g_counts[test] << ' '; test.serialize(fc); }
++    }
+ 
+     return 0;
+ }
+-- 
+2.34.1
+
