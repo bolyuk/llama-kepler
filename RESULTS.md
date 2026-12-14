@@ -23,3 +23,17 @@ MUL_MAT 71.2 ms of 78.6 ms per token (90.6%); lm_head (q6_K 4096×248320) 9.7 ms
 | 2048 × 512 | – | 45 | 48 (launch-bound) |
 | 4096 × 248320 | – | 132 | 179 |
 v2: nibble → float via one `__byte_perm` (0.5 + q/256, offset removed with Σx), branch-free 6-bit scales, magic u8→float.
+
+## Patch 0003: Kepler q4_K GEMV in llama.cpp (ECC off), tg128 t/s, `GGML_CUDA_KEPLER_GEMV=0/1`
+| model (Q4_K_M) | mmvq | kepler-gemv | gain |
+|---|---|---|---|
+| Qwen3.5-4B | 21.9 | 30.5 | +39% |
+| Qwen3.5-9B | 13.4 | 19.9 | +48% |
+| gemma-4-12B | 8.7 | 16.8 | +94% |
+Only q4_K tensors so far (q5_K/q6_K/q8_0 still on mmvq).
+
+Quality, Qwen3.5-9B, llama-perplexity `-c 256 -ub 1 --chunks 6` (every token through the GEMV path), base = mmvq:
+mean KLD 0.00045, 99.9% KLD 0.0098, same top-1 99.5%, PPL ratio 1.0006 ± 0.0012.
+(Greedy text diverges after a few tokens: near-tie flips between q8_1-quantized x in mmvq and exact F32 x here.)
+`test-backend-ops -o MUL_MAT -p type_a=q4_K`: all n=1 cases OK; run aborts later on a pre-existing Kepler gap
+(no nc-converter for K-quants in the cuBLAS path, mm.cu `convert_func != nullptr`), see TODO.
