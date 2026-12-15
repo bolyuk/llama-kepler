@@ -1,0 +1,34 @@
+From 314ceb3caae392b8914a794b7279c328b593ab7b Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 04:14:26 +0000
+Subject: [PATCH 19/20] CUDA: Kepler q8_0 GEMV: size heuristic from the device
+ SM count (K80 dies have 13 SMX)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index fba4515..05f4062 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -781,12 +781,12 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+             kepler_gemv_iq4_xs<R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
+         } break;
+         case GGML_TYPE_Q8_0: {
+-            // R rows (chunks) per warp: fewer for small matrices, so that ~2 waves of warps still fill 15 SMX
+-            // (q8_0 [8192 x 256] with R = 2 has only 128 warps)
++            // R rows (chunks) per warp: fewer for small matrices, so that ~2 waves of warps still fill the SMs
++            // (q8_0 [8192 x 256] with R = 2 has only 128 warps). Tuned on a K40 (15 SMX); a K80 die has 13.
+             constexpr int NW = 8, MINB = 2;
+             const bool narrow = a.nb % 64 != 0;
+             const int units   = narrow ? a.nrows / (64 / a.nb) : a.nrows;
+-            const int warps   = 2 * 15 * 16 / max(channels, 1);
++            const int warps   = 2 * ggml_cuda_info().devices[ctx.device].nsm * 16 / max(channels, 1);
+             static const int r_env = getenv("KG_Q8_R") ? atoi(getenv("KG_Q8_R")) : 0; // tuning override
+             // R = 4 was never faster than R = 2 (more blocks = smaller last wave; 2 blocks/SMX by shared memory)
+             const int R       = r_env ? r_env : units >= 2*warps ? 2 : 1;
+-- 
+2.34.1
+

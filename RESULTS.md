@@ -37,7 +37,7 @@ mean KLD 0.00045, 99.9% KLD 0.0098, same top-1 99.5%, PPL ratio 1.0006 ± 0.0012
 (Greedy text diverges after a few tokens: near-tie flips between q8_1-quantized x in mmvq and exact F32 x here.)
 (The abort on the missing nc converter for K-quants in the cuBLAS path is fixed in 0005: gather + contiguous convert.)
 
-## Current state (patches 0001-0018), tg128 / pp512 t/s, K40c ECC off, app clocks 875 MHz
+## Current state (patches 0001-0020), tg128 / pp512 t/s, K40c ECC off, app clocks 875 MHz
 | model (Q4_K_M) | baseline tg | now tg | now tg, `GGML_CUDA_GRAPHS_PRE_VOLTA=1` | pp512 |
 |---|---|---|---|---|
 | Qwen3.5-4B | 21.8 | 36.6 | **37.6** (+72%) | 275 (unchanged) |
@@ -139,3 +139,15 @@ MTP (`--spec-type draft-mtp`) runs on Kepler: mechanics OK on the slice (its acc
 since the MTP head gets the wrong hidden state). Per-pass cost vs 1 token: 2 tokens 1.2-1.35x, 3 tokens 1.45x,
 4 tokens 1.8x (experts scale with tokens, lm_head runs per draft). Estimate for the full model at ~75% acceptance:
 +20-30% tg; needs the rig to measure.
+
+### Patches 0019-0020
+- 0019 q8_0 GEMV: the R=2 vs R=4 choice is derived from the device SM count instead of K40c constants
+  (a K80 die has 13 SMX, not 15), so the wave math holds on both cards.
+- 0020 q6_K GEMV for 2-4 columns: lm_head is q6_K and runs once per MTP draft token. x for all columns stays in
+  registers and each weight block is dequantized once. [4096 x 14336]:
+| cols | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| mmvq (stock) | - | 635 | 897 | 1174 |
+| 0020, us | 349 | **505** | **614** | **745** |
+  Tuning: R=4 rows/warp, 4 warps, minBlocks 2. R=8 hits the 255-register cap (and spills at 4 cols): 539/632/806.
+  R=2: 638/875/999. All MUL_MAT / MUL_MAT_ID test-backend-ops cases pass.

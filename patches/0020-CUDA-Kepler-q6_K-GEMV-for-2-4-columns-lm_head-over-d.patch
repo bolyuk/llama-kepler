@@ -1,0 +1,152 @@
+From a98c634e154e92608cea159cbcb2fe8c7bcf7efb Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 04:27:49 +0000
+Subject: [PATCH 20/20] CUDA: Kepler q6_K GEMV for 2-4 columns (lm_head over
+ draft tokens)
+
+x for all columns is kept in registers and each weight block is
+dequantized once and reused across columns. K40c, m=4096 k=14336:
+2 cols 505 vs 635 us (mmvq), 3 cols 614 vs 897, 4 cols 745 vs 1174.
+KG_Q6_MAXCOLS overrides the column limit (default 4).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 108 +++++++++++++++++++++++++++++-
+ 1 file changed, 107 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 05f4062..474bfac 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -247,6 +247,97 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q6_K(
+     }
+ }
+ 
++// q6_K with NC = 2..4 columns (plain mul_mat, e.g. lm_head over the draft tokens of speculative decoding): the x
++// loads are coalesced here, so x of every column stays in registers; each row's 16 weights per step are converted once.
++template <int R, bool M2, int NC>
++static __device__ __forceinline__ void kg_q6_step_mc(const char * __restrict__ W, const float * __restrict__ x,
++        const int64_t sx, float (*acc)[NC], const int row0, const int nrows, const int64_t row_stride, const int ib,
++        const int n, const int l) {
++    float4 xv[NC][4];
++    float  sx4[NC][4];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        const float4 * xp = (const float4 *) (x + c*sx + ib*QK_K + 128*n + l);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            xv[c][i]  = __ldg(xp + 8*i);
++            sx4[c][i] = (xv[c][i].x + xv[c][i].y) + (xv[c][i].z + xv[c][i].w);
++        }
++    }
++    const int is = l >> 4;
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++        const int row = min(row0 + r, nrows - 1);
++        const char * b = W + row*row_stride + (int64_t) ib*210;
++        const uint32_t qlo = kg_ldw<M2>(b + 64*n + l);
++        const uint32_t qhi = kg_ldw<M2>(b + 64*n + 32 + l);
++        const uint32_t qh  = kg_ldw<M2>(b + 128 + 32*n + l);
++        const float d = __half2float(__ushort_as_half(__ldg((const unsigned short *) (b + 208))));
++        uint32_t v[4];
++        v[0] = (qlo & 0x0F0F0F0Fu)        | ((qh << 4) & 0x30303030u);
++        v[1] = (qhi & 0x0F0F0F0Fu)        | ((qh << 2) & 0x30303030u);
++        v[2] = ((qlo >> 4) & 0x0F0F0F0Fu) | ( qh       & 0x30303030u);
++        v[3] = ((qhi >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u);
++        float f[4][4];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            f[i][0] = KG_B2F(v[i], 0); f[i][1] = KG_B2F(v[i], 1); f[i][2] = KG_B2F(v[i], 2); f[i][3] = KG_B2F(v[i], 3);
++        }
++        const uint32_t sa = kg_ldw<M2>(b + 192 + 8*n), sb = kg_ldw<M2>(b + 192 + 8*n + 4);
++        const float cs[4] = {(float) (int8_t) (sa >> (8*is)), (float) (int8_t) (sa >> (8*(is+2))),
++                             (float) (int8_t) (sb >> (8*is)), (float) (int8_t) (sb >> (8*(is+2)))};
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            float t = 0.0f;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                float ai = f[i][0]*xv[c][i].x;
++                ai = fmaf(f[i][1], xv[c][i].y, ai); ai = fmaf(f[i][2], xv[c][i].z, ai); ai = fmaf(f[i][3], xv[c][i].w, ai);
++                t = fmaf(cs[i], fmaf(256.f, ai, -160.f*sx4[c][i]), t);
++            }
++            acc[r][c] = fmaf(d, t, acc[r][c]);
++        }
++    }
++}
++
++template <int R, int NW, int MINB, int NC>
++static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q6_K_mc(const kg_args a) {
++    const char * W = a.W; const float * x = a.x; float * y = a.y;
++    const int nrows = a.nrows, nb = a.nb;
++    const int64_t row_stride = a.row_stride;
++    const int lane = threadIdx.x & 31;
++    const int row0 = (blockIdx.x*NW + threadIdx.x/32) * R;
++    if (row0 >= nrows) {
++        return;
++    }
++    const int half16 = lane >> 4, n = (lane >> 3) & 1, l = 4*(lane & 7);
++    float acc[R][NC];
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            acc[r][c] = 0.0f;
++        }
++    }
++    for (int base = 0; base < nb; base += 4) {
++        const int ib = base + 2*half16;
++        if (ib < nb) {
++            kg_q6_step_mc<R, false, NC>(W, x, a.s_x_tok, acc, row0, nrows, row_stride, ib,     n, l);
++            kg_q6_step_mc<R, true,  NC>(W, x, a.s_x_tok, acc, row0, nrows, row_stride, ib + 1, n, l);
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            const float v = warp_reduce_sum(acc[r][c]);
++            if (lane == 0 && row0 + r < nrows) {
++                y[c*a.s_y_tok + row0 + r] = v;
++            }
++        }
++    }
++}
++
+ // q8_0 (34-byte blocks, only 2-byte aligned). A warp reads 64 blocks = 2176 contiguous bytes (17 words per lane,
+ // coalesced), stages them in shared memory and each lane then takes blocks lane and lane+32 (9 words each; the qs of
+ // even blocks are funneled with one PRMT per word). Weights are converted with I2F.S8 (32/clk/SMX on sm_35 = ~420 G/s on
+@@ -699,7 +790,8 @@ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor
+         // q8_0 also takes 2..3 columns (verification batches of speculative decoding), the others one. x is read per
+         // lane-owned block (128 B apart across a warp, uncoalesced): at 4+ columns that traffic through the texture
+         // path is the limit and mmvq is faster ([4096 x 14336]: 2 cols 451 vs 512 us, 3: 713 vs 732, 4: 1233 vs 955)
+-        const int64_t max_cols = src0->type == GGML_TYPE_Q8_0 ? 3 : 1;
++        static const int q6mc_env = getenv("KG_Q6_MAXCOLS") ? atoi(getenv("KG_Q6_MAXCOLS")) : 4; // tuning override
++        const int64_t max_cols = src0->type == GGML_TYPE_Q8_0 ? 3 : src0->type == GGML_TYPE_Q6_K ? q6mc_env : 1;
+         if (src1->ne[1] < 1 || src1->ne[1] > max_cols || src1->ne[2] != 1 || src1->ne[3] != 1 || src0->ne[2] != 1 ||
+                 src0->ne[3] != 1 || !ggml_is_contiguous(dst) || src1->nb[1] % 16 != 0) {
+             return false;
+@@ -772,6 +864,20 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         } break;
+         case GGML_TYPE_Q6_K: {
+             constexpr int R = 4, NW = 4, MINB = 4;
++            const int ncols = dst->op == GGML_OP_MUL_MAT ? (int) src1->ne[1] : 1;
++            if (ncols > 1) {
++                a.s_x_tok = (int64_t) (src1->nb[1] / sizeof(float));
++                a.s_y_tok = (int64_t) (dst->nb[1] / sizeof(float));
++                // R=4/MINB=2 measured best on K40c (R=8 hits the 255-reg cap and spills at 4 cols)
++                constexpr int RM = 4, NWM = 4, MBM = 2;
++                const dim3 gmc(((a.nrows + RM - 1)/RM + NWM - 1) / NWM, 1);
++                switch (ncols) {
++                    case 2:  kepler_gemv_q6_K_mc<RM, NWM, MBM, 2><<<gmc, NWM*32, 0, stream>>>(a); break;
++                    case 3:  kepler_gemv_q6_K_mc<RM, NWM, MBM, 3><<<gmc, NWM*32, 0, stream>>>(a); break;
++                    default: kepler_gemv_q6_K_mc<RM, NWM, MBM, 4><<<gmc, NWM*32, 0, stream>>>(a); break;
++                }
++                break;
++            }
+             const dim3 grid(((a.nrows + R - 1)/R + NW - 1) / NW, channels);
+             kepler_gemv_q6_K<R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
+         } break;
+-- 
+2.34.1
+
