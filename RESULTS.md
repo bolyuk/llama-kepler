@@ -276,6 +276,40 @@ Left: q8r with 2 columns is limited by the uncoalesced x reads (each lane reads 
 7.8 ms per step (catch-up and draft could be one decode; a reduced-vocabulary draft lm_head would save ~2 ms); the
 Celeron spends ~2.6 ms per step on the host.
 
+
+### MTP, part 2: host side, draft side, q8r 2-col (2026-12-15)
+Same run as above (hash-table prompt, 256 tokens, 1 draft, `-ts 48/52 -c 1024`). Per step (`LD_PRELOAD` timer,
+`CUDA_LAUNCH_BLOCKING=1`): target verification 40.3 ms, draft catch-up 2.8 + draft 5.0 ms, host 3 x 0.87 ms; 1.80
+tokens per step. Qwen4 here has no partial-rollback cost: `common_context_can_seq_rm` is FULL, so no target checkpoints
+are taken or restored (no `llama_state_seq_*` calls at all).
+- **`-bs` (backend sampling of the target): 37.1 -> 38.1 t/s**, identical output. The host gaps drop from 0.87 to 0.17
+  ms: without it every step copies 2 rows of 248k logits off the K40c (x4 slot) and the Celeron samples them. Draft
+  sampling is already on the backend by default (`--no-spec-draft-backend-sampling`: 36.6). **Use `-bs` with MTP.**
+- Negative: one draft decode per step instead of catch-up + draft (process() keeps the verification tokens and their
+  h rows, draft() decodes the accepted ones in front of id_last; rejected tokens never decoded). Blocking-mode time
+  per step -1 ms, but without `-bs` 37.07 -> 36.6 t/s: the eager catch-up runs on the GPU while the host samples the
+  target, the merged decode cannot start before sampling. With `-bs` +0.6 % (38.0 -> 38.25), within noise; not kept.
+- `KG_MTP_VOCAB=N` (patch 0033, off by default): the draft lm_head scores only vocab rows [0, N), the rest -inf. The
+  draft decode goes 4.96 -> 3.11 ms at N = 32768. Acceptance / t/s (with `-bs`):
+
+  | prompt | full | N = 131072 | N = 65536 | N = 32768 |
+  |---|---|---|---|---|
+  | English | 80.4 % / 38.1 | 80.4 % / 38.9 | 76.7 % / 38.5 | 75.5 % / 38.7 |
+  | code | 99.2 % / 42.2 | 99.2 % / 43.0 | 99.2 % / 43.7 | - |
+  | Russian | 74.8 % / 36.6 | 53.0 % / 32.8 | 53.6 % / 33.4 | - |
+
+  The low ids are English/code, Cyrillic sits high: a prefix cut is useless for Russian. A frequency-ranked subset
+  (gathered rows of output.weight + an id map) would keep it; not built.
+- Draft-side kernels (`kprof2.cpp`: kprof tagged per context): the MTP block is all Q5_K (the target layers' hc,
+  attention and shared-expert matrices are q8_0), so none of the q8r fusions apply there; the 8-column eh_proj of the
+  catch-up falls to mmvq (355 us). Not pursued yet.
+- Negative: q8r 2-col kernel with x in registers over 8 rows (`bench/q8r2.cu`). Microbench on the K40c [4096 x 2048]
+  71.8 -> 48.8 us, [2048 x 12288] 139.7 -> 123.0, [2048 x 8192] 94.9 -> 85.5 (K40m: 73.7 -> 57.9, 161 -> 155, 110 ->
+  106). In the model (A/B, event-timed, per device) attn_qkv_gate 135 -> 144 us on the K40c, ssm_out 74 -> 68, attn_q
+  95 -> 105: net zero, MTP 38.0 t/s either way. Not kept; why the microbench does not carry over is open.
+
+**MTP now: 38.1 t/s with `-bs` (plain decoding 35.2, +8 %).**
+
 ### Tried on 2026-12-15 without gain (full Qwen4, K40m + K40c, tg128 t/s unless noted)
 All measured with `llama-bench -p 0 -n 128` on both sides: tg is ~34.1 there vs ~34.8 when a pp512 test runs first
 (same binary, same GPU graph time per device -> host side), so compare within this section only.
