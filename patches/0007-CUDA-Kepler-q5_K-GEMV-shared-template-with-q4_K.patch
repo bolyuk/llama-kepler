@@ -1,0 +1,106 @@
+From c20c532716cd9ea919fe202a3efe130496677ca9 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Mon, 14 Dec 2026 23:29:59 +0000
+Subject: [PATCH 07/12] CUDA: Kepler q5_K GEMV (shared template with q4_K)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 38 ++++++++++++++++++++++---------
+ 1 file changed, 27 insertions(+), 11 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 17ad87b..ea408ae 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -40,8 +40,10 @@ static __device__ __forceinline__ bool kg_channel(const kg_args & a, const char
+     return expert >= 0;
+ }
+ 
+-template <int R, int NW, int MINB>
+-static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q4_K(
++// q4_K and q5_K share the layout (d, dmin, 12 scale bytes); q5_K adds qh[32] before qs: bit 2j / 2j+1 of qh[l] is the
++// 5th bit of weight l of sub-block 2j / 2j+1. It is ORed into the nibble bytes before the PRMT, values 0..31.
++template <bool Q5, int R, int NW, int MINB>
++static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q45_K(
+         const kg_args a) {
+     const char * W; const float * x; float * y;
+     const bool active = kg_channel(a, W, x, y);
+@@ -87,13 +89,16 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q4_K(
+         }
+         const float hsxl = 0.5f*sxl, hsxh = 0.5f*sxh;
+ 
+-        uint4 q[R];
++        uint4 q[R], qhv[R];
+         uint32_t dm[R], s0[R], s1[R], s2[R];
+ #pragma unroll
+         for (int r = 0; r < R; ++r) {
+             const int row = min(row0 + r, nrows - 1);
+-            const char * b = W + row*row_stride + (int64_t) ib*sizeof(block_q4_K);
+-            q[r]  = __ldg((const uint4 *) (b + 16) + s);
++            const char * b = W + row*row_stride + (int64_t) ib*(Q5 ? sizeof(block_q5_K) : sizeof(block_q4_K));
++            q[r]  = __ldg((const uint4 *) (b + (Q5 ? 48 : 16)) + s);
++            if (Q5) {
++                qhv[r] = __ldg((const uint4 *) (b + 16) + (s & 1)); // qh bytes l0..l0+15
++            }
+             dm[r] = __ldg((const uint32_t *) b);
+             s0[r] = __ldg((const uint32_t *) b + 1);
+             s1[r] = __ldg((const uint32_t *) b + 2);
+@@ -102,11 +107,16 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q4_K(
+ #pragma unroll
+         for (int r = 0; r < R; ++r) {
+             const uint32_t qq[4] = {q[r].x, q[r].y, q[r].z, q[r].w};
++            const uint32_t hh[4] = {qhv[r].x, qhv[r].y, qhv[r].z, qhv[r].w};
+             float al = 0.0f, ah = 0.0f;
+ #pragma unroll
+             for (int w = 0; w < 4; ++w) {
+-                const uint32_t tl = qq[w] & 0x0F0F0F0Fu;
+-                const uint32_t th = (qq[w] >> 4) & 0x0F0F0F0Fu;
++                uint32_t tl = qq[w] & 0x0F0F0F0Fu;
++                uint32_t th = (qq[w] >> 4) & 0x0F0F0F0Fu;
++                if (Q5) {
++                    tl |= ((hh[w] >> (2*j))     << 4) & 0x10101010u;
++                    th |= ((hh[w] >> (2*j + 1)) << 4) & 0x10101010u;
++                }
+                 const float4 a = xv[w], c = xv[4+w];
+                 al = fmaf(KG_NIB2F(tl, 0), a.x, al); al = fmaf(KG_NIB2F(tl, 1), a.y, al);
+                 al = fmaf(KG_NIB2F(tl, 2), a.z, al); al = fmaf(KG_NIB2F(tl, 3), a.w, al);
+@@ -237,7 +247,8 @@ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor
+     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= 500 || !kepler_gemv_enabled()) {
+         return false;
+     }
+-    if ((src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q6_K) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++    if ((src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K) ||
++            src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+         return false;
+     }
+     const bool is_id = dst->op == GGML_OP_MUL_MAT_ID;
+@@ -260,10 +271,10 @@ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor
+         return false; // the q6_K kernel takes blocks in pairs of equal alignment
+     }
+     if (src0->ne[0] % QK_K != 0 || src1->nb[0] != sizeof(float) || src0->nb[0] != ggml_type_size(src0->type) ||
+-            src0->ne[1] > INT_MAX || (src0->type == GGML_TYPE_Q4_K && src0->nb[1] % 16 != 0)) {
++            src0->ne[1] > INT_MAX || (src0->type != GGML_TYPE_Q6_K && src0->nb[1] % 16 != 0)) {
+         return false;
+     }
+-    if ((uintptr_t) src0->data % (src0->type == GGML_TYPE_Q4_K ? 16 : 4) != 0 || (uintptr_t) src1->data % 16 != 0) {
++    if ((uintptr_t) src0->data % (src0->type == GGML_TYPE_Q6_K ? 4 : 16) != 0 || (uintptr_t) src1->data % 16 != 0) {
+         return false;
+     }
+     return ggml_get_src_scale(dst, 0) == nullptr;
+@@ -299,7 +310,12 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         case GGML_TYPE_Q4_K: {
+             constexpr int R = 4, NW = 8, MINB = 2;
+             const dim3 grid(((a.nrows + R - 1)/R + NW - 1) / NW, channels);
+-            kepler_gemv_q4_K<R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
++            kepler_gemv_q45_K<false, R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
++        } break;
++        case GGML_TYPE_Q5_K: {
++            constexpr int R = 4, NW = 8, MINB = 2;
++            const dim3 grid(((a.nrows + R - 1)/R + NW - 1) / NW, channels);
++            kepler_gemv_q45_K<true, R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
+         } break;
+         case GGML_TYPE_Q6_K: {
+             constexpr int R = 4, NW = 4, MINB = 4;
+-- 
+2.34.1
+

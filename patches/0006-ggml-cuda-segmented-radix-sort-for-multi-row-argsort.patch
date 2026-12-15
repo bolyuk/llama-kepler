@@ -1,0 +1,41 @@
+From 5f13492a06a393536fa3e8594b903bb4120ab032 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Mon, 14 Dec 2026 23:14:43 +0000
+Subject: [PATCH 06/12] ggml-cuda: segmented radix sort for multi-row argsort
+ on Kepler
+
+CUB DeviceSegmentedSort (CUDA 11.8) gives wrong orders for a few long rows on cc < 5.0
+(test-backend-ops ARGSORT ne=[2047..2049,2,1,3]); DeviceSegmentedRadixSort is correct.
+Full test-backend-ops -b CUDA0 now has no failures on a K40c.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/argsort.cu | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/argsort.cu b/ggml/src/ggml-cuda/argsort.cu
+index 101afeb..f07b3f4 100644
+--- a/ggml/src/ggml-cuda/argsort.cu
++++ b/ggml/src/ggml-cuda/argsort.cu
+@@ -77,14 +77,16 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
+ 
+     size_t temp_storage_bytes = 0;
+ 
+-    bool is_capturing = false;
++    // Kepler: CUB 1.x DeviceSegmentedSort returns wrong orders for a few long segments on cc < 5.0
++    // (test-backend-ops ARGSORT ne=[2048,2,1,3]); the segmented radix sort is correct there
++    bool is_capturing = ggml_cuda_info().devices[ggml_cuda_get_device()].cc < 500;
+ #ifdef USE_CUDA_GRAPH
+     // Currently (confirmed for CCCL <= 3.2) DeviceSegmentedSort does not support stream capture, while DeviceSegmentedRadixSort does.
+     // See https://github.com/NVIDIA/cccl/issues/5661#issuecomment-3229037149
+     // TODO: constrain this to the CCCL versions that have this issue once it's resolved in a future CCCL release.
+     cudaStreamCaptureStatus capture_status;
+     CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
+-    is_capturing = (capture_status != cudaStreamCaptureStatusNone);
++    is_capturing = is_capturing || (capture_status != cudaStreamCaptureStatusNone);
+ #endif  // USE_CUDA_GRAPH
+ 
+     if (order == GGML_SORT_ORDER_ASC) {
+-- 
+2.34.1
+

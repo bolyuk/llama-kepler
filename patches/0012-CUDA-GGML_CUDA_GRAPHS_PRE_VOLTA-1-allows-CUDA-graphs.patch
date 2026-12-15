@@ -1,0 +1,32 @@
+From eb63d9b62d72e05e36cb2a246f322d28c036ae3e Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 01:12:12 +0000
+Subject: [PATCH 12/12] CUDA: GGML_CUDA_GRAPHS_PRE_VOLTA=1 allows CUDA graphs
+ below Volta
+
+Kepler K40, tg128: Qwen3.5-9B 23.9 -> 24.3, 4B 36.6 -> 37.6 tok/s; PPL identical.
+Opt-in only: upstream disables graphs before Volta.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 30102b1..247c7ce 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2893,7 +2893,9 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+ 
+     if (graph->instances.empty()) {
+-        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
++        // GGML_CUDA_GRAPHS_PRE_VOLTA=1: try graphs on Kepler/Maxwell/Pascal anyway (experiment)
++        static const bool pre_volta_ok = getenv("GGML_CUDA_GRAPHS_PRE_VOLTA") && atoi(getenv("GGML_CUDA_GRAPHS_PRE_VOLTA")) != 0;
++        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA && !pre_volta_ok) {
+             if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
+                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
+             }
+-- 
+2.34.1
+

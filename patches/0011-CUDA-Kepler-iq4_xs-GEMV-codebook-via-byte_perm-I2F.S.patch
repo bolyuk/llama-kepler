@@ -1,0 +1,155 @@
+From c5df81431581ac90bd594be9055d0e1c40e68450 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 01:02:10 +0000
+Subject: [PATCH 11/12] CUDA: Kepler iq4_xs GEMV (codebook via byte_perm,
+ I2F.S8)
+
+Qwen4 expert gate/up MUL_MAT_ID [2048 x 512 x 8 of 256]: 88.7 -> 52.7 us on K40.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 107 +++++++++++++++++++++++++++++-
+ 1 file changed, 106 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index da7def9..0fa591c 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -378,6 +378,102 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_
+     }
+ }
+ 
++// iq4_xs (136-byte blocks, 8-byte aligned): d, scales_h, scales_l[4], qs[128]. Lane s of an 8-lane group takes
++// sub-block s (qs[16s..16s+15]: low nibbles = weights 0..15, high nibbles = 16..31), so its x is 32 contiguous floats.
++// The non-linear 4-bit codebook is looked up with __byte_perm (as get_int_from_table_16), then I2F.S8.
++#define KG_IQ4NL_T0 0xBFAD9881u // kvalues_iq4nl: -127 -104 -83 -65
++#define KG_IQ4NL_T1 0xF6EADDCFu //                -49  -35 -22 -10
++#define KG_IQ4NL_T2 0x26190D01u //                  1   13  25  38
++#define KG_IQ4NL_T3 0x71594535u //                 53   69  89 113
++
++// 8 nibbles of q -> lo: the codebook bytes of the 4 low nibbles, hi: of the 4 high nibbles (byte order kept)
++static __device__ __forceinline__ void kg_iq4nl_lookup(const uint32_t q, uint32_t & lo, uint32_t & hi) {
++    const uint32_t sel = 0x32103210u | ((q & 0x88888888u) >> 1);
++    uint32_t t[2];
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        const uint32_t l = __byte_perm(KG_IQ4NL_T0, KG_IQ4NL_T1, q >> (16*i));
++        const uint32_t h = __byte_perm(KG_IQ4NL_T2, KG_IQ4NL_T3, q >> (16*i));
++        t[i] = __byte_perm(l, h, sel >> (16*i));
++    }
++    lo = __byte_perm(t[0], t[1], 0x6420);
++    hi = __byte_perm(t[0], t[1], 0x7531);
++}
++
++template <int R, int NW, int MINB>
++static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_iq4_xs(const kg_args a) {
++    const char * W; const float * x; float * y;
++    const bool active = kg_channel(a, W, x, y);
++    const int nrows = a.nrows, nb = a.nb;
++    const int64_t row_stride = a.row_stride;
++    const int lane = threadIdx.x & 31;
++    const int row0 = (blockIdx.x*NW + threadIdx.x/32) * R;
++    if (row0 >= nrows) {
++        return;
++    }
++    if (!active) {
++        if (lane < R && row0 + lane < nrows) {
++            y[row0 + lane] = 0.0f;
++        }
++        return;
++    }
++    const int sub = lane >> 3; // block within the warp step
++    const int s   = lane & 7;  // sub-block
++
++    float acc[R];
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++        acc[r] = 0.0f;
++    }
++    for (int ib = sub; ib < nb; ib += 4) {
++        uint2 hd[R], q0[R], q1[R];
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++            const int row = min(row0 + r, nrows - 1);
++            const uint2 * b = (const uint2 *) (W + row*row_stride + (int64_t) ib*136);
++            hd[r] = __ldcg(b);
++            q0[r] = __ldg(b + 1 + 2*s);
++            q1[r] = __ldg(b + 2 + 2*s);
++        }
++        const float4 * xp = (const float4 *) (x + ib*QK_K + 32*s);
++        float4 xv[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            xv[i] = __ldg(xp + i);
++        }
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++            const uint32_t qq[4] = {q0[r].x, q0[r].y, q1[r].x, q1[r].y};
++            float sum = 0.0f;
++#pragma unroll
++            for (int w = 0; w < 4; ++w) {
++                uint32_t lo, hi;
++                kg_iq4nl_lookup(qq[w], lo, hi);
++                const float4 a = xv[w], c = xv[4 + w]; // weights 4w.., 16+4w..
++                sum = fmaf((float) (int8_t) (lo      ), a.x, sum);
++                sum = fmaf((float) (int8_t) (lo >>  8), a.y, sum);
++                sum = fmaf((float) (int8_t) (lo >> 16), a.z, sum);
++                sum = fmaf((float) (int8_t) (lo >> 24), a.w, sum);
++                sum = fmaf((float) (int8_t) (hi      ), c.x, sum);
++                sum = fmaf((float) (int8_t) (hi >>  8), c.y, sum);
++                sum = fmaf((float) (int8_t) (hi >> 16), c.z, sum);
++                sum = fmaf((float) (int8_t) (hi >> 24), c.w, sum);
++            }
++            // hd.x = d | scales_h << 16, hd.y = scales_l[0..3]
++            const int ls = ((hd[r].y >> (4*s)) & 0xF) | (((hd[r].x >> (16 + 2*s)) & 3) << 4);
++            const float d = __half2float(__ushort_as_half((unsigned short) (hd[r].x & 0xFFFF)));
++            acc[r] = fmaf(d * (float) (ls - 32), sum, acc[r]);
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++        const float v = warp_reduce_sum(acc[r]);
++        if (lane == 0 && row0 + r < nrows) {
++            y[row0 + r] = v;
++        }
++    }
++}
++
+ // rows with fewer q4_K/q5_K blocks than this use the narrow (G = 1) kernel; KG_NARROW_NB overrides (tuning)
+ static int kg_narrow_nb() {
+     static const int v = getenv("KG_NARROW_NB") ? atoi(getenv("KG_NARROW_NB")) : 8;
+@@ -397,7 +493,7 @@ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor
+         return false;
+     }
+     if ((src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K &&
+-                src0->type != GGML_TYPE_Q8_0) ||
++                src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_IQ4_XS) ||
+             src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+         return false;
+     }
+@@ -434,6 +530,10 @@ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor
+         return false; // the q6_K kernel takes blocks in pairs of equal alignment
+     }
+     const bool k_quant16 = src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K; // 16-byte loads
++    if (src0->type == GGML_TYPE_IQ4_XS && (src0->nb[1] % 8 != 0 || (uintptr_t) src0->data % 8 != 0 ||
++                (dst->op == GGML_OP_MUL_MAT_ID && src0->nb[2] % 8 != 0))) {
++        return false;
++    }
+     if ((src0->type != GGML_TYPE_Q8_0 && src0->ne[0] % QK_K != 0) || src1->nb[0] != sizeof(float) ||
+             src0->nb[0] != ggml_type_size(src0->type) || src0->ne[1] > INT_MAX || (k_quant16 && src0->nb[1] % 16 != 0)) {
+         return false;
+@@ -496,6 +596,11 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+             const dim3 grid(((a.nrows + R - 1)/R + NW - 1) / NW, channels);
+             kepler_gemv_q6_K<R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
+         } break;
++        case GGML_TYPE_IQ4_XS: {
++            constexpr int R = 4, NW = 8, MINB = 2;
++            const dim3 grid(((a.nrows + R - 1)/R + NW - 1) / NW, channels);
++            kepler_gemv_iq4_xs<R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
++        } break;
+         case GGML_TYPE_Q8_0: {
+             // R rows (chunks) per warp: fewer for small matrices, so that ~2 waves of warps still fill 15 SMX
+             // (q8_0 [8192 x 256] with R = 4 has only 64 warps)
+-- 
+2.34.1
+
