@@ -37,7 +37,7 @@ mean KLD 0.00045, 99.9% KLD 0.0098, same top-1 99.5%, PPL ratio 1.0006 ± 0.0012
 (Greedy text diverges after a few tokens: near-tie flips between q8_1-quantized x in mmvq and exact F32 x here.)
 (The abort on the missing nc converter for K-quants in the cuBLAS path is fixed in 0005: gather + contiguous convert.)
 
-## Current state (patches 0001-0025), tg128 / pp512 t/s, K40c ECC off, app clocks 875 MHz
+## Current state (patches 0001-0027), tg128 / pp512 t/s, K40c ECC off, app clocks 875 MHz
 | model (Q4_K_M) | baseline tg | now tg | now tg, `GGML_CUDA_GRAPHS_PRE_VOLTA=1` | pp512 |
 |---|---|---|---|---|
 | Qwen3.5-4B | 21.8 | 36.6 | **37.6** (+72%) | 275 (unchanged) |
@@ -170,3 +170,20 @@ Qwen4 8-layer slice, kernel launches per token 376 -> ~276; tg128 (graphs on) 10
 Tried and dropped: issuing two K steps of loads at once for short MoE rows, next-chunk register prefetch for q8_0,
 R = 4 in the q8_0 K split, PRMT in the multi-column q8_0 (2 cols 452 -> 489 us).
 Qwen3.5-9B KLD (decode path, same base as before): 0.000645, top-1 98.95% - unchanged.
+
+### Patches 0026-0027 (lm_head and MoE gate/up)
+- 0026 **q6_K rows staged in shared memory.** The per-word q6_K GEMV needed 6 LDG.32 per row and block (11 for the
+  2-byte aligned odd 210-byte blocks); that load count capped it: lm_head [2048 x 248320] 149 GB/s, and still only
+  181 GB/s with the arithmetic removed. Now a warp copies 8 blocks (1680 B) of a row with 4 LDG.128 into shared memory
+  and decodes from there, x stays in registers over the warp's rows, the next row is prefetched. 8-byte shared memory
+  banks (+8%: the lane groups read word runs at offsets 0/16/105/121). K40c, us: lm_head 2048 x 248320 2799 -> 2320,
+  4096 x 248320 5433 -> 4586, 12288 x 4096 312 -> 280, 4096 x 1024 39.7 -> 33.6, 2048 x 512 16.7 -> 11.5.
+  Qwen4 slice tg128 107.3 -> 113.1 t/s, Qwen3.5-9B 24.9 -> 25.7; 9B KLD unchanged (0.000645). `KG_Q6_ST=0` = old kernel.
+- 0027 iq4_xs: codebook bytes used in lookup order (2 PRMT per 8 weights less), 4-warp blocks x 4 per SMX.
+  MUL_MAT_ID 8 x [2048 x 768] 71.7 -> 67.3 us; Qwen4 MoE gate/up 91 -> 84 us per layer. MoE kernel times depend on
+  which experts the tokens pick (L2): compare them only over the same tokens.
+Tried and dropped: plain `ld.global` for q6_K weights (4.4 ms), per-row precomputed d*sc floats, deeper prefetch
+(spills); LDG.128 staging for q8_0 (no gain: its 17 LDG.32 per chunk are already fully coalesced, and the second
+register array made the MINB=5 variants spill); 8-byte banks for the other kernels (no change).
+Open: q8_0 [2048 x 12288] at 187 GB/s - a warp loads, waits and decodes its rows in lockstep (one 2176-byte chunk per
+row at K = 2048); a sequential-rows kernel with next-row prefetch is on branch `wip-q8-seq`, untested.

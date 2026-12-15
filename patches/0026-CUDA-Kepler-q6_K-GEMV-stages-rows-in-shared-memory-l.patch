@@ -1,0 +1,226 @@
+From c971afc7fecaa19d450253a1da59223b43057f3a Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 09:53:56 +0000
+Subject: [PATCH 26/27] CUDA Kepler: q6_K GEMV stages rows in shared memory
+ (lm_head +18%)
+
+The per-word q6_K GEMV issues 6 LDG.32 per row and block (11 for the
+2-byte aligned odd blocks of the 210-byte layout). On the K40c that load
+count, not the decode, was the limit: lm_head [2048 x 248320] ran at
+149 GB/s, and with the arithmetic removed still only at 181 GB/s.
+
+For rows of nb % 8 == 0 blocks a warp now copies 8 blocks (1680 B,
+16-byte aligned) of a row into shared memory with 4 LDG.128 and decodes
+from there; x of the chunk stays in registers over all rows of the warp,
+and the next row is prefetched while the current one is decoded. The
+kernel runs with 8-byte shared memory banks: the four 8-lane groups read
+runs at word offsets 0/16/105/121, which conflict in 4-byte mode.
+
+K40c, us: lm_head 2048 x 248320 2799 -> 2320, 4096 x 248320 5433 -> 4586,
+12288 x 4096 312 -> 280, 4096 x 4096 108 -> 96, 4096 x 1024 39.7 -> 33.6,
+2048 x 512 16.7 -> 11.5. Rows per warp by row count. KG_Q6_ST=0 selects
+the old kernel. Qwen4 8-layer slice tg128 107.3 -> 113.1 t/s, Qwen3.5-9B
+24.9 -> 25.7; 9B KLD vs CPU unchanged (0.000645).
+
+Tried and dropped: plain ld.global for the weights (L2 only, 4.4 ms),
+scales as d*sc floats precomputed per row (faster decode but no faster
+overall), deeper prefetch (spills).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 150 ++++++++++++++++++++++++++++++
+ tests/test-backend-ops.cpp        |  10 ++
+ 2 files changed, 160 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index e71b85f..38f9069 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -298,6 +298,138 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q6_K(
+     }
+ }
+ 
++// q6_K, rows of nb % 8 == 0 blocks (16-byte aligned): a warp copies 8 blocks (1680 B) of one row into shared memory
++// with 4 LDG.128 and decodes from there. The per-word path above needs 6 LDG.32 per row and block (11 for the
++// 2-byte aligned odd blocks), and that load count, not the math, capped it at ~150 GB/s on the K40c (loads alone,
++// without any decode, ran at 180 GB/s). x of the 8 blocks stays in registers for the warp's RPW rows; the next row is
++// prefetched into registers while the current one is decoded. Needs 8-byte shared memory banks: the four 8-lane
++// groups read 8-word runs at word offsets 0/16/105/121, which collide in 4-byte bank mode (+8%).
++// Lanes 0..15 decode blocks 0,1,4,5 and lanes 16..31 blocks 2,3,6,7 of the chunk (same parity -> same alignment).
++template <bool M2>
++static __device__ __forceinline__ uint32_t kg_lds(const char * p) {
++    if (!M2) {
++        return *(const uint32_t *) p;
++    }
++    const uint32_t * a = (const uint32_t *) (p - 2);
++    return __byte_perm(a[0], a[1], 0x5432);
++}
++
++template <bool M2>
++static __device__ __forceinline__ float kg_q6_sdec(const char * b, const float4 * xv, const float * sx, const int n,
++        const int l) {
++    const int is = l >> 4;
++    const uint32_t qlo = kg_lds<M2>(b + 64*n + l);
++    const uint32_t qhi = kg_lds<M2>(b + 64*n + 32 + l);
++    const uint32_t qh  = kg_lds<M2>(b + 128 + 32*n + l);
++    const float d = __half2float(__ushort_as_half(*(const unsigned short *) (b + 208)));
++    const uint32_t sa = kg_lds<M2>(b + 192 + 8*n), sb = kg_lds<M2>(b + 192 + 8*n + 4);
++    const uint32_t v1 = (qlo & 0x0F0F0F0Fu)        | ((qh << 4) & 0x30303030u);
++    const uint32_t v2 = (qhi & 0x0F0F0F0Fu)        | ((qh << 2) & 0x30303030u);
++    const uint32_t v3 = ((qlo >> 4) & 0x0F0F0F0Fu) | ( qh       & 0x30303030u);
++    const uint32_t v4 = ((qhi >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u);
++    float a1 = KG_B2F(v1,0)*xv[0].x; a1 = fmaf(KG_B2F(v1,1), xv[0].y, a1); a1 = fmaf(KG_B2F(v1,2), xv[0].z, a1); a1 = fmaf(KG_B2F(v1,3), xv[0].w, a1);
++    float a2 = KG_B2F(v2,0)*xv[1].x; a2 = fmaf(KG_B2F(v2,1), xv[1].y, a2); a2 = fmaf(KG_B2F(v2,2), xv[1].z, a2); a2 = fmaf(KG_B2F(v2,3), xv[1].w, a2);
++    float a3 = KG_B2F(v3,0)*xv[2].x; a3 = fmaf(KG_B2F(v3,1), xv[2].y, a3); a3 = fmaf(KG_B2F(v3,2), xv[2].z, a3); a3 = fmaf(KG_B2F(v3,3), xv[2].w, a3);
++    float a4 = KG_B2F(v4,0)*xv[3].x; a4 = fmaf(KG_B2F(v4,1), xv[3].y, a4); a4 = fmaf(KG_B2F(v4,2), xv[3].z, a4); a4 = fmaf(KG_B2F(v4,3), xv[3].w, a4);
++    const float c1 = (float) (int8_t) (sa >> (8*is)), c2 = (float) (int8_t) (sa >> (8*(is+2)));
++    const float c3 = (float) (int8_t) (sb >> (8*is)), c4 = (float) (int8_t) (sb >> (8*(is+2)));
++    // sx = -160 * sum x of the 4 weights: sum (v-32) x = 256*(sum f x) - 160*sum x
++    return d*(c1*fmaf(256.f, a1, sx[0]) + c2*fmaf(256.f, a2, sx[1]) + c3*fmaf(256.f, a3, sx[2]) + c4*fmaf(256.f, a4, sx[3]));
++}
++
++template <int NW, int MINB, int RPW>
++static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q6_K_st(const kg_args a) {
++    __shared__ uint4 sm_all[NW][105];
++    const char * W; const float * x; float * y;
++    const bool active = kg_channel(a, W, x, y);
++    const int nrows = a.nrows, nb = a.nb;
++    const int64_t row_stride = a.row_stride;
++    const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
++    const int row0 = (blockIdx.x*NW + warp) * RPW;
++    if (row0 >= nrows) {
++        return;
++    }
++    if (!active) {
++        if (lane < RPW && row0 + lane < nrows) {
++            y[row0 + lane] = 0.0f;
++        }
++        return;
++    }
++    uint4 * sm = sm_all[warp];
++    const char * smc = (const char *) sm;
++    const int half16 = lane >> 4, n = (lane >> 3) & 1, l = 4*(lane & 7);
++    float acc[RPW];
++#pragma unroll
++    for (int r = 0; r < RPW; ++r) {
++        acc[r] = 0.0f;
++    }
++    for (int c = 0; c < nb; c += 8) {
++        float4 xv[4][4];
++        float  sx[4][4];
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const int jb = 2*half16 + (k & 1) + 4*(k >> 1);
++            const float4 * xp = (const float4 *) (x + (c + jb)*QK_K + 128*n + l);
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                xv[k][i] = __ldg(xp + 8*i);
++                sx[k][i] = -160.f*((xv[k][i].x + xv[k][i].y) + (xv[k][i].z + xv[k][i].w));
++            }
++        }
++        uint4 pf[4];
++        auto load = [&](const int r) {
++            const uint4 * src = (const uint4 *) (W + (int64_t) min(row0 + r, nrows - 1)*row_stride + (int64_t) c*210);
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                if (lane + 32*i < 105) {
++                    pf[i] = __ldg(src + lane + 32*i);
++                }
++            }
++        };
++        load(0);
++#pragma unroll
++        for (int r = 0; r < RPW; ++r) {
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                if (lane + 32*i < 105) {
++                    sm[lane + 32*i] = pf[i];
++                }
++            }
++            __syncwarp();
++            if (r + 1 < RPW) {
++                load(r + 1);
++            }
++            float t = 0.0f;
++#pragma unroll
++            for (int k = 0; k < 4; ++k) {
++                const int jb = 2*half16 + (k & 1) + 4*(k >> 1);
++                t += (k & 1) ? kg_q6_sdec<true >(smc + jb*210, xv[k], sx[k], n, l)
++                             : kg_q6_sdec<false>(smc + jb*210, xv[k], sx[k], n, l);
++            }
++            acc[r] += t;
++            __syncwarp();
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < RPW; ++r) {
++        const float v = warp_reduce_sum(acc[r]);
++        if (lane == 0 && row0 + r < nrows) {
++            y[row0 + r] = v;
++        }
++    }
++}
++
++template <int NW, int MINB, int RPW>
++static void kg_launch_q6_K_st(const kg_args & a, const int channels, cudaStream_t stream) {
++    static bool bank8 = false;
++    if (!bank8) {
++        CUDA_CHECK(cudaFuncSetSharedMemConfig(kepler_gemv_q6_K_st<NW, MINB, RPW>, cudaSharedMemBankSizeEightByte));
++        bank8 = true;
++    }
++    const dim3 grid(((a.nrows + RPW - 1)/RPW + NW - 1) / NW, channels);
++    kepler_gemv_q6_K_st<NW, MINB, RPW><<<grid, NW*32, 0, stream>>>(a);
++}
++
+ // q6_K with NC = 2..4 columns (plain mul_mat, e.g. lm_head over the draft tokens of speculative decoding): the x
+ // loads are coalesced here, so x of every column stays in registers; each row's 16 weights per step are converted once.
+ template <int R, bool M2, int NC>
+@@ -1016,6 +1148,24 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+                 }
+                 break;
+             }
++            static const bool st_env = !getenv("KG_Q6_ST") || atoi(getenv("KG_Q6_ST")) != 0; // A/B: 0 = per-word loads
++            const bool st_ok = st_env && a.nb % 8 == 0 && (uintptr_t) src0->data % 16 == 0 && a.row_stride % 16 == 0 &&
++                (a.ids == nullptr || a.s_expert % 16 == 0);
++            if (st_ok) {
++                // rows per warp by row count (K40c: 248320 -> 8, 4096..12288 -> 4 / 2, 1024 -> 1, 512 -> 4-warp blocks)
++                if (a.nrows >= 65536) {
++                    kg_launch_q6_K_st<8, 2, 8>(a, channels, stream);
++                } else if (a.nrows >= 8192) {
++                    kg_launch_q6_K_st<8, 2, 4>(a, channels, stream);
++                } else if (a.nrows >= 2048) {
++                    kg_launch_q6_K_st<8, 2, 2>(a, channels, stream);
++                } else if (a.nrows >= 1024) {
++                    kg_launch_q6_K_st<8, 2, 1>(a, channels, stream);
++                } else {
++                    kg_launch_q6_K_st<4, 4, 1>(a, channels, stream);
++                }
++                break;
++            }
+             const dim3 grid(((a.nrows + R - 1)/R + NW - 1) / NW, channels);
+             kepler_gemv_q6_K<R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
+         } break;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index f652b0e..6f233ce 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -16898,6 +16898,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_opt_step_adamw(GGML_TYPE_F32, {10, 5, 4, 3}));
+     test_cases.emplace_back(new test_opt_step_sgd(GGML_TYPE_F32, {10, 5, 4, 3}));
+ 
++    // Kepler q6_K smem-staged GEMV (K % 2048 == 0): every rows-per-warp range, a row count that is not a multiple of
++    // the rows per block, two channels, and MoE
++    for (int64_t m : {300, 1024, 2048, 8192, 70001}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, m, 1, 2048, {1, 1}, {1, 1}));
++    }
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 1000, 1, 6144, {2, 1}, {1, 1}));
++    for (bool skip : {false, true}) {
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 16, 8, false, 512, 1, 2048, 0, false, skip));
++    }
++
+     // Kepler gate/up/SWIGLU GEMV fusion: wide rows (K = 2048), plain and MoE (incl. skipped experts), one token
+     for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
+         test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 512, 2048,
+-- 
+2.34.1
+

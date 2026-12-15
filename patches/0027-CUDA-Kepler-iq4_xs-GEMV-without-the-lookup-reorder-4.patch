@@ -1,0 +1,110 @@
+From 925bb0c3287257ea35649e22f23c051889472366 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 10:38:43 +0000
+Subject: [PATCH 27/27] CUDA Kepler: iq4_xs GEMV without the lookup reorder,
+ 4-warp blocks
+
+The codebook lookup produced the bytes of the 4 low and the 4 high
+nibbles of a word in order (two extra PRMT per 8 weights). The weights
+are now taken in lookup order (byte0 lo, byte0 hi, byte1 lo, ...) and
+paired with the matching x instead. Blocks of 4 warps, 4 per SMX, beat
+8 x 2 for both the plain and the gate/up/SWIGLU kernel.
+
+K40c: MUL_MAT_ID 8 x [2048 x 768] 71.7 -> 67.3 us; Qwen4 MoE gate/up
+(fused, 8 of 256 experts) 91 -> 84 us per layer on the same 128-token
+window. The MoE time depends on which experts the tokens pick, so only
+compare kernel times over the same tokens.
+
+Also a perf case for the Qwen4 lm_head (q6_K 248320 x 2048, one token).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 36 ++++++++++++++++++++++---------
+ tests/test-backend-ops.cpp        |  3 +++
+ 2 files changed, 29 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 38f9069..99a13f5 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -913,6 +913,22 @@ static __device__ __forceinline__ void kg_iq4nl_lookup(const uint32_t q, uint32_
+     hi = __byte_perm(t[0], t[1], 0x7531);
+ }
+ 
++// lookup without the final reorder: t0 = codebook bytes of nibbles 0..3 of q (byte0 lo, byte0 hi, byte1 lo, byte1 hi),
++// t1 = of nibbles 4..7; the caller pairs them with the matching x instead (saves 2 PRMT per 8 weights)
++template <bool BIASED>
++static __device__ __forceinline__ void kg_iq4nl_lookup_il(const uint32_t q, uint32_t & t0, uint32_t & t1) {
++    const uint32_t sel = 0x32103210u | ((q & 0x88888888u) >> 1);
++    uint32_t t[2];
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        const uint32_t l = __byte_perm(BIASED ? KG_IQ4NL_B0 : KG_IQ4NL_T0, BIASED ? KG_IQ4NL_B1 : KG_IQ4NL_T1, q >> (16*i));
++        const uint32_t h = __byte_perm(BIASED ? KG_IQ4NL_B2 : KG_IQ4NL_T2, BIASED ? KG_IQ4NL_B3 : KG_IQ4NL_T3, q >> (16*i));
++        t[i] = __byte_perm(l, h, sel >> (16*i));
++    }
++    t0 = t[0];
++    t1 = t[1];
++}
++
+ // Codebook bytes + 128 become floats 0.5 + u/65536 with one PRMT (KG_B2F16) instead of an I2F.S8 each (Kepler
+ // converts 32 values per clock per SMX, PRMT runs at 64): sum(v*x) = 65536*sum(f*x) - 32896*sum(x).
+ // Still compute-heavy (lookup + conversion ~1.75 PRMT per weight): MoE [2048 x 512] x 8 experts 52.5 -> 51.2 us,
+@@ -968,13 +984,13 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_iq4_xs(const k
+             float sum = 0.0f;
+ #pragma unroll
+             for (int w = 0; w < 4; ++w) {
+-                uint32_t lo, hi;
+-                kg_iq4nl_lookup<true>(qq[w], lo, hi);
+-                const float4 a = xv[w], c = xv[4 + w]; // weights 4w.., 16+4w..
+-                sum = fmaf(KG_B2F16(lo, 0), a.x, sum); sum = fmaf(KG_B2F16(lo, 1), a.y, sum);
+-                sum = fmaf(KG_B2F16(lo, 2), a.z, sum); sum = fmaf(KG_B2F16(lo, 3), a.w, sum);
+-                sum = fmaf(KG_B2F16(hi, 0), c.x, sum); sum = fmaf(KG_B2F16(hi, 1), c.y, sum);
+-                sum = fmaf(KG_B2F16(hi, 2), c.z, sum); sum = fmaf(KG_B2F16(hi, 3), c.w, sum);
++                uint32_t t0, t1;
++                kg_iq4nl_lookup_il<true>(qq[w], t0, t1);
++                const float4 a = xv[w], c = xv[4 + w]; // weights 4w.. (low nibbles), 16+4w.. (high nibbles)
++                sum = fmaf(KG_B2F16(t0, 0), a.x, sum); sum = fmaf(KG_B2F16(t0, 1), c.x, sum);
++                sum = fmaf(KG_B2F16(t0, 2), a.y, sum); sum = fmaf(KG_B2F16(t0, 3), c.y, sum);
++                sum = fmaf(KG_B2F16(t1, 0), a.z, sum); sum = fmaf(KG_B2F16(t1, 1), c.z, sum);
++                sum = fmaf(KG_B2F16(t1, 2), a.w, sum); sum = fmaf(KG_B2F16(t1, 3), c.w, sum);
+             }
+             sum = fmaf(65536.0f, sum, -sxb);
+             // hd.x = d | scales_h << 16, hd.y = scales_l[0..3]
+@@ -1169,8 +1185,8 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+             const dim3 grid(((a.nrows + R - 1)/R + NW - 1) / NW, channels);
+             kepler_gemv_q6_K<R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
+         } break;
+-        case GGML_TYPE_IQ4_XS: {
+-            constexpr int R = 4, NW = 8, MINB = 2;
++        case GGML_TYPE_IQ4_XS: { // K40c: 4-warp blocks, 4 per SMX (MoE 8 x [2048 x 768] 70.1 -> 67.3 us vs 8 warps x 2)
++            constexpr int R = 4, NW = 4, MINB = 4;
+             const dim3 grid(((a.nrows + R - 1)/R + NW - 1) / NW, channels);
+             kepler_gemv_iq4_xs<R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
+         } break;
+@@ -1405,7 +1421,7 @@ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tenso
+     cudaStream_t stream = ctx.stream();
+     switch (src0->type) {
+         case GGML_TYPE_IQ4_XS: { // 2 up + 2 gate rows per warp: the register footprint of the R = 4 kernel
+-            constexpr int R = 4, NW = 8, MINB = 2;
++            constexpr int R = 4, NW = 4, MINB = 4; // K40c, Qwen4 MoE gate/up: 72.0 -> 68.5 us vs 8 warps x 2
+             const dim3 grid(((a.nrows + R/2 - 1)/(R/2) + NW - 1) / NW, channels);
+             kepler_gemv_iq4_xs<R, NW, MINB, true><<<grid, NW*32, 0, stream>>>(a);
+         } break;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 6f233ce..91c901d 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -17357,6 +17357,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     std::vector<std::unique_ptr<test_case>> test_cases;
+ 
++    // Qwen4-35B-A3B lm_head, one token
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 248320, 1, 2048, {1, 1}, {1, 1}));
++
+     test_cases.emplace_back(new test_timestep_embedding());
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 1, 10000));
+-- 
+2.34.1
+
