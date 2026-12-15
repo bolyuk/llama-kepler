@@ -245,6 +245,37 @@ test-backend-ops, cause unknown -> K split off by default.
   - KLD vs unfused 0.0098, top-1 97.0 %. This is rounding noise amplified by the top-8-of-256 routing: changing only
     the q8r reduction order (`KG_Q8R_CFG=3`, no fusion) gives KLD 0.0061 / 98.0 % against the same base.
 
+### MTP speculative decoding (patch 0032, 2026-12-15)
+The GGUF carries the MTP head (`qwen4exp.nextn_predict_layers = 1`, `blk.40.nextn.*`), and the fork drafts with it:
+`llama-speculative-simple ... -ts 48/52 -c 1024 --spec-type draft-mtp --spec-draft-n-max N --temp 0` (`-ts 45/55` runs
+out of memory on the K40c with the draft context). Hash-table prompt, 256 tokens:
+| drafts | accepted | t/s (before 0032) |
+|---|---|---|
+| 1 | 83.6 % | 36.3 |
+| 2 | 67.6 % | 32.3 |
+| 3 | 43.4 % | 24.3 |
+Plain decoding is 35.2, so only one draft token pays. Batch cost (llama-bench pp1..pp4, ms per batch): 31.9 / 42.3 /
+55.7 / 75.4. Wall time per MTP step (`LD_PRELOAD` timer around `llama_process`, `CUDA_LAUNCH_BLOCKING=1`): target
+verification of 2 tokens ~41 ms, draft catch-up decode 2.8 ms + draft decode 5.0 ms (2.4 of it the lm_head), host 2.6 ms;
+1.84 tokens per step.
+
+0032 makes the verification batch take the same fused paths as one token:
+- hc_post+norm and hc_up+hc_pre for 2-4 tokens, the hc_down scale+silu epilogue per column;
+- q8r GLU (shared expert) for 2-4 columns;
+- UNARY*MUL over 3-D strided views (gated GDN output);
+- q4_K/q5_K/iq4_xs dense matrices per column (the Q5_K matrices of the MTP head went to mmvq at 2 columns, 3-5x slower);
+- a 2-column q6_K lm_head kernel (4.26 -> 3.85 ms; 246 registers, both x halves in registers);
+- a 2-column q8r variant with x in registers (attn_qkv_gate 163 -> 152 us; converting each weight once for both
+  columns: no gain).
+
+Kernel time added by the second token (event-timed, graphs off): 11.8 -> 8.7 ms per pass; of that the experts are 4.2
+(two tokens pick ~16 experts, not avoidable) and q8r 2.6. Batch-2 KLD vs fusion off: 0.008, top-1 98.4 % (noise floor,
+see 0031). test-backend-ops MUL_MAT 2911/2911 on the K40c.
+**MTP with 1 draft: 36.3 -> 37.1 t/s (plain decoding 35.2, +5.5 %).**
+Left: q8r with 2 columns is limited by the uncoalesced x reads (each lane reads its own 128 B); the draft side costs
+7.8 ms per step (catch-up and draft could be one decode; a reduced-vocabulary draft lm_head would save ~2 ms); the
+Celeron spends ~2.6 ms per step on the host.
+
 ### Tried on 2026-12-15 without gain (full Qwen4, K40m + K40c, tg128 t/s unless noted)
 All measured with `llama-bench -p 0 -n 128` on both sides: tg is ~34.1 there vs ~34.8 when a pp512 test runs first
 (same binary, same GPU graph time per device -> host side), so compare within this section only.
