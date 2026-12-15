@@ -1,0 +1,207 @@
+From 92a9d6741e1861c11570e2b8c026774f338a16ab Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 19:16:47 +0100
+Subject: [PATCH 30/31] CUDA Kepler: experimental q4_K/q5_K MoE GEMV with x in
+ registers (KG_XR=1, off by default)
+
+Correct (KLD 0.00026 vs the default path, top-1 99.8 %) and faster in an
+isolated microbench, but slower in the full Qwen4-35B-A3B: tg 34.1 -> 28.9
+t/s (sm_35 build), 33.6 -> 31.8 (sm_35+37 build). Kept opt-in for reference.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 164 ++++++++++++++++++++++++++++++
+ 1 file changed, 164 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index e3a0b38..7eb3e62 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -1463,6 +1463,157 @@ static void kg_launch_q8r_glu(const kg_args & a, cudaStream_t stream) {
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++// ---------------------------------------------------------------------------------------------------------------------
++// q4_K / q5_K MoE GEMV with x in registers ("xr"), cc 3.7. Expert rows are short (K = 2048: 8 blocks, K = 512: 2), and
++// the kernels above spend most of their time on instructions, not memory (bench/moe4k.cu: the same loads without the
++// arithmetic run at ~200 GB/s, the full kernel at ~105). Here a lane owns 16 qs bytes (chunk k = 32 weights) of NBL
++// blocks of a row; its 64*NBL... x values and their sums stay in registers for all rows of the warp, the RPW rows are
++// unrolled with all loads issued first, and the 6-bit scales are gathered with lane-constant PRMT selectors.
++// Lanes: LPR = 32/S lanes per row (S rows per warp step), G = LPR/8 block groups, chunk k = lane % 8.
++// K40c, 8 of 256 experts [2048 x 512] q4_K: 45 -> 32 us. Not used on cc 3.5 (64K registers: spills or low occupancy).
++template <bool Q5, int NBL, int S, int RPW, int NW, int MINB, bool GLU>
++static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q45_xr(const kg_args a) {
++    constexpr int LPR = 32 / S, G = LPR / 8, BS = Q5 ? 176 : 144, QO = Q5 ? 3 : 1; // qs offset in uint4
++    constexpr int MT = GLU ? 2 : 1;
++    const char * W; const float * x; float * y; const char * W2 = nullptr;
++    const bool active = kg_channel(a, W, x, y, GLU ? &W2 : nullptr);
++    const int nrows = a.nrows;
++    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
++    const int sub = lane / LPR, ll = lane % LPR, g = ll >> 3, k = ll & 7, j = k >> 1, l0 = 16*(k & 1);
++    const int rw0 = (blockIdx.x*NW + warp)*RPW*S; // first row of the warp
++    if (rw0 >= nrows) {
++        return;
++    }
++    if (!active) {
++        for (int i = lane; i < RPW*S; i += 32) {
++            if (rw0 + i < nrows) {
++                y[rw0 + i] = 0.0f;
++            }
++        }
++        return;
++    }
++    uint4 h[MT][RPW][NBL], q[MT][RPW][NBL], qh[Q5 ? MT : 1][Q5 ? RPW : 1][Q5 ? NBL : 1];
++#pragma unroll
++    for (int m = 0; m < MT; ++m) {
++#pragma unroll
++        for (int r = 0; r < RPW; ++r) {
++            const int row = min(rw0 + r*S + sub, nrows - 1);
++            const char * rp = (m ? W2 : W) + (int64_t) row*a.row_stride;
++#pragma unroll
++            for (int i = 0; i < NBL; ++i) {
++                const uint4 * bp = (const uint4 *) (rp + (g + G*i)*BS);
++                h[m][r][i] = __ldg(bp);
++                q[m][r][i] = __ldg(bp + QO + k);
++                if (Q5) {
++                    qh[Q5 ? m : 0][Q5 ? r : 0][Q5 ? i : 0] = __ldg(bp + 1 + (k & 1));
++                }
++            }
++        }
++    }
++    float4 xa[NBL][4], xb[NBL][4];
++    float sa[NBL], sb[NBL];
++#pragma unroll
++    for (int i = 0; i < NBL; ++i) {
++        const int b = g + G*i;
++        const float4 * pa = (const float4 *) (x + 256*b + 64*j + l0);
++        const float4 * pb = (const float4 *) (x + 256*b + 64*j + 32 + l0);
++        sa[i] = sb[i] = 0.0f;
++#pragma unroll
++        for (int t = 0; t < 4; ++t) {
++            xa[i][t] = __ldg(pa + t);
++            xb[i][t] = __ldg(pb + t);
++            sa[i] += (xa[i][t].x + xa[i][t].y) + (xa[i][t].z + xa[i][t].w);
++            sb[i] += (xb[i][t].x + xb[i][t].y) + (xb[i][t].z + xb[i][t].w);
++        }
++    }
++    // sub-blocks 2j and 2j+1 of a block: j < 2: sc = s[sb] & 63, m = s[sb+4] & 63;
++    // j >= 2: sc = (s[sb+4] & 15) | (s[sb-4] >> 6) << 4, m = (s[sb+4] >> 4) | (s[sb] >> 6) << 4
++    const bool hiS = j >= 2;
++    const uint32_t sel = hiS ? ((2*j - 4) | ((2*j - 3) << 4)) : ((2*j) | ((2*j + 1) << 4));
++    float acc[MT][RPW];
++#pragma unroll
++    for (int m = 0; m < MT; ++m) {
++#pragma unroll
++        for (int r = 0; r < RPW; ++r) {
++            acc[m][r] = 0.0f;
++#pragma unroll
++            for (int i = 0; i < NBL; ++i) {
++                const uint4 hc = h[m][r][i], qc = q[m][r][i];
++                const uint32_t t03 = __byte_perm(hc.y, 0, sel), t47 = __byte_perm(hc.z, 0, sel), t811 = __byte_perm(hc.w, 0, sel);
++                uint32_t sc, mn;
++                if (hiS) {
++                    sc = (t811 & 0x0F0Fu) | ((t03 >> 2) & 0x3030u);
++                    mn = ((t811 >> 4) & 0x0F0Fu) | ((t47 >> 2) & 0x3030u);
++                } else {
++                    sc = t03 & 0x3F3Fu;
++                    mn = t47 & 0x3F3Fu;
++                }
++                const float d  = __half2float(__ushort_as_half((unsigned short) (hc.x & 0xFFFF)));
++                const float dm = __half2float(__ushort_as_half((unsigned short) (hc.x >> 16)));
++                const uint32_t w[4] = {qc.x, qc.y, qc.z, qc.w};
++                uint32_t hb[4] = {0, 0, 0, 0};
++                if (Q5) {
++                    const uint4 qq = qh[Q5 ? m : 0][Q5 ? r : 0][Q5 ? i : 0];
++                    hb[0] = qq.x; hb[1] = qq.y; hb[2] = qq.z; hb[3] = qq.w;
++                }
++                float fa = 0.0f, fb = 0.0f;
++#pragma unroll
++                for (int t = 0; t < 4; ++t) {
++                    uint32_t lo = w[t] & 0x0F0F0F0Fu, hi = (w[t] >> 4) & 0x0F0F0F0Fu;
++                    if (Q5) { // bit 2j / 2j+1 of qh[l] is the 5th bit of the low / high nibble weight l
++                        lo |= ((hb[t] >> (2*j))     & 0x01010101u) << 4;
++                        hi |= ((hb[t] >> (2*j + 1)) & 0x01010101u) << 4;
++                    }
++                    fa = fmaf(KG_NIB2F(lo, 0), xa[i][t].x, fa); fa = fmaf(KG_NIB2F(lo, 1), xa[i][t].y, fa);
++                    fa = fmaf(KG_NIB2F(lo, 2), xa[i][t].z, fa); fa = fmaf(KG_NIB2F(lo, 3), xa[i][t].w, fa);
++                    fb = fmaf(KG_NIB2F(hi, 0), xb[i][t].x, fb); fb = fmaf(KG_NIB2F(hi, 1), xb[i][t].y, fb);
++                    fb = fmaf(KG_NIB2F(hi, 2), xb[i][t].z, fb); fb = fmaf(KG_NIB2F(hi, 3), xb[i][t].w, fb);
++                }
++                // f = 0.5 + q/256: sum(q x) = 256 sum(f x) - 128 sum(x)
++                const float qa = fmaf(256.0f, fa, -128.0f*sa[i]), qb = fmaf(256.0f, fb, -128.0f*sb[i]);
++                acc[m][r] += d*(KG_U2F(sc & 0xFF)*qa + KG_U2F(sc >> 8)*qb) - dm*(KG_U2F(mn & 0xFF)*sa[i] + KG_U2F(mn >> 8)*sb[i]);
++            }
++#pragma unroll
++            for (int o = LPR/2; o > 0; o >>= 1) {
++                acc[m][r] += __shfl_xor_sync(0xFFFFFFFFu, acc[m][r], o);
++            }
++        }
++    }
++    if (ll == 0) {
++#pragma unroll
++        for (int r = 0; r < RPW; ++r) {
++            const int row = rw0 + r*S + sub;
++            if (row < nrows) {
++                y[row] = GLU ? kg_swiglu(acc[1][r], acc[0][r]) : acc[0][r];
++            }
++        }
++    }
++}
++
++// whether the xr kernel takes this MUL_MAT_ID (KG_XR=0/1 overrides the cc 3.7 default)
++static bool kg_xr_use(const int cc, const int nb) {
++    static const int env = getenv("KG_XR") ? atoi(getenv("KG_XR")) : -1;
++    const bool on = env > 0; // opt-in: full Qwen4 tg 33.6 vs 31.8 (sm_35+37) / 34.1 vs 28.9 (sm_35) t/s with it on
++    return on && (nb == 1 || nb == 2 || nb == 4 || nb == 8 || nb == 12 || nb == 16);
++}
++
++template <bool Q5, bool GLU>
++static void kg_launch_xr(const kg_args & a, const int channels, cudaStream_t stream) {
++    constexpr int NW = 4, MINB = 8;
++#define KG_XR(NBL, S, RPW) { const int rows = NW*RPW*S; \
++        kepler_gemv_q45_xr<Q5, NBL, S, RPW, NW, MINB, GLU><<<dim3((a.nrows + rows - 1)/rows, channels), NW*32, 0, stream>>>(a); }
++    switch (a.nb) {
++        case 1:  KG_XR(1, 4, GLU ? 1 : 2) break;
++        case 2:  KG_XR(1, 2, GLU ? 1 : 2) break;
++        case 4:  KG_XR(1, 1, GLU ? 1 : 2) break;
++        case 8:  KG_XR(2, 1, GLU ? 1 : 2) break;
++        case 12: KG_XR(3, 1, 1) break;
++        default: KG_XR(4, 1, 1) break;
++    }
++#undef KG_XR
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
+     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= 500 || !kepler_gemv_enabled()) {
+         return false;
+@@ -1567,6 +1718,15 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         kg_launch_q8r(a, (int) src1->ne[1], ggml_cuda_info().devices[ctx.device].cc, ctx.stream());
+         return;
+     }
++    if (dst->op == GGML_OP_MUL_MAT_ID && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) &&
++            kg_xr_use(ggml_cuda_info().devices[ctx.device].cc, a.nb)) {
++        if (src0->type == GGML_TYPE_Q5_K) {
++            kg_launch_xr<true, false>(a, channels, ctx.stream());
++        } else {
++            kg_launch_xr<false, false>(a, channels, ctx.stream());
++        }
++        return;
++    }
+     cudaStream_t stream = ctx.stream();
+     switch (src0->type) {
+         case GGML_TYPE_Q4_K: {
+@@ -1858,6 +2018,10 @@ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tenso
+             return;
+         }
+     }
++    if (up->op == GGML_OP_MUL_MAT_ID && src0->type == GGML_TYPE_Q4_K && kg_xr_use(ggml_cuda_info().devices[ctx.device].cc, a.nb)) {
++        kg_launch_xr<false, true>(a, channels, ctx.stream());
++        return;
++    }
+     cudaStream_t stream = ctx.stream();
+     switch (src0->type) {
+         case GGML_TYPE_IQ4_XS: { // 2 up + 2 gate rows per warp: the register footprint of the R = 4 kernel
+-- 
+2.34.1
+

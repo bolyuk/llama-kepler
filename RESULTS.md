@@ -230,6 +230,21 @@ worse; the ~0.06 gap of all Kepler GEMVs to mmvq on this model is open (mmvq qua
 second perplexity chunk on (PPL 2.63 -> 486 -> nan; `KG_Q8_KS=1`: 2.65 -> 3.17 -> 3.70 -> 4.60); not reproduced by
 test-backend-ops, cause unknown -> K split off by default.
 
+### Patches 0030-0031 (2026-12-15)
+- **0030** = the xr experiment (q4_K/q5_K MoE GEMV with x in registers), kept opt-in (`KG_XR=1`) because it is slower,
+  see below; in the series only so 0031 applies on top.
+- **0031**: hyper-connection chain fusion, `KG_HC_FUSE=0` disables, `KG_HC_FUSE_CHECK=1` (graphs off) checks every fused
+  call against a reference. 1289 -> ~1130 launches/token.
+  - `[SCALE ->] SIGMOID -> SCALE -> HC_POST -> RMS_NORM -> MUL(gamma)` in one kernel. One block per token keeps the 4 stream
+    rows in registers and writes only after a barrier: the graph allocator puts the norm output on top of x or the old
+    residual in ~95 % of the calls, so a block-per-stream version could fire only 9/222 times. Used for <= 4 tokens only
+    (one block per token cost pp512 2 %). Max error vs fp64 host reference ~1e-7 relative, 222/222 calls.
+  - q8r `hc_up` MUL_MAT (K = 256) + gated `HC_PRE`: each warp computes the 4 stream gate rows of one embedding index, the
+    stream sum is two shuffles, the gate never goes to memory. Max error vs unfused 1e-6 at |x| ~9.
+  - tg128 (`-p 512 -n 128 -r 3`, two runs each) **34.68 -> 35.25 (+1.6 %)**, pp512 145.6 -> 145.6.
+  - KLD vs unfused 0.0098, top-1 97.0 %. This is rounding noise amplified by the top-8-of-256 routing: changing only
+    the q8r reduction order (`KG_Q8R_CFG=3`, no fusion) gives KLD 0.0061 / 98.0 % against the same base.
+
 ### Tried on 2026-12-15 without gain (full Qwen4, K40m + K40c, tg128 t/s unless noted)
 All measured with `llama-bench -p 0 -n 128` on both sides: tg is ~34.1 there vs ~34.8 when a pp512 test runs first
 (same binary, same GPU graph time per device -> host side), so compare within this section only.

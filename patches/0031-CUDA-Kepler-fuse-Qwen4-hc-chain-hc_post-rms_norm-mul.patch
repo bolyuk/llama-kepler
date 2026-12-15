@@ -1,0 +1,418 @@
+From 2117a161462676ea3c17a0b72f5c52679961efc5 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 21:07:23 +0100
+Subject: [PATCH 31/31] CUDA Kepler: fuse Qwen4 hc chain (hc_post+rms_norm+mul,
+ q8r hc_up+hc_pre), tg +1.6%
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/dsv4-hc.cu      | 107 ++++++++++++++++++++
+ ggml/src/ggml-cuda/dsv4-hc.cuh     |   5 +
+ ggml/src/ggml-cuda/fusion.cu       | 156 +++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/kepler-gemv.cu  |  71 +++++++++++++
+ ggml/src/ggml-cuda/kepler-gemv.cuh |   4 +
+ 5 files changed, 343 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index 5aa46c1..1bd9ec5 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -426,3 +426,110 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));
+     }
+ }
++
++// Kepler: hc_post (identity comb, sigmoid-gated weights) + the next layer's grouped RMSNorm and gamma MUL in one kernel.
++// One block per token holds all HC stream rows in registers: every input is read before the barrier and every output
++// written after it, so the graph allocator may alias the outputs with x or the residual (it does, ~95 % of the time).
++template <int BS, int HC, int V4>
++static __global__ void __launch_bounds__(BS) dsv4_hc_post_rms_norm_f32(
++        const float * x, const float * residual, const float * post, const float * gamma,
++        float * dst, float * xn, const int n_embd,
++        const int64_t sx1, const int64_t sr1, const int64_t sr2, const int64_t sp0, const int64_t sp1,
++        const int64_t sd1, const int64_t sd2, const int64_t sn1, const int64_t sn2, const int64_t sg1,
++        const float gate_in, const float gate_out, const float eps) {
++    const int t = blockIdx.x, tid = threadIdx.x;
++    float p[HC];
++#pragma unroll
++    for (int s = 0; s < HC; ++s) {
++        p[s] = gate_out * (1.0f / (1.0f + expf(-(gate_in * post[s*sp0 + t*sp1]))));
++    }
++    float4 v[HC][V4];
++    float ss[HC];
++#pragma unroll
++    for (int s = 0; s < HC; ++s) {
++        ss[s] = 0.0f;
++    }
++#pragma unroll
++    for (int k = 0; k < V4; ++k) {
++        const int i4 = tid + k*BS;
++        const float4 xv = ((const float4 *) (x + t*sx1))[i4];
++#pragma unroll
++        for (int s = 0; s < HC; ++s) {
++            const float4 r = ((const float4 *) (residual + s*sr1 + t*sr2))[i4];
++            float4 o;
++            o.x = fmaf(xv.x, p[s], r.x); o.y = fmaf(xv.y, p[s], r.y); o.z = fmaf(xv.z, p[s], r.z); o.w = fmaf(xv.w, p[s], r.w);
++            v[s][k] = o;
++            ss[s] = fmaf(o.x, o.x, fmaf(o.y, o.y, fmaf(o.z, o.z, fmaf(o.w, o.w, ss[s]))));
++        }
++    }
++    __shared__ float red[BS/32][HC];
++#pragma unroll
++    for (int s = 0; s < HC; ++s) {
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            ss[s] += __shfl_xor_sync(0xffffffff, ss[s], o);
++        }
++        if ((tid & 31) == 0) {
++            red[tid/32][s] = ss[s];
++        }
++    }
++    __syncthreads(); // all reads of x/residual/post are done past this point
++#pragma unroll
++    for (int s = 0; s < HC; ++s) {
++        float sum = 0.0f;
++#pragma unroll
++        for (int w = 0; w < BS/32; ++w) {
++            sum += red[w][s];
++        }
++        const float scale = rsqrtf(sum / n_embd + eps);
++#pragma unroll
++        for (int k = 0; k < V4; ++k) {
++            const int i4 = tid + k*BS;
++            const float4 g = ((const float4 *) (gamma + s*sg1))[i4];
++            const float4 o = v[s][k];
++            ((float4 *) (dst + s*sd1 + t*sd2))[i4] = o;
++            ((float4 *) (xn + s*sn1 + t*sn2))[i4] = make_float4(o.x*scale*g.x, o.y*scale*g.y, o.z*scale*g.z, o.w*scale*g.w);
++        }
++    }
++}
++
++bool ggml_cuda_op_dsv4_hc_post_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
++        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out,
++        const ggml_tensor * rms_norm, ggml_tensor * mul) {
++    constexpr int BS = 512, HC = 4;
++    const ggml_tensor * x        = dst->src[0];
++    const ggml_tensor * residual = dst->src[1];
++    const ggml_tensor * post     = gate_scale_in != nullptr ? gate_scale_in->src[0] : gate_scale_out->src[0]->src[0];
++    const ggml_tensor * gamma    = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
++
++    const int64_t n_embd   = x->ne[0];
++    const int64_t n_tokens = x->ne[1];
++    const int64_t hc       = residual->ne[1];
++
++    for (const ggml_tensor * t : { x, residual, gamma, (const ggml_tensor *) dst, (const ggml_tensor *) mul }) {
++        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || (uintptr_t) t->data % 16 != 0 ||
++            t->nb[1] % 16 != 0 || t->nb[2] % 16 != 0) {
++            return false;
++        }
++    }
++    if (post->type != GGML_TYPE_F32 || dst->src[3] != nullptr || hc != HC || (n_embd != 4*BS && n_embd != 8*BS) ||
++        gamma->ne[0] != n_embd || gamma->ne[1] != hc || gamma->ne[2] != 1 || gamma->ne[3] != 1 ||
++        !ggml_are_same_shape(dst, mul) || dst->ne[3] != 1 || post->ne[0] != hc || post->ne[1] != n_tokens) {
++        return false;
++    }
++
++    const float gate_in  = gate_scale_in != nullptr ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f;
++    const float gate_out = ggml_get_op_params_f32(gate_scale_out, 0);
++    float eps;
++    memcpy(&eps, rms_norm->op_params, sizeof(float));
++
++    const int64_t F = sizeof(float);
++    auto kernel = n_embd == 4*BS ? dsv4_hc_post_rms_norm_f32<BS, HC, 1> : dsv4_hc_post_rms_norm_f32<BS, HC, 2>;
++    kernel<<<n_tokens, BS, 0, ctx.stream()>>>(
++            (const float *) x->data, (const float *) residual->data, (const float *) post->data,
++            (const float *) gamma->data, (float *) dst->data, (float *) mul->data, (int) n_embd,
++            x->nb[1]/F, residual->nb[1]/F, residual->nb[2]/F, post->nb[0]/F, post->nb[1]/F,
++            dst->nb[1]/F, dst->nb[2]/F, mul->nb[1]/F, mul->nb[2]/F, gamma->nb[1]/F,
++            gate_in, gate_out, eps);
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cuh b/ggml/src/ggml-cuda/dsv4-hc.cuh
+index 0a3247f..0b1d53a 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cuh
++++ b/ggml/src/ggml-cuda/dsv4-hc.cuh
+@@ -10,3 +10,8 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+ // fused MUL(x, scale_in) -> ADD(base) -> SIGMOID -> SCALE, dst is the SCALE node
+ void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * scale_in,
+         const ggml_tensor * base, ggml_tensor * dst);
++// Kepler: fused [SCALE ->] SIGMOID -> SCALE -> HC_POST -> RMS_NORM -> MUL(gamma); writes the HC_POST and MUL outputs.
++// Returns false (nothing launched) when the shapes/types are not supported.
++bool ggml_cuda_op_dsv4_hc_post_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
++        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out,
++        const ggml_tensor * rms_norm, ggml_tensor * mul);
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index f0b97f6..ed78a39 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1,3 +1,5 @@
++#include <vector>
++#include <cmath>
+ #include "fusion.cuh"
+ #include "graph.cuh"
+ #include "binbcast.cuh"
+@@ -2090,6 +2092,152 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
+     return idxs[3] - i;
+ }
+ 
++// Kepler: [SCALE ->] SIGMOID -> SCALE -> HC_POST -> RMS_NORM -> MUL(gamma) (qwen4exp hc_combine + the next hc_mix norm)
++// as one kernel. KG_HC_FUSE=0 disables it.
++static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    static const bool enabled = [] { const char * e = getenv("KG_HC_FUSE"); return e == nullptr || atoi(e) != 0; }();
++    if (!enabled) {
++        return 0;
++    }
++    int n_gate;
++    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
++        n_gate = 3;
++    } else if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
++        n_gate = 2;
++    } else {
++        return 0;
++    }
++    const int i_post = i + n_gate;
++    if (cgraph->nodes[i_post]->ne[2] > 4) { // one block per token: only a win for decode-sized batches (pp512 -2 %)
++        return 0;
++    }
++    int j = i_post + 1;
++    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
++        ++j;
++    }
++    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_RMS_NORM) {
++        return 0;
++    }
++    const int i_norm = j++;
++    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
++        ++j;
++    }
++    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_MUL) {
++        return 0;
++    }
++    const int i_mul = j;
++
++    ggml_tensor * post = cgraph->nodes[i_post];
++    ggml_tensor * norm = cgraph->nodes[i_norm];
++    ggml_tensor * mul  = cgraph->nodes[i_mul];
++    if (norm->src[0] != post || (mul->src[0] != norm && mul->src[1] != norm) || !ggml_node_has_n_uses(cgraph, i_norm, 1)) {
++        return 0;
++    }
++    const ggml_tensor * gamma = mul->src[0] == norm ? mul->src[1] : mul->src[0];
++    // the kernel reads all inputs before writing, so only the outputs must not overlap each other or gamma
++    if (ggml_cuda_tensors_overlap(mul, post) || ggml_cuda_tensors_overlap(mul, gamma) || ggml_cuda_tensors_overlap(post, gamma)) {
++        return 0;
++    }
++    const ggml_tensor * scale_in  = n_gate == 3 ? cgraph->nodes[i] : nullptr;
++    const ggml_tensor * scale_out = cgraph->nodes[i_post - 1];
++    // KG_HC_FUSE_CHECK=1 (graphs off): compare against an fp64 host reference computed from the inputs as read before launch
++    static const bool check = getenv("KG_HC_FUSE_CHECK") != nullptr;
++    std::vector<float> hx, hr, hp, hg;
++    const ggml_tensor * pin = scale_in != nullptr ? scale_in->src[0] : scale_out->src[0]->src[0];
++    if (check) {
++        auto get = [&](const ggml_tensor * t, std::vector<float> & v) {
++            v.resize(ggml_nbytes(t) / sizeof(float));
++            CUDA_CHECK(cudaMemcpyAsync(v.data(), t->data, ggml_nbytes(t), cudaMemcpyDeviceToHost, cuda_ctx->stream()));
++        };
++        get(post->src[0], hx); get(post->src[1], hr); get(gamma, hg);
++        hp.resize(pin->ne[0]);
++        for (int s = 0; s < pin->ne[0]; ++s) {
++            CUDA_CHECK(cudaMemcpyAsync(&hp[s], (const char *) pin->data + s*pin->nb[0], 4, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
++        }
++        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++    }
++    if (!ggml_cuda_op_dsv4_hc_post_rms_norm(*cuda_ctx, post, scale_in, scale_out, norm, mul)) {
++        return 0;
++    }
++    if (check) {
++        const int n = post->ne[0], hc = post->ne[1];
++        std::vector<float> od(n*hc), on(n*hc);
++        CUDA_CHECK(cudaMemcpyAsync(od.data(), post->data, n*hc*4, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
++        CUDA_CHECK(cudaMemcpyAsync(on.data(), mul->data, n*hc*4, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
++        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++        const float gin = scale_in != nullptr ? ggml_get_op_params_f32(scale_in, 0) : 1.0f, gout = ggml_get_op_params_f32(scale_out, 0);
++        float eps; memcpy(&eps, norm->op_params, 4);
++        double ed = 0, en = 0, md = 0, mn = 0;
++        for (int s = 0; s < hc; ++s) {
++            const double p = gout / (1.0 + exp(-(double) gin * hp[s]));
++            double ss = 0;
++            std::vector<double> v(n);
++            for (int i = 0; i < n; ++i) { v[i] = (double) hx[i]*p + hr[s*n + i]; ss += v[i]*v[i]; }
++            const double sc = 1.0 / sqrt(ss / n + eps);
++            for (int i = 0; i < n; ++i) {
++                ed = std::max(ed, fabs(od[s*n + i] - v[i])); md = std::max(md, fabs(v[i]));
++                const double r = v[i]*sc*hg[s*n + i];
++                en = std::max(en, fabs(on[s*n + i] - r)); mn = std::max(mn, fabs(r));
++            }
++        }
++        fprintf(stderr, "hc_post_norm check %-16s: post max err %.3e (max %.3e)  norm max err %.3e (max %.3e)%s\n", post->name,
++            ed, md, en, mn, (ed > 1e-4*md || en > 1e-4*mn) ? "  <-- BAD" : "");
++    }
++    return i_mul - i;
++}
++
++
++// Kepler: hc_up MUL_MAT (q8r, K = 256) -> gated HC_PRE as one kernel: each warp computes the HC gate rows of one
++// embedding index and reduces xn * sigmoid(gate) over the streams itself. KG_HC_FUSE=0 disables it.
++static int ggml_cuda_try_fuse_hc_up_pre(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    static const bool enabled = [] { const char * e = getenv("KG_HC_FUSE"); return e == nullptr || atoi(e) != 0; }();
++    ggml_tensor * mm = cgraph->nodes[i];
++    if (!enabled || mm->op != GGML_OP_MUL_MAT) {
++        return 0;
++    }
++    int j = i + 1;
++    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
++        ++j;
++    }
++    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_DSV4_HC_PRE) {
++        return 0;
++    }
++    ggml_tensor * pre = cgraph->nodes[j];
++    const ggml_tensor * w = pre->src[1];
++    if (w != mm && w->view_src != mm) {
++        return 0;
++    }
++    if (ggml_get_op_params_i32(pre, 1) == 0 || !ggml_node_has_n_uses(cgraph, i, 1)) {
++        return 0;
++    }
++    for (int k = i + 1; k < j; ++k) { // a reshape of the gate in between must feed only HC_PRE
++        if (cgraph->nodes[k]->view_src == mm && ggml_node_get_use_count(cgraph, k) != 1) {
++            return 0;
++        }
++    }
++    if (ggml_cuda_tensors_overlap(pre->src[0], pre) || ggml_cuda_tensors_overlap(mm->src[1], pre)) {
++        return 0;
++    }
++    if (!ggml_cuda_kepler_q8r_hc_pre(*cuda_ctx, mm->src[0], mm->src[1], pre->src[0], pre, ggml_get_op_params_f32(pre, 0))) {
++        return 0;
++    }
++    // KG_HC_FUSE_CHECK=1 (graphs off): rerun the unfused MUL_MAT + HC_PRE over the fused result and compare
++    static const bool check = getenv("KG_HC_FUSE_CHECK") != nullptr;
++    if (check) {
++        const int64_t n = ggml_nelements(pre);
++        std::vector<float> f(n), r(n);
++        CUDA_CHECK(cudaMemcpyAsync(f.data(), pre->data, n*4, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
++        ggml_cuda_kepler_gemv(*cuda_ctx, mm->src[0], mm->src[1], mm);
++        ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, pre);
++        CUDA_CHECK(cudaMemcpyAsync(r.data(), pre->data, n*4, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
++        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++        double e = 0, m = 0;
++        for (int64_t k = 0; k < n; ++k) { e = std::max(e, (double) fabsf(f[k] - r[k])); m = std::max(m, (double) fabsf(r[k])); }
++        fprintf(stderr, "hc_up_pre check %-16s: max err %.3e (max %.3e)%s\n", pre->name, e, m, e > 1e-4*m ? "  <-- BAD" : "");
++    }
++    return j - i;
++}
++
+ // try and fuse nodes and return the number of nodes to skip
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+@@ -2658,6 +2806,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         }
+     }
+ 
++    if (int n = ggml_cuda_try_fuse_hc_post_norm(cuda_ctx, cgraph, i)) {
++        return n;
++    }
++
++    if (int n = ggml_cuda_try_fuse_hc_up_pre(cuda_ctx, cgraph, i)) {
++        return n;
++    }
++
+     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
+         return 3;
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 7eb3e62..0a17bd2 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -1408,6 +1408,77 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_narrow(con
+     }
+ }
+ 
++// hc_up (q8r, K = 32*L) fused with the gated HC_PRE that consumes it (Qwen4 hyper-connections):
++// dst[i] = scale * sum_s xn[s*n_embd + i] * sigmoid(W[s*n_embd + i] . x). The S = 32/L sub-warps of a warp take the
++// S = HC stream rows of one i, so the stream sum is two more shuffles and the gate never goes to memory.
++template <int L, int NW, int MINB>
++static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_hc_pre(const kg_args a, const float * xn,
++        float * dst, const int n_embd, const int64_t s_xn, const float scale) {
++    constexpr int S = 32 / L;
++    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31, b = lane % L, sub = lane / L;
++    float4 xv[8];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        xv[i] = __ldg((const float4 *) (a.x + 32*b) + i);
++    }
++    const int ie = blockIdx.x*NW + warp;
++    if (ie >= n_embd) {
++        return; // warp-uniform
++    }
++    const int row = sub*n_embd + ie;
++    const char * rp = a.W + (int64_t) row*a.row_stride;
++    const float d = __half2float(__ldg((const half *) rp + b));
++    const uint4 * qp = (const uint4 *) (rp + 2*L + 32*b);
++    const uint4 q0 = __ldg(qp), q1 = __ldg(qp + 1);
++    const float xs = __ldg(xn + sub*s_xn + ie);
++    const uint32_t w[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
++    float s = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        s = fmaf((float) (int8_t) (w[i]      ), xv[i].x, s);
++        s = fmaf((float) (int8_t) (w[i] >>  8), xv[i].y, s);
++        s = fmaf((float) (int8_t) (w[i] >> 16), xv[i].z, s);
++        s = fmaf((float) (int8_t) (w[i] >> 24), xv[i].w, s);
++    }
++    s *= d;
++#pragma unroll
++    for (int o = 1; o < L; o <<= 1) {
++        s += __shfl_xor_sync(0xffffffff, s, o);
++    }
++    float v = xs * (1.0f / (1.0f + expf(-s)));
++#pragma unroll
++    for (int o = L; o < 32; o <<= 1) {
++        v += __shfl_xor_sync(0xffffffff, v, o);
++    }
++    if (lane == 0) {
++        dst[ie] = scale * v;
++    }
++    (void) S;
++}
++
++bool ggml_cuda_kepler_q8r_hc_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++        const ggml_tensor * xn, ggml_tensor * dst, const float scale) {
++    const int64_t n_embd = xn->ne[0], hc = xn->ne[1];
++    if (src0->type != GGML_TYPE_Q8_0 || src0->ne[0] != 256 || hc != 4 || src0->ne[1] != n_embd*hc ||
++        src1->type != GGML_TYPE_F32 || ggml_nelements(src1) != 256 || !ggml_is_contiguous(src1) ||
++        xn->type != GGML_TYPE_F32 || xn->nb[0] != sizeof(float) || xn->ne[2] != 1 ||
++        dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float) || ggml_nelements(dst) != n_embd ||
++        (uintptr_t) src1->data % 16 != 0 || !ggml_cuda_kepler_q8r_prepare(ctx.device, src0)) {
++        return false;
++    }
++    kg_args a = {};
++    a.W = (const char *) src0->data;
++    a.x = (const float *) src1->data;
++    a.row_stride = (int64_t) src0->nb[1];
++    a.nrows = (int) src0->ne[1];
++    a.nb = 8;
++    constexpr int NW = 4, MINB = 8;
++    kepler_gemv_q8r_hc_pre<8, NW, MINB><<<(n_embd + NW - 1)/NW, NW*32, 0, ctx.stream()>>>(a, (const float *) xn->data,
++            (float *) dst->data, (int) n_embd, (int64_t) (xn->nb[1] / sizeof(float)), scale);
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++
+ // launch configs from bench/q8r.cu (us, K40c / K40m): [2048 x 12288] NW2 RB4 109 / NW1 RB4 125, [4096 x 2048] NW2 RB4 44 /
+ // NW2 RB2 47, [8192 x 260] NW2 RB2 17 / 17, [2048 x 512] NW2 RB2 8.8 / 8.8, [256 x 8192] narrow NW4 RPW1 14.5 / 15.7
+ template <int NC>
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cuh b/ggml/src/ggml-cuda/kepler-gemv.cuh
+index b9b9e16..e328cda 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cuh
++++ b/ggml/src/ggml-cuda/kepler-gemv.cuh
+@@ -24,3 +24,7 @@ bool ggml_cuda_kepler_q8r_get_rows(ggml_backend_cuda_context & ctx, const ggml_t
+ // Kepler MUL_MAT_ID for many tokens (prefill): grouped expert GEMM with in-kernel dequantization, see kepler-gemv.cu
+ bool ggml_cuda_kepler_mmid_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
+ void ggml_cuda_kepler_mmid(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
++
++// q8r hc_up MUL_MAT fused with the gated DSV4_HC_PRE reading it; false = not handled, nothing launched
++bool ggml_cuda_kepler_q8r_hc_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++        const ggml_tensor * xn, ggml_tensor * dst, float scale);
+-- 
+2.34.1
+
