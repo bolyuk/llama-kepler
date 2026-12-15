@@ -229,3 +229,36 @@ worse; the ~0.06 gap of all Kepler GEMVs to mmvq on this model is open (mmvq qua
 **Bug found on the way:** the q8_0 K-split kernel (hc_*_down_inject) corrupted the state on the full model from the
 second perplexity chunk on (PPL 2.63 -> 486 -> nan; `KG_Q8_KS=1`: 2.65 -> 3.17 -> 3.70 -> 4.60); not reproduced by
 test-backend-ops, cause unknown -> K split off by default.
+
+### Tried on 2026-12-15 without gain (full Qwen4, K40m + K40c, tg128 t/s unless noted)
+- **`-sm tensor`**: 24.5 vs 28.5 for `-sm layer` (measured during a build, relative only). No P2P between the cards
+  (`cudaDeviceCanAccessPeer` 0 both ways, topology PHB, K40c behind the PCH x4) -> closed.
+- **sm_35+37 build** (K40c reports cc 3.7, 128K regs and 112 KB smem per SM - verified, `bench/sm37.cu`: two 40 KB-smem
+  or two 64K-reg blocks are co-resident per SM on the K40c, one on the K40m): tg 34.08 (sm_35 only) vs 33.64. Per-kernel
+  test-backend-ops on the K40c within 1 us either way (q5_K MoE down 54.4 -> 57.6 us). The GEMVs are not register-bound.
+- **MoE GEMV with x in registers (`KG_XR=1`, branch wip-xr, opt-in)**: correct (KLD 0.00026), faster standalone, but
+  tg 34.08 -> 28.86 (sm_35) / 33.64 -> 31.75 (sm_35+37).
+- **lm_head on the K40m** (`CUDA_VISIBLE_DEVICES=1,0`, `-ts 55/45` or `50/50`): 34.15 / 34.16 vs 34.08 -> noise.
+- **Fewer active experts** (`--override-kv qwen4exp.expert_used_count=int:N`, perplexity -c 256 --chunks 4 vs 8 experts):
+  | experts | PPL | KLD | same top-1 |
+  |---|---|---|---|
+  | 8 | 4.539 | 0 | 100 % |
+  | 7 | 4.718 | 0.116 | 93.3 % |
+  | 6 | 5.068 | 0.288 | 87.6 % |
+  | 4 | 5.984 | 0.652 | 82.9 % |
+  -> 7 experts already cost twice the whole Kepler-vs-mmvq gap; not worth any speed.
+- **Requantizing the q8_0 dense tensors** (1.77 of ~2.9 GB read per token) to q6_K/q5_K: our K-quant GEMVs run at
+  90-130 GB/s vs 170-217 GB/s for q8r, so fewer bytes are slower (us, K40m / K40c, `bench/dense-gemv.txt`):
+  | matrix | q8_0 (q8r) | q6_K | q5_K | q4_K |
+  |---|---|---|---|---|
+  | attn_qkv_gate 2048x12288 | 131 / 115 | 184 / 140 | 143 / 137 | 108 / 105 |
+  | attn_q 2048x8192 | 91 / 80 | 127 / 99 | 100 / 96 | 76 / 74 |
+  | ssm_out 4096x2048 | 49 / 49 | 70 / 61 | 55 / 57 | 43 / 44 |
+  | hc_down 8192x260 | 19 / 22 | 30 / 30 | 34 / 33 | 28 / 28 |
+  | shexp 2048x512 | 12 / 13 | 16 / 15 | 16 / 18 | 12 / 16 |
+
+**Why K-quants are slow here** (`bench/opthr.cu`, ops/clk/SM, same on both cards): PRMT ~87, LOP ~85, SHR ~64, FFMA
+~168. The q4_K MoE kernel spends per 8 weights 8 PRMT + 2 LOP + 1 SHR (+ ~25 % for scale/min decode) against 8 FFMA,
+so integer unpack costs ~3x the math. Next: a K-quant runtime layout that minimises integer ops per weight, at (almost)
+the same size - VRAM has ~3 GB left with experts taking 17.5 GB. nvprof metrics do not work on this rig (toolkit 11.8
+vs driver 470 -> "Internal profiling error 3959:999", even as root).
