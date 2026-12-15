@@ -1,0 +1,248 @@
+From 621e72b1bb18abe83640f2eaaf12f81e0834263d Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 02:57:59 +0000
+Subject: [PATCH 16/18] CUDA: Kepler q8_0 GEMV: 2-3 columns (speculative
+ verification), R <= 2
+
+- kepler_gemv_q8_0_mc: plain mul_mat with 2..3 columns; weights are
+  staged and converted once, used for every column. [4096 x 14336]:
+  2 cols 451 us vs 512 (mmvq). At 4+ columns the per-lane-block x loads
+  (uncoalesced) limit it and mmvq stays.
+- Rows per warp: R = 4 was never faster than R = 2 (2 blocks/SMX by
+  shared memory, more blocks = smaller last wave): Qwen4 [4096 x 2048]
+  66 -> 59 us.
+- KG_Q8_MCR env override (tuning).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 188 +++++++++++++++++++++++++++++-
+ 1 file changed, 185 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index b38431a..fba4515 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -403,6 +403,155 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_
+     }
+ }
+ 
++// q8_0 with NC = 2..4 columns (plain mul_mat; speculative-decoding verification batches): same chunk staging as above,
++// each row's 2 x 9 words are unpacked into registers once, then the weights are converted once (I2F.S8 is the
++// bottleneck, 32/clk/SMX) and used for all NC columns. x float4s are loaded per column inside the K loop (L1 / tex).
++// Column strides: a.s_x_tok / a.s_y_tok (floats).
++template <int R, int NW, int MINB, bool NARROW, int NC>
++static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0_mc(const kg_args a) {
++    __shared__ uint32_t sbuf[NW][KG_Q8_CHUNK_WORDS];
++    const char * W = a.W; const float * x = a.x; float * y = a.y;
++    const int nrows = a.nrows, nb = a.nb;
++    const int64_t row_stride = a.row_stride;
++    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
++    uint32_t * buf = sbuf[warp];
++
++    const int rpc    = NARROW ? 64 / nb : 1;
++    const int nunits = NARROW ? nrows / rpc : nrows;
++    const int unit0  = (blockIdx.x*NW + warp) * R;
++    if (unit0 >= nunits) {
++        return;
++    }
++
++    int wo[2]; uint32_t sel[2], dsel[2];
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        const int b = lane + 32*h;
++        wo[h]   = (34*b) >> 2;
++        sel[h]  = (b & 1) ? 0x7654u : 0x5432u;
++        dsel[h] = (b & 1) ? 0x4432u : 0x4410u;
++    }
++
++    float acc[R][2][NC];
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++#pragma unroll
++        for (int n = 0; n < NC; ++n) {
++            acc[r][0][n] = acc[r][1][n] = 0.0f;
++        }
++    }
++
++    const int nchunk = NARROW ? 1 : nb / 64;
++    for (int c = 0; c < nchunk; ++c) {
++        uint32_t v[R][17];
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++            const int u = min(unit0 + r, nunits - 1);
++            const uint32_t * base = (const uint32_t *) (W + (NARROW ? (int64_t) u*2176 : u*row_stride + (int64_t) c*2176));
++#pragma unroll
++            for (int i = 0; i < 17; ++i) {
++                v[r][i] = __ldg(base + lane + 32*i);
++            }
++        }
++        uint32_t q[R][2][8];
++        float    d[R][2];
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++            __syncwarp();
++#pragma unroll
++            for (int i = 0; i < 17; ++i) {
++                buf[lane + 32*i] = v[r][i];
++            }
++            __syncwarp();
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                uint32_t w[9];
++#pragma unroll
++                for (int i = 0; i < 9; ++i) {
++                    w[i] = buf[wo[h] + i];
++                }
++                d[r][h] = __half2float(__ushort_as_half((unsigned short) __byte_perm(w[0], 0, dsel[h])));
++#pragma unroll
++                for (int i = 0; i < 8; ++i) {
++                    q[r][h][i] = __byte_perm(w[i], w[i+1], sel[h]);
++                }
++            }
++        }
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int b  = lane + 32*h;
++            const int xb = NARROW ? (b % nb) : (c*64 + b);
++            float s[R][NC];
++#pragma unroll
++            for (int r = 0; r < R; ++r) {
++#pragma unroll
++                for (int n = 0; n < NC; ++n) {
++                    s[r][n] = 0.0f;
++                }
++            }
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                float4 xn[NC];
++#pragma unroll
++                for (int n = 0; n < NC; ++n) {
++                    xn[n] = __ldg((const float4 *) (x + n*a.s_x_tok + xb*32) + i);
++                }
++#pragma unroll
++                for (int r = 0; r < R; ++r) {
++                    const uint32_t qq = q[r][h][i];
++                    const float f0 = (float) (int8_t) (qq), f1 = (float) (int8_t) (qq >> 8);
++                    const float f2 = (float) (int8_t) (qq >> 16), f3 = (float) (int8_t) (qq >> 24);
++#pragma unroll
++                    for (int n = 0; n < NC; ++n) {
++                        s[r][n] = fmaf(f0, xn[n].x, s[r][n]);
++                        s[r][n] = fmaf(f1, xn[n].y, s[r][n]);
++                        s[r][n] = fmaf(f2, xn[n].z, s[r][n]);
++                        s[r][n] = fmaf(f3, xn[n].w, s[r][n]);
++                    }
++                }
++            }
++#pragma unroll
++            for (int r = 0; r < R; ++r) {
++#pragma unroll
++                for (int n = 0; n < NC; ++n) {
++                    acc[r][h][n] = fmaf(d[r][h], s[r][n], acc[r][h][n]);
++                }
++            }
++        }
++    }
++
++    if (!NARROW) {
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++#pragma unroll
++            for (int n = 0; n < NC; ++n) {
++                const float v = warp_reduce_sum(acc[r][0][n] + acc[r][1][n]);
++                if (lane == 0 && unit0 + r < nrows) {
++                    y[n*a.s_y_tok + unit0 + r] = v;
++                }
++            }
++        }
++    } else {
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++#pragma unroll
++                for (int n = 0; n < NC; ++n) {
++                    float v = acc[r][h][n];
++                    for (int off = nb >> 1; off > 0; off >>= 1) {
++                        v += __shfl_xor_sync(0xFFFFFFFFu, v, off, 32);
++                    }
++                    const int b = lane + 32*h;
++                    if (b % nb == 0 && unit0 + r < nunits) {
++                        y[n*a.s_y_tok + (unit0 + r)*rpc + b/nb] = v;
++                    }
++                }
++            }
++        }
++    }
++}
++
+ // iq4_xs (136-byte blocks, 8-byte aligned): d, scales_h, scales_l[4], qs[128]. Lane s of an 8-lane group takes
+ // sub-block s (qs[16s..16s+15]: low nibbles = weights 0..15, high nibbles = 16..31), so its x is 32 contiguous floats.
+ // The non-linear 4-bit codebook is looked up with __byte_perm (as get_int_from_table_16), then I2F.S8.
+@@ -547,7 +696,12 @@ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor
+             return false;
+         }
+     } else {
+-        if (src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || src0->ne[2] != 1 || src0->ne[3] != 1 || !ggml_is_contiguous(dst)) {
++        // q8_0 also takes 2..3 columns (verification batches of speculative decoding), the others one. x is read per
++        // lane-owned block (128 B apart across a warp, uncoalesced): at 4+ columns that traffic through the texture
++        // path is the limit and mmvq is faster ([4096 x 14336]: 2 cols 451 vs 512 us, 3: 713 vs 732, 4: 1233 vs 955)
++        const int64_t max_cols = src0->type == GGML_TYPE_Q8_0 ? 3 : 1;
++        if (src1->ne[1] < 1 || src1->ne[1] > max_cols || src1->ne[2] != 1 || src1->ne[3] != 1 || src0->ne[2] != 1 ||
++                src0->ne[3] != 1 || !ggml_is_contiguous(dst) || src1->nb[1] % 16 != 0) {
+             return false;
+         }
+     }
+@@ -628,13 +782,14 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         } break;
+         case GGML_TYPE_Q8_0: {
+             // R rows (chunks) per warp: fewer for small matrices, so that ~2 waves of warps still fill 15 SMX
+-            // (q8_0 [8192 x 256] with R = 4 has only 64 warps)
++            // (q8_0 [8192 x 256] with R = 2 has only 128 warps)
+             constexpr int NW = 8, MINB = 2;
+             const bool narrow = a.nb % 64 != 0;
+             const int units   = narrow ? a.nrows / (64 / a.nb) : a.nrows;
+             const int warps   = 2 * 15 * 16 / max(channels, 1);
+             static const int r_env = getenv("KG_Q8_R") ? atoi(getenv("KG_Q8_R")) : 0; // tuning override
+-            const int R       = r_env ? r_env : units >= 4*warps ? 4 : units >= 2*warps ? 2 : 1;
++            // R = 4 was never faster than R = 2 (more blocks = smaller last wave; 2 blocks/SMX by shared memory)
++            const int R       = r_env ? r_env : units >= 2*warps ? 2 : 1;
+             static const int ks_env = getenv("KG_Q8_KS") ? atoi(getenv("KG_Q8_KS")) : -1; // tuning override
+             const bool ksplit = ks_env >= 0 ? ks_env > 1 : (!narrow && a.nb/64 >= 4 && units < 2*warps);
+             if (ksplit && !narrow && a.nb/64 >= 4) {
+@@ -643,6 +798,33 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+                 kepler_gemv_q8_0<1, NW, MINB, false, KS><<<gks, NW*32, 0, stream>>>(a);
+                 break;
+             }
++            const int ncols = dst->op == GGML_OP_MUL_MAT ? (int) src1->ne[1] : 1;
++            if (ncols > 1) {
++                // R from the row count as above
++                a.s_x_tok = (int64_t) (src1->nb[1] / sizeof(float));
++                a.s_y_tok = (int64_t) (dst->nb[1] / sizeof(float));
++                static const int mcr_env = getenv("KG_Q8_MCR") ? atoi(getenv("KG_Q8_MCR")) : 0; // tuning override
++                const int Rm = mcr_env ? mcr_env : units >= 4*warps ? 4 : units >= 2*warps ? 2 : 1;
++                const dim3 gmc(((units + Rm - 1)/Rm + NW - 1) / NW, 1);
++                for (int c0 = 0; c0 < ncols; c0 += 4) {
++                    kg_args ac = a;
++                    ac.x = a.x + c0*a.s_x_tok;
++                    ac.y = a.y + c0*a.s_y_tok;
++                    const int nc = min(4, ncols - c0);
++#define KG_Q8_MC(RR, NCC) narrow ? kepler_gemv_q8_0_mc<RR, NW, MINB, true,  NCC><<<gmc, NW*32, 0, stream>>>(ac) \
++                                 : kepler_gemv_q8_0_mc<RR, NW, MINB, false, NCC><<<gmc, NW*32, 0, stream>>>(ac)
++#define KG_Q8_MC_R(NCC) switch (Rm) { case 4: KG_Q8_MC(4, NCC); break; case 2: KG_Q8_MC(2, NCC); break; default: KG_Q8_MC(1, NCC); break; }
++                    switch (nc) {
++                        case 4:  KG_Q8_MC_R(4); break;
++                        case 3:  KG_Q8_MC_R(3); break;
++                        case 2:  KG_Q8_MC_R(2); break;
++                        default: KG_Q8_MC_R(1); break;
++                    }
++#undef KG_Q8_MC_R
++#undef KG_Q8_MC
++                }
++                break;
++            }
+             const dim3 grid(((units + R - 1)/R + NW - 1) / NW, channels);
+ #define KG_Q8_LAUNCH(RR) narrow ? kepler_gemv_q8_0<RR, NW, MINB, true><<<grid, NW*32, 0, stream>>>(a) \
+                                 : kepler_gemv_q8_0<RR, NW, MINB, false><<<grid, NW*32, 0, stream>>>(a)
+-- 
+2.34.1
+

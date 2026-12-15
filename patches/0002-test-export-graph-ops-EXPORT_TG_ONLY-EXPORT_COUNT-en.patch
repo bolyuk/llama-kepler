@@ -1,7 +1,7 @@
 From c877f80ce8a81b8a7441d4c92c42860559080626 Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Mon, 14 Dec 2026 22:35:42 +0000
-Subject: [PATCH 02/14] test-export-graph-ops: EXPORT_TG_ONLY / EXPORT_COUNT
+Subject: [PATCH 02/18] test-export-graph-ops: EXPORT_TG_ONLY / EXPORT_COUNT
  env for per-token op profiles (bench tooling)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

@@ -37,7 +37,7 @@ mean KLD 0.00045, 99.9% KLD 0.0098, same top-1 99.5%, PPL ratio 1.0006 ± 0.0012
 (Greedy text diverges after a few tokens: near-tie flips between q8_1-quantized x in mmvq and exact F32 x here.)
 (The abort on the missing nc converter for K-quants in the cuBLAS path is fixed in 0005: gather + contiguous convert.)
 
-## Current state (patches 0001-0014), tg128 / pp512 t/s, K40c ECC off, app clocks 875 MHz
+## Current state (patches 0001-0018), tg128 / pp512 t/s, K40c ECC off, app clocks 875 MHz
 | model (Q4_K_M) | baseline tg | now tg | now tg, `GGML_CUDA_GRAPHS_PRE_VOLTA=1` | pp512 |
 |---|---|---|---|---|
 | Qwen3.5-4B | 21.8 | 36.6 | **37.6** (+72%) | 275 (unchanged) |
@@ -104,3 +104,38 @@ Op-sum calibration vs this real run: real ≈ 0.89 x the `test-backend-ops perf`
 - SQRT / GATED_DELTA_NET NaN, CPY ERR=inf: random inputs outside the op domain.
 - TOP_K "fail": the generic file test compares order; the built-in `test_top_k` ({1088,2048}, k=512) compares sets and passes.
 - FLASH_ATTN_EXT illegal address on replay only; real pp512 at depth 1536 / 3584 runs fine.
+
+### Patches 0015-0018 (second night)
+Found with a small `LD_PRELOAD` kernel profiler (`bench/kprof.cpp`: cudaEventRecord around every cudaLaunchKernel,
+per kernel + grid; nvprof from CUDA 11.8 segfaults on driver 470, ncu/nsys do not support Kepler). It sees the real
+fused graph, unlike the op-by-op replay: 8-layer Qwen4 slice = 376 launches / token, GPU busy 8.9 of ~10 ms.
+- 0015 get_rows: one warp per row for rows <= 256 wide (the block-per-row kernel idled half of each block and ran
+  4096 tiny blocks in latency-bound waves): QSA KV gather [128 x 4096] f16 86 -> 25 us, [128 x 1088] 26 -> 9.5 us.
+- 0016 q8_0 GEMV: 2-3 columns (MTP / speculative verification), weights converted once for all columns:
+  [4096 x 14336] 2 cols 451 us vs mmvq 512. At 4+ columns the per-lane-block x loads (128 B apart across a warp)
+  saturate the texture path and mmvq stays. R (rows per warp) 4 -> 2: never slower, [4096 x 2048] 66 -> 59 us.
+- 0017 gated_delta_net: lanes own 4 consecutive state rows -> float4 state/k/q accesses: 42.6 -> 34.5 us per layer.
+- 0018 **sparse flash attention below Turing**. QSA (Qwen4) wants FA over K/V row lists, which the CUDA backend
+  supports only with the MMA kernel ("Flash Attention over K/V rows not supported" in the log) -> llama falls back
+  to a dense mask over the whole cache, so tg fell with context. The tile kernel already had a sparse instance
+  (mask compacted to row lists, only selected cells loaded), compiled and launched for HIP only. Enabled for
+  NVIDIA without MMA, 1-4 queries, when <= 1/3 of the cache is selected (`GGML_CUDA_FA_SPARSE=0` = old path).
+  D 256 / GQA 12 / 2048 selected / 1 query: 16k 706 -> 197 us, 32k 1398 -> 217 us, 64k 2772 -> 256 us.
+
+Qwen4 8-layer slice (2 of its layers are attention), tg64 t/s vs context depth:
+| depth | 0 | 4k | 16k | 32k |
+|---|---|---|---|---|
+| dense FA (before 0018) | 101 | 96.1 | 88.1 | 80.2 |
+| 0018 | 101 | 96.1 (dense, half the cache selected) | **95.2** | **93.5** |
+Full model has 10 attention layers: at 32k this is ~9 ms/token less (dense attention would cost ~+10 ms there).
+Rejected: forcing the FA vec kernel (225 vs 145 us tile at 4k), iq4_xs GEMV with one 8-lane group per row
+(53-67 vs 52.6 us), GDN with 1/2 warps per block (no change).
+
+Quality after 0015-0018, Qwen3.5-9B Q4_K_M, `llama-perplexity -c 256 --chunks 6 -ub 1` (decode path) vs a CPU-only
+reference (`CUDA_VISIBLE_DEVICES=` for the base): KLD 0.0040, same top 98.2% (stock mmvq path: 0.0042, 98.0%).
+Note: `-ngl 0` is not a CPU reference in a CUDA build (big matmuls are still offloaded -> KLD exactly 0).
+
+MTP (`--spec-type draft-mtp`) runs on Kepler: mechanics OK on the slice (its acceptance is meaningless there, ~1%,
+since the MTP head gets the wrong hidden state). Per-pass cost vs 1 token: 2 tokens 1.2-1.35x, 3 tokens 1.45x,
+4 tokens 1.8x (experts scale with tokens, lm_head runs per draft). Estimate for the full model at ~75% acceptance:
++20-30% tg; needs the rig to measure.

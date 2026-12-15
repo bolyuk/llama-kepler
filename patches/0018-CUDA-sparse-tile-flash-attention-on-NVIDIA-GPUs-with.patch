@@ -1,0 +1,144 @@
+From b6015f78b166f45f25f0ecb04071ea4c54dded7f Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 03:55:46 +0000
+Subject: [PATCH 18/18] CUDA: sparse tile flash attention on NVIDIA GPUs
+ without MMA (Kepler..Pascal)
+
+Below Turing the CUDA backend has no K/V row lists (ggml_flash_attn_ext_rows),
+so QSA models (Qwen4) fall back to a dense mask over the whole cache while
+passing the number of selected cells as n_kv_max. The tile kernel already
+has a sparse instance (compacted mask -> row lists) but it was compiled and
+launched for HIP only. Enable it for one to four queries when at most a
+third of the cache is selected (GGML_CUDA_FA_SPARSE=0 disables).
+
+K40c, D 256, GQA 12, 2048 selected cells, 1 query: 16k 706 -> 197 us,
+32k 1398 -> 217 us, 64k 2772 -> 256 us. Qwen4 8-layer slice tg64 at
+32k context: 80.2 -> 93.5 t/s. Adds test cases for D 256 / GQA 8 and
+D 128 / GQA 4 with n_kv_max.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fattn-tile.cuh | 23 +++++++++++++++++++++--
+ ggml/src/ggml-cuda/fattn.cu       | 27 +++++++++++++++++++++++++++
+ tests/test-backend-ops.cpp        |  8 ++++++++
+ 3 files changed, 56 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 850ea96..0a183c3 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -437,6 +437,10 @@ static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
+ }
+ 
+ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
++#else
++// NVIDIA GPUs without the MMA kernel (Kepler..Pascal) get no K/V row lists (ggml_flash_attn_ext_rows); the dense
++// fallback still passes the number of selected cells as n_kv_max, so the sparse instance gathers only those.
++bool ggml_cuda_flash_attn_ext_tile_nv_shall_use_sparse(const int cc, const ggml_tensor * dst);
+ #endif // GGML_USE_HIP
+ 
+ // Function that performs a single iteration in for the KQ matrix multiplication:
+@@ -806,12 +810,13 @@ static __global__ void flash_attn_tile(
+ 
+     // Skip unused kernel variants for faster compilation:
+ 
+-#ifndef GCN
++    // sparse variants: GCN, and NVIDIA GPUs without the MMA kernel (see ggml_cuda_flash_attn_ext_tile_nv_shall_use_sparse)
++#if defined(GGML_USE_HIP) && !defined(GCN)
+     if constexpr (use_sparse) {
+         NO_DEVICE_CODE;
+         return;
+     }
+-#endif // GCN
++#endif // defined(GGML_USE_HIP) && !defined(GCN)
+ 
+     static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed && !use_kv_rows), "bad sparse configuration");
+ 
+@@ -1190,6 +1195,20 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+ 
+     constexpr size_t nbytes_shared = 0;
+ 
++#ifndef GGML_USE_HIP
++    if constexpr (!bias_indexed && !use_kv_rows && !use_logit_softcap && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 &&
++                  DKQ == DV && (DKQ == 128 || DKQ == 256) && ncols2 >= 4) {
++        if (ggml_cuda_flash_attn_ext_tile_nv_shall_use_sparse(cc, dst)) {
++            const int nwarps = ggml_cuda_fattn_tile_get_nthreads(type_K, type_V, DKQ, DV, ncols2, cc) / warp_size;
++            const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, ncols2, cc);
++            fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, 1, ncols2, use_logit_softcap, false, type_K, type_V, false, true>;
++            launch_fattn<DV, 1, ncols2, T_K, T_V>
++                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, true, warp_size);
++            return;
++        }
++    }
++#endif // GGML_USE_HIP
++
+ #ifdef GGML_USE_HIP
+     if constexpr (!bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(type_K, type_V, DKQ, DV, ncols2, use_logit_softcap)) {
+         if (ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 733fa8a..38d1d1f 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -345,6 +345,33 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+ }
+ #endif // GGML_USE_HIP
+ 
++#ifndef GGML_USE_HIP
++bool ggml_cuda_flash_attn_ext_tile_nv_shall_use_sparse(const int cc, const ggml_tensor * dst) {
++    static const bool enabled = [] {
++        const char * e = getenv("GGML_CUDA_FA_SPARSE");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * mask = dst->src[3];
++
++    const int n_kv_max = ggml_get_op_params_i32(dst, 4);
++    const int64_t n_kv = K->ne[1];
++
++    float max_bias = 0.0f;
++    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
++
++    if (!enabled || !GGML_CUDA_CC_IS_NVIDIA(cc) || turing_mma_available(cc) || !mask || mask->ne[0] != n_kv ||
++            mask->ne[1] < Q->ne[1] || mask->ne[2] != 1 || dst->src[5] || n_kv_max <= 0 || max_bias != 0.0f) {
++        return false;
++    }
++    // decode and draft verification only (the sparse launch takes one query per block), and only when it skips
++    // most of the cache: K40c, Qwen4 (QSA, 2051 selected cells), 8-layer slice, tg t/s dense -> sparse:
++    // 4k cells 96.1 -> 94.8 (half selected: dense is better), 16k 88.1 -> 95.2, 32k 80.2 -> 93.5
++    return Q->ne[1] <= 4 && 3*int64_t(n_kv_max) <= n_kv;
++}
++#endif // GGML_USE_HIP
++
+ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
+ #ifdef GGML_USE_MUSA
+     GGML_UNUSED_VARS(cc, dst, ncols1, ncols2);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 8829a27..fad5c5e 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -16484,6 +16484,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,   512));
+     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 2}, 4096, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,   768));
+     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2304));
++    // sparse tile kernel on NVIDIA GPUs without the MMA kernel: decode / drafts with GQA (Qwen4 QSA: D 256, GQA 8)
++    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
++    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 16384, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2051));
++    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 4096,  2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
++    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 4096,  4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 1000));
++    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, { 4, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 1024));
+     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, { 8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+ 
+@@ -16606,6 +16612,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ 
+     // sparse mask with large batch size
+     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
++    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 16384, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2051));
++    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 16384, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,    0));
+     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
+     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,   512));
+     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  2048));
+-- 
+2.34.1
+

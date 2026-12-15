@@ -1,7 +1,7 @@
 From c20c532716cd9ea919fe202a3efe130496677ca9 Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Mon, 14 Dec 2026 23:29:59 +0000
-Subject: [PATCH 07/14] CUDA: Kepler q5_K GEMV (shared template with q4_K)
+Subject: [PATCH 07/18] CUDA: Kepler q5_K GEMV (shared template with q4_K)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
