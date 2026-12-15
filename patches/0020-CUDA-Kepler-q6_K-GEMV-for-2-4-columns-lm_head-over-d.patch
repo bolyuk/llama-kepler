@@ -1,7 +1,7 @@
 From a98c634e154e92608cea159cbcb2fe8c7bcf7efb Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Tue, 15 Dec 2026 04:27:49 +0000
-Subject: [PATCH 20/20] CUDA: Kepler q6_K GEMV for 2-4 columns (lm_head over
+Subject: [PATCH 20/28] CUDA: Kepler q6_K GEMV for 2-4 columns (lm_head over
  draft tokens)
 
 x for all columns is kept in registers and each weight block is

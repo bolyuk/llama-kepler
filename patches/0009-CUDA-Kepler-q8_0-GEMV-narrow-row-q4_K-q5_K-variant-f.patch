@@ -1,7 +1,7 @@
 From d4303ec2190dff4c63ab649d21d6ebe674bf38db Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Tue, 15 Dec 2026 00:49:28 +0000
-Subject: [PATCH 09/18] CUDA: Kepler q8_0 GEMV, narrow-row q4_K/q5_K variant
+Subject: [PATCH 09/28] CUDA: Kepler q8_0 GEMV, narrow-row q4_K/q5_K variant
  for K < 2048
 
 q8_0: 64-block chunks staged in shared memory (34-byte blocks are only 2-byte aligned),

@@ -187,3 +187,21 @@ Tried and dropped: plain `ld.global` for q6_K weights (4.4 ms), per-row precompu
 register array made the MINB=5 variants spill); 8-byte banks for the other kernels (no change).
 Open: q8_0 [2048 x 12288] at 187 GB/s - a warp loads, waits and decodes its rows in lockstep (one 2176-byte chunk per
 row at K = 2048); a sequential-rows kernel with next-row prefetch is on branch `wip-q8-seq`, untested.
+
+## Bare-metal rig: K40m (cc 3.5) + K40c (cc 3.7), full Qwen4-35B-A3B (2026-12-15)
+Host: Celeron G1610 (PCIe 2.0, no AVX), 4 GB DDR3. K40m in the CPU x16 slot, K40c in a PCH x4 slot. ECC off on both.
+Model `Qwen4-35B-A3B-abliterated-Mix-33G.gguf` (attention/GDN/hc q8_0, experts iq4_xs/q4_K/q5_K, lm_head q6_K),
+`-ngl 99 -fa 1 -ot per_layer_token_embd=CPU`, `GGML_CUDA_GRAPHS_PRE_VOLTA=1` (without it tg 29 -> 22).
+- llama-bench: **tg128 29.2 t/s, pp512 143**. `-ts` K40m/K40c: 50/50 29.18, 45/55 29.38, 41/59 OOM.
+- llama-server, 256 tokens: 28.0; `--backend-sampling` 29.2 (skips the 1 MB logits copy per token).
+- MTP (`--spec-type draft-mtp`) is a net loss here: n-max 1 25-27.5 t/s at 44-55 % acceptance, n-max 2 18-23.
+  A 2-token verify step costs ~1.6x a 1-token step (57 vs 36 ms). With `--backend-sampling` acceptance collapses
+  after the first request (82 % -> 2-15 %, also with `-np 1`) - an upstream state issue.
+- 0028 q4_K/q5_K launch config per compute capability: cc 3.5 has half the registers per SM, so the cc 3.7 config
+  (R4 NW8 MINB2) runs at half occupancy there; R4 NW2 MINB10 on cc 3.5: Qwen3.5-9B tg K40m 22.51 -> 23.30.
+  q6_K on cc 3.5: no better config (x alone holds ~80 registers; lower caps spill).
+Where a full-model token goes (`bench/kprof.cpp`, now with per-device event pools for multi-GPU):
+34.8 ms wall, ~31.5 ms GPU time in graphs, ~1290 kernel launches. Weights read per token: 3.0 GB (8 of 256 experts)
+-> 11.6 ms at 260 GB/s, i.e. ~95 GB/s effective now. Mid-size q8_0 GEMVs (~2 MB matrices, 20-70 us, 70-100 GB/s,
+latency-bound) ~10 ms/token; attn_qkv_gate q8_0 [2048 x 12288] 187 us (143 GB/s) x 30 = 5.6 ms; ~600 kernels under
+15 us ~3-4 ms; f32 router `ffn_gate_inp` 84 MB/token at 88 GB/s.

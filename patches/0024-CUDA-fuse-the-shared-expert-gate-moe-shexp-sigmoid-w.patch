@@ -1,7 +1,7 @@
 From 871299d209e73e2ce36d65e59fe3279f056d63c8 Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Tue, 15 Dec 2026 09:04:21 +0000
-Subject: [PATCH 24/25] CUDA: fuse the shared-expert gate: moe + shexp *
+Subject: [PATCH 24/28] CUDA: fuse the shared-expert gate: moe + shexp *
  sigmoid(w . x) in one kernel
 
 Qwen3Next / Qwen4 gate the shared expert with a one-row F32 MUL_MAT, SIGMOID,

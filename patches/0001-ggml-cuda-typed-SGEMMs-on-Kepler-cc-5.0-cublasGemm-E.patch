@@ -1,7 +1,7 @@
 From 27d371a319bb653d5f9f1fb1701b3ccb2c0f36d9 Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Mon, 14 Dec 2026 22:35:42 +0000
-Subject: [PATCH 01/18] ggml-cuda: typed SGEMMs on Kepler (cc < 5.0),
+Subject: [PATCH 01/28] ggml-cuda: typed SGEMMs on Kepler (cc < 5.0),
  cublasGemm*Ex is unsupported there
 
 Force F32 compute in the cuBLAS path and use cublasSgemmStridedBatched / cublasSgemmBatched

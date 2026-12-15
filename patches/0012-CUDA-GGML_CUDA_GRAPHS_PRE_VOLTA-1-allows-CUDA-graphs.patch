@@ -1,7 +1,7 @@
 From eb63d9b62d72e05e36cb2a246f322d28c036ae3e Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Tue, 15 Dec 2026 01:12:12 +0000
-Subject: [PATCH 12/18] CUDA: GGML_CUDA_GRAPHS_PRE_VOLTA=1 allows CUDA graphs
+Subject: [PATCH 12/28] CUDA: GGML_CUDA_GRAPHS_PRE_VOLTA=1 allows CUDA graphs
  below Volta
 
 Kepler K40, tg128: Qwen3.5-9B 23.9 -> 24.3, 4B 36.6 -> 37.6 tok/s; PPL identical.

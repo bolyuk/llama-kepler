@@ -1,0 +1,190 @@
+From 6aedb58dcfee7c1ce73345592574d489d7196c6b Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 15:06:47 +0100
+Subject: [PATCH 28/28] CUDA Kepler: q4_K/q5_K GEMV launch config per compute
+ capability (K40m +3.5%)
+
+cc 3.5 (GK110B, K40m) has half the registers (64K) and shared memory (48 KB)
+per SM of cc 3.7 (K40c, K80). The launch configs were tuned on a K40c, where
+the 105-113 register q4_K kernel fits 4 blocks of 8 warps per SM; on a K40m
+only 2 fit. cc 3.5 now uses R=4 rows per warp in 2-warp blocks with a
+10-block minimum (96 registers, 20 warps per SM).
+
+Qwen3.5-9B Q4_K_M tg128 on a K40m: 22.51 -> 23.30 t/s. K40c unchanged
+(25.79; the cc 3.5 config costs it 0.5-1.5%).
+
+The staged q6_K kernel keeps its config on both: lower register caps
+(96 or 80) spill at 4-8 rows per warp, and capping rows per warp at 2 is
+slower (K40m 23.28 -> 22.5-23.2). Its config is selectable for tuning.
+
+Tuning overrides: KG_Q45_CFG=0..7, KG_Q6_CFG=0..6.
+MUL_MAT, MUL_MAT_ID and MUL_MAT_FUSION pass on K40m and K40c.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 118 ++++++++++++++++++++++--------
+ 1 file changed, 89 insertions(+), 29 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 99a13f5..704c2ea 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -430,6 +430,30 @@ static void kg_launch_q6_K_st(const kg_args & a, const int channels, cudaStream_
+     kepler_gemv_q6_K_st<NW, MINB, RPW><<<grid, NW*32, 0, stream>>>(a);
+ }
+ 
++// rows per warp by row count (K40c: 248320 -> 8, 4096..12288 -> 4 / 2, 1024 -> 1); rows < 1024 use 4-warp blocks
++// MAXRPW caps rows per warp (RPW >= 4 spills below ~126 registers)
++template <int NW, int MINB, int MAXRPW = 8>
++static void kg_q6_K_st_rpw(const kg_args & a, const int channels, cudaStream_t stream) {
++    if (a.nrows >= 65536) {
++        kg_launch_q6_K_st<NW, MINB, MAXRPW>(a, channels, stream);
++    } else if (a.nrows >= 8192) {
++        kg_launch_q6_K_st<NW, MINB, (MAXRPW < 4 ? MAXRPW : 4)>(a, channels, stream);
++    } else if (a.nrows >= 2048) {
++        kg_launch_q6_K_st<NW, MINB, 2>(a, channels, stream);
++    } else {
++        kg_launch_q6_K_st<NW, MINB, 1>(a, channels, stream);
++    }
++}
++
++// (NW, MINB) of the staged q6_K kernel, see kg_q45_cfg for why cc 3.5 differs; KG_Q6_CFG overrides (tuning)
++static int kg_q6_cfg(const int cc) {
++    static const int env = getenv("KG_Q6_CFG") ? atoi(getenv("KG_Q6_CFG")) : -1;
++    if (env >= 0) {
++        return env;
++    }
++    return cc == 350 ? 0 : 0;
++}
++
+ // q6_K with NC = 2..4 columns (plain mul_mat, e.g. lm_head over the draft tokens of speculative decoding): the x
+ // loads are coalesced here, so x of every column stays in registers; each row's 16 weights per step are converted once.
+ template <int R, bool M2, int NC>
+@@ -1025,6 +1049,48 @@ static int kg_narrow_nb() {
+     return v;
+ }
+ 
++// cc 3.5 (GK110/GK110B, e.g. K40m) has half the registers (64K) and shared memory (48 KB) per SM of cc 3.7 (GK180/GK210,
++// K40c/K80): launch configs tuned on the K40c fit half as many blocks per SM there. Config index -> (R, NW, MINB);
++// KG_Q45_CFG overrides (tuning).
++static int kg_q45_cfg(const int cc) {
++    static const int env = getenv("KG_Q45_CFG") ? atoi(getenv("KG_Q45_CFG")) : -1;
++    if (env >= 0) {
++        return env;
++    }
++    return cc == 350 ? 7 : 0; // 9B tg128 on K40m: 22.51 -> 23.30 (R4 NW2 MINB10, 96 regs, 20 warps/SM); K40c keeps 0
++}
++
++template <bool Q5, int R, int NW, int MINB>
++static void kg_launch_q45(const kg_args & a, const int channels, cudaStream_t stream) {
++    if (a.nb < kg_narrow_nb()) {
++        const dim3 grid(((a.nrows + 4*R - 1)/(4*R) + NW - 1) / NW, channels);
++        kepler_gemv_q45_K<Q5, R, NW, MINB, 1><<<grid, NW*32, 0, stream>>>(a);
++        return;
++    }
++    const dim3 grid(((a.nrows + R - 1)/R + NW - 1) / NW, channels);
++    kepler_gemv_q45_K<Q5, R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
++}
++
++template <bool Q5>
++static void kg_launch_q45_cfg(const kg_args & a, const int channels, cudaStream_t stream, const int cfg) {
++    switch (cfg) {
++        case 1:  kg_launch_q45<Q5, 4, 8, 3>(a, channels, stream); break;
++        case 2:  kg_launch_q45<Q5, 2, 8, 3>(a, channels, stream); break;
++        case 3:  kg_launch_q45<Q5, 2, 8, 4>(a, channels, stream); break;
++        case 4:  kg_launch_q45<Q5, 4, 4, 5>(a, channels, stream); break;
++        case 5:  kg_launch_q45<Q5, 2, 4, 8>(a, channels, stream); break;
++        case 6:  kg_launch_q45<Q5, 4, 4, 6>(a, channels, stream); break;
++        case 7:  kg_launch_q45<Q5, 4, 2, 10>(a, channels, stream); break;
++        default: kg_launch_q45<Q5, 4, 8, 2>(a, channels, stream); break;
++    }
++}
++
++template <int R, int NW, int MINB>
++static void kg_launch_q4_glu(const kg_args & a, const int channels, cudaStream_t stream) {
++    const dim3 grid(((a.nrows + R/2 - 1)/(R/2) + NW - 1) / NW, channels);
++    kepler_gemv_q45_K<false, R, NW, MINB, 4, true><<<grid, NW*32, 0, stream>>>(a);
++}
++
+ static bool kepler_gemv_enabled() {
+     static const bool enabled = [] {
+         const char * e = getenv("GGML_CUDA_KEPLER_GEMV");
+@@ -1129,24 +1195,10 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+     cudaStream_t stream = ctx.stream();
+     switch (src0->type) {
+         case GGML_TYPE_Q4_K: {
+-            constexpr int R = 4, NW = 8, MINB = 2;
+-            if (a.nb < kg_narrow_nb()) {
+-                const dim3 grid(((a.nrows + 4*R - 1)/(4*R) + NW - 1) / NW, channels);
+-                kepler_gemv_q45_K<false, R, NW, MINB, 1><<<grid, NW*32, 0, stream>>>(a);
+-                break;
+-            }
+-            const dim3 grid(((a.nrows + R - 1)/R + NW - 1) / NW, channels);
+-            kepler_gemv_q45_K<false, R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
++            kg_launch_q45_cfg<false>(a, channels, stream, kg_q45_cfg(ggml_cuda_info().devices[ctx.device].cc));
+         } break;
+         case GGML_TYPE_Q5_K: {
+-            constexpr int R = 4, NW = 8, MINB = 2;
+-            if (a.nb < kg_narrow_nb()) {
+-                const dim3 grid(((a.nrows + 4*R - 1)/(4*R) + NW - 1) / NW, channels);
+-                kepler_gemv_q45_K<true, R, NW, MINB, 1><<<grid, NW*32, 0, stream>>>(a);
+-                break;
+-            }
+-            const dim3 grid(((a.nrows + R - 1)/R + NW - 1) / NW, channels);
+-            kepler_gemv_q45_K<true, R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
++            kg_launch_q45_cfg<true>(a, channels, stream, kg_q45_cfg(ggml_cuda_info().devices[ctx.device].cc));
+         } break;
+         case GGML_TYPE_Q6_K: {
+             constexpr int R = 4, NW = 4, MINB = 4;
+@@ -1168,17 +1220,18 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+             const bool st_ok = st_env && a.nb % 8 == 0 && (uintptr_t) src0->data % 16 == 0 && a.row_stride % 16 == 0 &&
+                 (a.ids == nullptr || a.s_expert % 16 == 0);
+             if (st_ok) {
+-                // rows per warp by row count (K40c: 248320 -> 8, 4096..12288 -> 4 / 2, 1024 -> 1, 512 -> 4-warp blocks)
+-                if (a.nrows >= 65536) {
+-                    kg_launch_q6_K_st<8, 2, 8>(a, channels, stream);
+-                } else if (a.nrows >= 8192) {
+-                    kg_launch_q6_K_st<8, 2, 4>(a, channels, stream);
+-                } else if (a.nrows >= 2048) {
+-                    kg_launch_q6_K_st<8, 2, 2>(a, channels, stream);
+-                } else if (a.nrows >= 1024) {
+-                    kg_launch_q6_K_st<8, 2, 1>(a, channels, stream);
+-                } else {
++                if (a.nrows < 1024) {
+                     kg_launch_q6_K_st<4, 4, 1>(a, channels, stream);
++                    break;
++                }
++                switch (kg_q6_cfg(ggml_cuda_info().devices[ctx.device].cc)) {
++                    case 1:  kg_q6_K_st_rpw<2, 10>(a, channels, stream); break;
++                    case 2:  kg_q6_K_st_rpw<4, 5>(a, channels, stream); break;
++                    case 3:  kg_q6_K_st_rpw<8, 3>(a, channels, stream); break;
++                    case 4:  kg_q6_K_st_rpw<2, 10, 2>(a, channels, stream); break;
++                    case 5:  if (a.nrows >= 8192) { kg_q6_K_st_rpw<8, 2>(a, channels, stream); } else { kg_q6_K_st_rpw<2, 10, 2>(a, channels, stream); } break;
++                    case 6:  kg_q6_K_st_rpw<4, 4, 2>(a, channels, stream); break;
++                    default: kg_q6_K_st_rpw<8, 2>(a, channels, stream); break;
+                 }
+                 break;
+             }
+@@ -1426,9 +1479,16 @@ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tenso
+             kepler_gemv_iq4_xs<R, NW, MINB, true><<<grid, NW*32, 0, stream>>>(a);
+         } break;
+         case GGML_TYPE_Q4_K: {
+-            constexpr int R = 4, NW = 8, MINB = 2;
+-            const dim3 grid(((a.nrows + R/2 - 1)/(R/2) + NW - 1) / NW, channels);
+-            kepler_gemv_q45_K<false, R, NW, MINB, 4, true><<<grid, NW*32, 0, stream>>>(a);
++            switch (kg_q45_cfg(ggml_cuda_info().devices[ctx.device].cc)) {
++                case 1:  kg_launch_q4_glu<4, 8, 3>(a, channels, stream); break;
++                case 2:  kg_launch_q4_glu<2, 8, 3>(a, channels, stream); break;
++                case 3:  kg_launch_q4_glu<2, 8, 4>(a, channels, stream); break;
++                case 4:  kg_launch_q4_glu<4, 4, 5>(a, channels, stream); break;
++                case 5:  kg_launch_q4_glu<2, 4, 8>(a, channels, stream); break;
++                case 6:  kg_launch_q4_glu<4, 4, 6>(a, channels, stream); break;
++                case 7:  kg_launch_q4_glu<4, 2, 10>(a, channels, stream); break;
++                default: kg_launch_q4_glu<4, 8, 2>(a, channels, stream); break;
++            }
+         } break;
+         case GGML_TYPE_Q8_0: { // 1 up + 1 gate row per warp; small matrices in 4-warp blocks as in the plain GEMV
+             if (channels == 1 && (int64_t) a.nrows*a.row_stride < (4 << 20)) {
+-- 
+2.34.1
+

@@ -1,7 +1,7 @@
 From c5df81431581ac90bd594be9055d0e1c40e68450 Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Tue, 15 Dec 2026 01:02:10 +0000
-Subject: [PATCH 11/18] CUDA: Kepler iq4_xs GEMV (codebook via byte_perm,
+Subject: [PATCH 11/28] CUDA: Kepler iq4_xs GEMV (codebook via byte_perm,
  I2F.S8)
 
 Qwen4 expert gate/up MUL_MAT_ID [2048 x 512 x 8 of 256]: 88.7 -> 52.7 us on K40.

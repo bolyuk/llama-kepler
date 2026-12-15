@@ -12,15 +12,17 @@
 #include <algorithm>
 
 typedef cudaError_t (*launch_t)(const void *, dim3, dim3, void **, size_t, cudaStream_t);
-struct rec { const void * f; unsigned g; cudaEvent_t a, b; };
+struct rec { const void * f; unsigned g; cudaEvent_t a, b; int dev; };
 static std::vector<rec> pending;
-static std::vector<cudaEvent_t> pool;
+static std::map<int, std::vector<cudaEvent_t>> pools; static double dev_ms[8]; static long dev_n[8];
 static std::map<std::pair<const void *, unsigned>, std::pair<long, double>> acc;
 static std::mutex mtx;
 static long n_launch = 0, skip = -1, seq0 = -1, seqn = 0;
 static std::vector<std::pair<const void *, unsigned>> seq;
 
-static cudaEvent_t get_ev() {
+static int cur_dev() { int d = 0; cudaGetDevice(&d); return d; }
+static cudaEvent_t get_ev(int d) {
+    auto & pool = pools[d];
     if (!pool.empty()) { cudaEvent_t e = pool.back(); pool.pop_back(); return e; }
     cudaEvent_t e; cudaEventCreate(&e); return e;
 }
@@ -28,8 +30,8 @@ static void drain() {
     for (auto & r : pending) {
         cudaEventSynchronize(r.b);
         float ms = 0; cudaEventElapsedTime(&ms, r.a, r.b);
-        auto & x = acc[{r.f, r.g}]; x.first++; x.second += ms;
-        pool.push_back(r.a); pool.push_back(r.b);
+        auto & x = acc[{r.f, r.g}]; x.first++; x.second += ms; dev_ms[r.dev & 7] += ms; dev_n[r.dev & 7]++;
+        pools[r.dev].push_back(r.a); pools[r.dev].push_back(r.b);
     }
     pending.clear();
 }
@@ -43,18 +45,69 @@ extern "C" cudaError_t cudaLaunchKernel(const void * f, dim3 g, dim3 b, void ** 
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(s, &cs);
     if (cs != cudaStreamCaptureStatusNone || n_launch++ < skip) return real(f, g, b, args, sh, s);
-    cudaEvent_t a = get_ev(), e = get_ev();
+    const int dv = cur_dev();
+    cudaEvent_t a = get_ev(dv), e = get_ev(dv);
     cudaEventRecord(a, s);
     cudaError_t r = real(f, g, b, args, sh, s);
     cudaEventRecord(e, s);
-    pending.push_back({f, (unsigned) (g.x*g.y*g.z) * 2048u + b.x, a, e});
-    if (pending.size() >= 4096) drain();
+    pending.push_back({f, (unsigned) (g.x*g.y*g.z) * 2048u + b.x, a, e, dv});
+    if (pending.size() >= 256) drain();
     return r;
 }
 
+// CUDA graphs: GPU time of each cudaGraphLaunch (events around it) + wall time between the first and last launch
+#include <chrono>
+typedef cudaError_t (*glaunch_t)(cudaGraphExec_t, cudaStream_t);
+struct grec { cudaEvent_t a, b; int dev; }; static double gdev_ms[8]; static long gdev_n[8];
+static std::vector<grec> gpending;
+static long g_n = 0; static double g_ms = 0, g_min = 1e9, g_max = 0;
+static std::chrono::steady_clock::time_point g_t0, g_t1;
+static void gdrain() {
+    for (auto & r : gpending) { cudaEventSynchronize(r.b); float ms = 0; cudaEventElapsedTime(&ms, r.a, r.b);
+        g_ms += ms; g_min = std::min(g_min, (double) ms); g_max = std::max(g_max, (double) ms); gdev_ms[r.dev & 7] += ms; gdev_n[r.dev & 7]++; pools[r.dev].push_back(r.a); pools[r.dev].push_back(r.b); }
+    gpending.clear();
+}
+extern "C" cudaError_t cudaGraphLaunch(cudaGraphExec_t ge, cudaStream_t s) {
+    static glaunch_t real = (glaunch_t) dlsym(RTLD_NEXT, "cudaGraphLaunch");
+    std::lock_guard<std::mutex> lk(mtx);
+    if (skip < 0) { const char * e = getenv("KPROF_SKIP"); skip = e ? atol(e) : 0; }
+    static long seen = 0; const char * gs = getenv("KPROF_GSKIP"); static long gskip = gs ? atol(gs) : 20;
+    if (seen++ < gskip) return real(ge, s);
+    auto now = std::chrono::steady_clock::now(); if (g_n == 0) g_t0 = now; g_t1 = now;
+    const int dv = cur_dev();
+    cudaEvent_t a = get_ev(dv), e = get_ev(dv);
+    cudaEventRecord(a, s); cudaError_t r = real(ge, s); cudaEventRecord(e, s);
+    gpending.push_back({a, e, dv}); g_n++;
+    if (gpending.size() >= 16) gdrain();
+    return r;
+}
+
+// host-side wall time and count of selected CUDA runtime calls (after the first graph launch)
+struct hstat { long n = 0; double ms = 0; long bytes = 0; };
+static std::map<std::string, hstat> hst;
+#define HWRAP_BEGIN auto _t0 = std::chrono::steady_clock::now();
+#define HWRAP_END(name, b) if (g_n > 0) { auto & h = hst[name]; h.n++; h.bytes += (b); h.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _t0).count(); }
+extern "C" cudaError_t cudaStreamSynchronize(cudaStream_t s) {
+    static auto real = (cudaError_t (*)(cudaStream_t)) dlsym(RTLD_NEXT, "cudaStreamSynchronize");
+    HWRAP_BEGIN cudaError_t r = real(s); HWRAP_END("cudaStreamSynchronize", 0) return r; }
+extern "C" cudaError_t cudaMemcpyAsync(void * d, const void * src, size_t n, cudaMemcpyKind k, cudaStream_t s) {
+    static auto real = (cudaError_t (*)(void *, const void *, size_t, cudaMemcpyKind, cudaStream_t)) dlsym(RTLD_NEXT, "cudaMemcpyAsync");
+    HWRAP_BEGIN cudaError_t r = real(d, src, n, k, s);
+    HWRAP_END(k == cudaMemcpyHostToDevice ? "cudaMemcpyAsync H2D" : k == cudaMemcpyDeviceToHost ? "cudaMemcpyAsync D2H" : "cudaMemcpyAsync other", n) return r; }
+extern "C" cudaError_t cudaMemcpy(void * d, const void * src, size_t n, cudaMemcpyKind k) {
+    static auto real = (cudaError_t (*)(void *, const void *, size_t, cudaMemcpyKind)) dlsym(RTLD_NEXT, "cudaMemcpy");
+    HWRAP_BEGIN cudaError_t r = real(d, src, n, k);
+    HWRAP_END(k == cudaMemcpyHostToDevice ? "cudaMemcpy H2D" : k == cudaMemcpyDeviceToHost ? "cudaMemcpy D2H" : "cudaMemcpy other", n) return r; }
+extern "C" cudaError_t cudaEventSynchronize(cudaEvent_t e) {
+    static auto real = (cudaError_t (*)(cudaEvent_t)) dlsym(RTLD_NEXT, "cudaEventSynchronize");
+    return real(e); }
+extern "C" cudaError_t cudaDeviceSynchronize() {
+    static auto real = (cudaError_t (*)()) dlsym(RTLD_NEXT, "cudaDeviceSynchronize");
+    HWRAP_BEGIN cudaError_t r = real(); HWRAP_END("cudaDeviceSynchronize", 0) return r; }
+
 __attribute__((destructor)) static void report() {
     std::lock_guard<std::mutex> lk(mtx);
-    drain();
+    drain(); gdrain();
     std::vector<std::pair<double, std::pair<const void *, unsigned>>> v;
     double tot = 0; long cnt = 0;
     for (auto & kv : acc) { v.push_back({kv.second.second, kv.first}); tot += kv.second.second; cnt += kv.second.first; }
@@ -62,6 +115,10 @@ __attribute__((destructor)) static void report() {
     const char * out = getenv("KPROF_OUT");
     FILE * fp = out ? fopen(out, "w") : stderr;
     fprintf(fp, "KPROF total %.3f ms, %ld launches\n", tot, cnt);
+    if (g_n > 1) fprintf(fp, "GRAPHS %ld launches, GPU %.3f ms (avg %.1f us, min %.1f, max %.1f), wall first->last launch %.3f ms\n",
+        g_n, g_ms, 1000*g_ms/g_n, 1000*g_min, 1000*g_max, std::chrono::duration<double, std::milli>(g_t1 - g_t0).count());
+    for (int d = 0; d < 8; d++) { if (dev_n[d]) fprintf(fp, "DEV %d kernels n=%ld %.3f ms\n", d, dev_n[d], dev_ms[d]); if (gdev_n[d]) fprintf(fp, "DEV %d graphs n=%ld %.3f ms\n", d, gdev_n[d], gdev_ms[d]); }
+    for (auto & kv : hst) fprintf(fp, "HOST %-24s n=%7ld  %9.3f ms  avg %7.1f us  %10ld bytes\n", kv.first.c_str(), kv.second.n, kv.second.ms, 1000*kv.second.ms/kv.second.n, kv.second.bytes);
     for (auto & p : v) {
         Dl_info di; const char * name = "?"; unsigned long off = 0; const char * lib = "?";
         if (dladdr(p.second.first, &di)) { if (di.dli_sname) name = di.dli_sname; off = (unsigned long) p.second.first - (unsigned long) di.dli_fbase; lib = di.dli_fname; }
