@@ -1,0 +1,205 @@
+From 871299d209e73e2ce36d65e59fe3279f056d63c8 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 09:04:21 +0000
+Subject: [PATCH 24/25] CUDA: fuse the shared-expert gate: moe + shexp *
+ sigmoid(w . x) in one kernel
+
+Qwen3Next / Qwen4 gate the shared expert with a one-row F32 MUL_MAT, SIGMOID,
+MUL and ADD: four launches, the MUL_MAT on a single block. One block per
+token now computes the dot product and the gated sum (the elementwise
+operands are loaded before the reduction). GGML_CUDA_FUSE_SHEXP_GATE=0
+disables it. K40c Qwen4 slice: 10.3 + 6.1 + 7.0 + 7.0 -> 12.7 us per layer
+(profiler times), tg128 107.1 -> 107.9 t/s. New SHEXP_GATE_FUSION tests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fusion.cu | 111 +++++++++++++++++++++++++++++++++++
+ tests/test-backend-ops.cpp   |  36 ++++++++++++
+ 2 files changed, 147 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 9fb3d9a..ba29f0c 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1867,6 +1867,111 @@ static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggm
+ }
+ 
+ // MUL -> ADD -> SIGMOID -> SCALE of the hyper-connection pre/post weights (deepseek4, glm5-next)
++// shared-expert gate (Qwen3Next / Qwen4): out = moe + shexp * sigmoid(w . x) with w one F32 row, per token.
++// One block per token instead of four launches (MUL_MAT with a single output row, SIGMOID, MUL, ADD); on Kepler each
++// launch costs ~5 us and the one-row MUL_MAT ran on a single block.
++static __global__ void k_shexp_gate(const float * __restrict__ w, const float * __restrict__ x, const float * __restrict__ shexp,
++        const float * moe, float * dst, const int n, const int64_t sx, const int64_t ss, const int64_t sm, const int64_t sd) {
++    const int64_t t = blockIdx.x;
++    x += t*sx; shexp += t*ss; moe += t*sm; dst += t*sd;
++    // the elementwise operands do not depend on the gate: load them before the reduction (latency overlap)
++    constexpr int E = 8;
++    float sv[E], mv[E];
++#pragma unroll
++    for (int e = 0; e < E; ++e) {
++        const int i = threadIdx.x + e*blockDim.x;
++        sv[e] = i < n ? shexp[i] : 0.0f;
++        mv[e] = i < n ? moe[i]   : 0.0f;
++    }
++    float s = 0.0f;
++    for (int i = threadIdx.x; i < n; i += blockDim.x) {
++        s = fmaf(w[i], x[i], s);
++    }
++    __shared__ float red[32];
++    s = warp_reduce_sum(s);
++    if ((threadIdx.x & 31) == 0) {
++        red[threadIdx.x / 32] = s;
++    }
++    __syncthreads();
++    if (threadIdx.x < 32) {
++        s = threadIdx.x < blockDim.x / 32 ? red[threadIdx.x] : 0.0f;
++        s = warp_reduce_sum(s);
++        if (threadIdx.x == 0) {
++            red[0] = s;
++        }
++    }
++    __syncthreads();
++    const float g = 1.0f / (1.0f + expf(-red[0]));
++#pragma unroll
++    for (int e = 0; e < E; ++e) {
++        const int i = threadIdx.x + e*blockDim.x;
++        if (i < n) {
++            dst[i] = mv[e] + sv[e] * g;
++        }
++    }
++    for (int i = threadIdx.x + E*blockDim.x; i < n; i += blockDim.x) {
++        dst[i] = moe[i] + shexp[i] * g;
++    }
++}
++
++static int ggml_cuda_try_fuse_shexp_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    static const bool enabled = !getenv("GGML_CUDA_FUSE_SHEXP_GATE") || atoi(getenv("GGML_CUDA_FUSE_SHEXP_GATE")) != 0;
++    if (!enabled || !cuda_ctx->stream_context().concurrent_events.empty()) {
++        return 0;
++    }
++    const ggml_op ops[4] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
++    int idxs[4];
++    int j = i;
++    for (int k = 0; k < 4; ++k, ++j) {
++        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
++            ++j;
++        }
++        if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != ops[k]) {
++            return 0;
++        }
++        idxs[k] = j;
++    }
++    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, &idxs[3], 1)) {
++        return 0;
++    }
++    const ggml_tensor * mm  = cgraph->nodes[idxs[0]];
++    const ggml_tensor * sig = cgraph->nodes[idxs[1]];
++    const ggml_tensor * mul = cgraph->nodes[idxs[2]];
++    ggml_tensor *       add = cgraph->nodes[idxs[3]];
++    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != mm || ggml_get_src_scale(mm, 0) != nullptr) {
++        return 0;
++    }
++    const ggml_tensor * shexp = mul->src[1] == sig ? mul->src[0] : mul->src[0] == sig ? mul->src[1] : nullptr;
++    const ggml_tensor * moe   = add->src[1] == mul ? add->src[0] : add->src[0] == mul ? add->src[1] : nullptr;
++    if (shexp == nullptr || moe == nullptr) {
++        return 0;
++    }
++    const ggml_tensor * w = mm->src[0];
++    const ggml_tensor * x = mm->src[1];
++    const int64_t n = w->ne[0], nt = x->ne[1];
++    if (w->type != GGML_TYPE_F32 || ggml_nelements(w) != n || !ggml_is_contiguous(w) || n > INT_MAX ||
++            mm->ne[0] != 1 || mm->ne[1] != nt || sig->type != GGML_TYPE_F32) {
++        return 0;
++    }
++    for (const ggml_tensor * t : { x, shexp, moe, (const ggml_tensor *) add }) {
++        if (t->type != GGML_TYPE_F32 || t->ne[0] != n || t->ne[1] != nt || t->ne[2] != 1 || t->ne[3] != 1 ||
++                t->nb[0] != sizeof(float)) {
++            return 0;
++        }
++    }
++    // dst may alias moe element for element (in place), nothing else
++    const bool moe_in_place = moe->data == add->data && moe->nb[1] == add->nb[1];
++    if (ggml_cuda_tensors_overlap(x, add) || ggml_cuda_tensors_overlap(shexp, add) || ggml_cuda_tensors_overlap(w, add) ||
++            (!moe_in_place && ggml_cuda_tensors_overlap(moe, add))) {
++        return 0;
++    }
++    k_shexp_gate<<<(unsigned) nt, 256, 0, cuda_ctx->stream()>>>((const float *) w->data, (const float *) x->data,
++        (const float *) shexp->data, (const float *) moe->data, (float *) add->data, (int) n,
++        x->nb[1] / sizeof(float), shexp->nb[1] / sizeof(float), moe->nb[1] / sizeof(float), add->nb[1] / sizeof(float));
++    CUDA_CHECK(cudaGetLastError());
++    return idxs[3] - i;
++}
++
+ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     const ggml_op ops[4] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
+     int idxs[4];
+@@ -1982,6 +2087,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         }
+     }
+ 
++    if (node->op == GGML_OP_MUL_MAT && !scaled_mm) {
++        if (int n = ggml_cuda_try_fuse_shexp_gate(cuda_ctx, cgraph, i)) {
++            return n;
++        }
++    }
++
+     if (node->op == GGML_OP_MUL) {
+         ggml_cuda_moe_weighted_reduction_match match;
+         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index f538352..260d62d 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4802,6 +4802,36 @@ struct test_add_unary_mul : public test_case {
+     }
+ };
+ 
++// out = moe + shexp * sigmoid(w . x) (shared-expert gate of Qwen3Next / Qwen4)
++struct test_shexp_gate_fusion : public test_case {
++    const int64_t n;
++    const int64_t nt;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "SHEXP_GATE_FUSION";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    std::string vars() override {
++        return VARS_TO_STR2(n, nt);
++    }
++
++    test_shexp_gate_fusion(int64_t n = 2048, int64_t nt = 1) : n(n), nt(nt) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
++        ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, nt);
++        ggml_tensor * shexp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, nt);
++        ggml_tensor * moe   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, nt);
++        ggml_tensor * g     = ggml_sigmoid(ctx, ggml_mul_mat(ctx, w, x));
++        ggml_tensor * out   = ggml_add(ctx, moe, ggml_mul(ctx, shexp, g));
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ struct test_unary_scale_fusion : public test_case {
+     const ggml_unary_op op;
+     const ggml_type type;
+@@ -13157,6 +13187,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // fused [SCALE ->] UNARY [-> SCALE] chains
+     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+         test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_EXP,        type, { 256, 16, 1, 1 }, -0.5f, 0.0f, 2.0f, 0.0f, "pre_post"));
++        if (type == GGML_TYPE_F32) {
++            for (int64_t nt : {1, 3, 8}) {
++                test_cases.emplace_back(new test_shexp_gate_fusion(2048, nt));
++            }
++            test_cases.emplace_back(new test_shexp_gate_fusion(1000, 2));
++        }
+         test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SIGMOID,    type, { 256, 16, 1, 1 }, 0.25f, 0.0f, 2.0f, 0.0f, "pre_post"));
+         test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SIGMOID,    type, { 133,  7, 1, 1 }, 0.25f, 0.0f, 2.0f, 0.0f, "pre_post"));
+         test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SILU,       type, { 256, 16, 1, 1 }, 0.25f, 0.0f, 1.0f, 0.0f, "pre"));
+-- 
+2.34.1
+

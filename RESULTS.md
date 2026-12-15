@@ -37,7 +37,7 @@ mean KLD 0.00045, 99.9% KLD 0.0098, same top-1 99.5%, PPL ratio 1.0006 ± 0.0012
 (Greedy text diverges after a few tokens: near-tie flips between q8_1-quantized x in mmvq and exact F32 x here.)
 (The abort on the missing nc converter for K-quants in the cuBLAS path is fixed in 0005: gather + contiguous convert.)
 
-## Current state (patches 0001-0020), tg128 / pp512 t/s, K40c ECC off, app clocks 875 MHz
+## Current state (patches 0001-0025), tg128 / pp512 t/s, K40c ECC off, app clocks 875 MHz
 | model (Q4_K_M) | baseline tg | now tg | now tg, `GGML_CUDA_GRAPHS_PRE_VOLTA=1` | pp512 |
 |---|---|---|---|---|
 | Qwen3.5-4B | 21.8 | 36.6 | **37.6** (+72%) | 275 (unchanged) |
@@ -151,3 +151,22 @@ since the MTP head gets the wrong hidden state). Per-pass cost vs 1 token: 2 tok
 | 0020, us | 349 | **505** | **614** | **745** |
   Tuning: R=4 rows/warp, 4 warps, minBlocks 2. R=8 hits the 255-register cap (and spills at 4 cols): 539/632/806.
   R=2: 638/875/999. All MUL_MAT / MUL_MAT_ID test-backend-ops cases pass.
+
+### Patches 0021-0025 (fewer conversions, fewer launches)
+Finding: the single-token q8_0 / iq4_xs GEMVs were partly bound by the int8 -> float conversion. Measured on the K40c
+(`bench/ops.cu`): PRMT ~64/clk/SMX, FFMA ~150, I2F.S8 32. MoE iq4_xs 8 x [2048 x 512]: 51 us, with the arithmetic
+removed 27 us, with nothing but loads of the same bytes (`bench/tlb.cu`, also rules out TLB misses for scattered
+experts) 24 us.
+- 0021 q8_0 / iq4_xs: byte biased to unsigned, float 0.5 + u/65536 by one PRMT, offset removed with sum(x).
+  q8_0 [2048 x 12288] 158 -> 140 us, [2048 x 8192] 109 -> 98; iq4_xs MoE 52.5 -> 51.2. Slower in the K-split and the
+  multi-column kernels (kept on I2F there). KLD vs CPU unchanged (4B requantized Q8_0 0.00073 -> 0.00075, IQ4_XS 0.0049).
+- 0022 q8_0 small matrices (< 4 MB): 4-warp blocks, 5 per SMX (the 2 KB/warp staging buffer capped 8-warp blocks at 2);
+  K split with 2 rows per warp. Qwen4 hc up [256 x 8192] 24.2 -> 21.0 us, hc down [8192 x 260] 24.0 -> 22.4.
+- 0023 **gate/up/SWIGLU fusion** in the Kepler GEMV (upstream fuses only in mmvq/mmvf, from Volta on): one x load for
+  both matrices, silu(gate)*up in the epilogue. MoE 2 x 51 + 6 -> 78 us, shared expert 2 x 13 + 6 -> 20 us.
+- 0024 shared-expert gate (one-row F32 MUL_MAT, SIGMOID, MUL, ADD) -> one kernel.
+- 0025 q8_0 GEMV epilogue: SCALE + SILU of the leading rows (Qwen4 hc_*_down_inject) -> one launch instead of three.
+Qwen4 8-layer slice, kernel launches per token 376 -> ~276; tg128 (graphs on) 101.7 -> ~107.5 t/s.
+Tried and dropped: issuing two K steps of loads at once for short MoE rows, next-chunk register prefetch for q8_0,
+R = 4 in the q8_0 K split, PRMT in the multi-column q8_0 (2 cols 452 -> 489 us).
+Qwen3.5-9B KLD (decode path, same base as before): 0.000645, top-1 98.95% - unchanged.

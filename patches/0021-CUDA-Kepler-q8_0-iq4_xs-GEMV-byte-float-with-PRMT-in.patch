@@ -1,0 +1,203 @@
+From 30d4e724b175641fbaff4605620ec136ee12bc88 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 08:29:05 +0000
+Subject: [PATCH 21/25] CUDA: Kepler q8_0 / iq4_xs GEMV: byte -> float with
+ PRMT instead of I2F
+
+Kepler converts only 32 int8 values per clock per SMX (I2F.S8) while PRMT runs
+at 64, and the single-token q8_0 and iq4_xs kernels were partly bound by it.
+Bytes are biased to unsigned (q8_0: q ^ 0x80, iq4_xs: codebook + 128) and
+turned into 0.5 + u/65536 by one PRMT; the offset is removed with sum(x):
+sum(q*x) = 65536*sum(f*x) - 32896*sum(x).
+
+K40c: q8_0 [2048 x 12288] 158 -> 140 us, [2048 x 8192] 109 -> 98,
+[4096 x 2048] 59 -> 56; iq4_xs MoE 8 x [2048 x 512] 52.5 -> 51.2.
+Qwen4 8-layer slice tg128 101.5 -> 103.6 t/s, Qwen3.5-4B IQ4_XS 33.1 -> 33.9.
+KLD vs CPU unchanged (4B Q8_0 0.00073 -> 0.00075, IQ4_XS 0.00490 both).
+The K-split and multi-column q8_0 kernels keep I2F (slower with PRMT there).
+KG_Q8_P=0 selects the I2F path (A/B).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 82 +++++++++++++++++++++++--------
+ 1 file changed, 62 insertions(+), 20 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 474bfac..c5b242c 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -156,6 +156,9 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q45_K(
+ }
+ 
+ #define KG_B2F(t, k) __int_as_float(__byte_perm((t), 0x3F000000u, 0x7044u | ((k) << 8)))  // 0.5 + byte/256
++// 0.5 + byte/65536 for any byte value (KG_B2F puts the byte next to the exponent: only bytes < 128 there).
++// One PRMT (64/clk/SMX on Kepler) instead of an I2F (32/clk/SMX); the 0.5 offset is removed with sum(x).
++#define KG_B2F16(t, k) __int_as_float(__byte_perm((t), 0x3F000000u, 0x7404u | ((k) << 4)))
+ 
+ // aligned 32-bit word at p (p is 4-aligned if M2 == false, 2-aligned otherwise)
+ template <bool M2>
+@@ -348,7 +351,8 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q6_K_mc(const
+ // KS > 1 (WIDE only, few long rows, e.g. [8192 x 260]): KS warps of a block split one row group along K, partial sums
+ //        are added through shared memory.
+ #define KG_Q8_CHUNK_WORDS 544
+-template <int R, int NW, int MINB, bool NARROW, int KS = 1>
++// P: int8 -> (q ^ 0x80) as an unsigned byte -> KG_B2F16 instead of I2F.S8; sum(q*x) = 65536*sum(f*x) - 32896*sum(x)
++template <int R, int NW, int MINB, bool NARROW, int KS = 1, bool P = true>
+ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_args a) {
+     static_assert(KS == 1 || (!NARROW && NW % KS == 0), "K split: wide rows only");
+     __shared__ uint32_t sbuf[NW][KG_Q8_CHUNK_WORDS];
+@@ -418,6 +422,17 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_
+                 xv[h][i] = __ldg(xp + i);
+             }
+         }
++        float sxb[2] = {0.0f, 0.0f}; // 32896*sum(x) per block (P)
++        if (P) {
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++#pragma unroll
++                for (int i = 0; i < 8; ++i) {
++                    sxb[h] += (xv[h][i].x + xv[h][i].y) + (xv[h][i].z + xv[h][i].w);
++                }
++                sxb[h] *= 32896.0f;
++            }
++        }
+ #pragma unroll
+         for (int r = 0; r < R; ++r) {
+             __syncwarp();
+@@ -441,10 +456,21 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_
+ #pragma unroll
+                 for (int i = 0; i < 8; ++i) {
+                     const uint32_t q = __byte_perm(w[h][i], w[h][i+1], sel[h]);
+-                    s = fmaf((float) (int8_t) (q      ), xv[h][i].x, s);
+-                    s = fmaf((float) (int8_t) (q >>  8), xv[h][i].y, s);
+-                    s = fmaf((float) (int8_t) (q >> 16), xv[h][i].z, s);
+-                    s = fmaf((float) (int8_t) (q >> 24), xv[h][i].w, s);
++                    if (P) {
++                        const uint32_t u = q ^ 0x80808080u;
++                        s = fmaf(KG_B2F16(u, 0), xv[h][i].x, s);
++                        s = fmaf(KG_B2F16(u, 1), xv[h][i].y, s);
++                        s = fmaf(KG_B2F16(u, 2), xv[h][i].z, s);
++                        s = fmaf(KG_B2F16(u, 3), xv[h][i].w, s);
++                    } else {
++                        s = fmaf((float) (int8_t) (q      ), xv[h][i].x, s);
++                        s = fmaf((float) (int8_t) (q >>  8), xv[h][i].y, s);
++                        s = fmaf((float) (int8_t) (q >> 16), xv[h][i].z, s);
++                        s = fmaf((float) (int8_t) (q >> 24), xv[h][i].w, s);
++                    }
++                }
++                if (P) {
++                    s = fmaf(65536.0f, s, -sxb[h]);
+                 }
+                 acc[r][h] = fmaf(d, s, acc[r][h]);
+             }
+@@ -496,7 +522,8 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_
+ 
+ // q8_0 with NC = 2..4 columns (plain mul_mat; speculative-decoding verification batches): same chunk staging as above,
+ // each row's 2 x 9 words are unpacked into registers once, then the weights are converted once (I2F.S8 is the
+-// bottleneck, 32/clk/SMX) and used for all NC columns. x float4s are loaded per column inside the K loop (L1 / tex).
++// bottleneck, 32/clk/SMX) and used for all NC columns. The PRMT conversion of kepler_gemv_q8_0 is slower here
++// (2 cols 452 -> 489 us: the per-column sum(x) adds up, and x loads are the limit at 2+ columns). x float4s are loaded per column inside the K loop (L1 / tex).
+ // Column strides: a.s_x_tok / a.s_y_tok (floats).
+ template <int R, int NW, int MINB, bool NARROW, int NC>
+ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0_mc(const kg_args a) {
+@@ -651,20 +678,32 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0_mc(const
+ #define KG_IQ4NL_T2 0x26190D01u //                  1   13  25  38
+ #define KG_IQ4NL_T3 0x71594535u //                 53   69  89 113
+ 
++// the same codebook + 128 as unsigned bytes (1 .. 241)
++#define KG_IQ4NL_B0 0x3F2D1801u
++#define KG_IQ4NL_B1 0x766A5D4Fu
++#define KG_IQ4NL_B2 0xA6998D81u
++#define KG_IQ4NL_B3 0xF1D9C5B5u
++
+ // 8 nibbles of q -> lo: the codebook bytes of the 4 low nibbles, hi: of the 4 high nibbles (byte order kept)
++// BIASED: codebook + 128 (unsigned), for the PRMT byte -> float conversion
++template <bool BIASED = false>
+ static __device__ __forceinline__ void kg_iq4nl_lookup(const uint32_t q, uint32_t & lo, uint32_t & hi) {
+     const uint32_t sel = 0x32103210u | ((q & 0x88888888u) >> 1);
+     uint32_t t[2];
+ #pragma unroll
+     for (int i = 0; i < 2; ++i) {
+-        const uint32_t l = __byte_perm(KG_IQ4NL_T0, KG_IQ4NL_T1, q >> (16*i));
+-        const uint32_t h = __byte_perm(KG_IQ4NL_T2, KG_IQ4NL_T3, q >> (16*i));
++        const uint32_t l = __byte_perm(BIASED ? KG_IQ4NL_B0 : KG_IQ4NL_T0, BIASED ? KG_IQ4NL_B1 : KG_IQ4NL_T1, q >> (16*i));
++        const uint32_t h = __byte_perm(BIASED ? KG_IQ4NL_B2 : KG_IQ4NL_T2, BIASED ? KG_IQ4NL_B3 : KG_IQ4NL_T3, q >> (16*i));
+         t[i] = __byte_perm(l, h, sel >> (16*i));
+     }
+     lo = __byte_perm(t[0], t[1], 0x6420);
+     hi = __byte_perm(t[0], t[1], 0x7531);
+ }
+ 
++// Codebook bytes + 128 become floats 0.5 + u/65536 with one PRMT (KG_B2F16) instead of an I2F.S8 each (Kepler
++// converts 32 values per clock per SMX, PRMT runs at 64): sum(v*x) = 65536*sum(f*x) - 32896*sum(x).
++// Still compute-heavy (lookup + conversion ~1.75 PRMT per weight): MoE [2048 x 512] x 8 experts 52.5 -> 51.2 us,
++// with the arithmetic removed it would take 27 us. Issuing two K steps' loads at once (short MoE rows) gave nothing.
+ template <int R, int NW, int MINB>
+ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_iq4_xs(const kg_args a) {
+     const char * W; const float * x; float * y;
+@@ -702,10 +741,13 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_iq4_xs(const k
+         }
+         const float4 * xp = (const float4 *) (x + ib*QK_K + 32*s);
+         float4 xv[8];
++        float sxb = 0.0f;
+ #pragma unroll
+         for (int i = 0; i < 8; ++i) {
+             xv[i] = __ldg(xp + i);
++            sxb += (xv[i].x + xv[i].y) + (xv[i].z + xv[i].w);
+         }
++        sxb *= 32896.0f;
+ #pragma unroll
+         for (int r = 0; r < R; ++r) {
+             const uint32_t qq[4] = {q0[r].x, q0[r].y, q1[r].x, q1[r].y};
+@@ -713,17 +755,14 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_iq4_xs(const k
+ #pragma unroll
+             for (int w = 0; w < 4; ++w) {
+                 uint32_t lo, hi;
+-                kg_iq4nl_lookup(qq[w], lo, hi);
++                kg_iq4nl_lookup<true>(qq[w], lo, hi);
+                 const float4 a = xv[w], c = xv[4 + w]; // weights 4w.., 16+4w..
+-                sum = fmaf((float) (int8_t) (lo      ), a.x, sum);
+-                sum = fmaf((float) (int8_t) (lo >>  8), a.y, sum);
+-                sum = fmaf((float) (int8_t) (lo >> 16), a.z, sum);
+-                sum = fmaf((float) (int8_t) (lo >> 24), a.w, sum);
+-                sum = fmaf((float) (int8_t) (hi      ), c.x, sum);
+-                sum = fmaf((float) (int8_t) (hi >>  8), c.y, sum);
+-                sum = fmaf((float) (int8_t) (hi >> 16), c.z, sum);
+-                sum = fmaf((float) (int8_t) (hi >> 24), c.w, sum);
++                sum = fmaf(KG_B2F16(lo, 0), a.x, sum); sum = fmaf(KG_B2F16(lo, 1), a.y, sum);
++                sum = fmaf(KG_B2F16(lo, 2), a.z, sum); sum = fmaf(KG_B2F16(lo, 3), a.w, sum);
++                sum = fmaf(KG_B2F16(hi, 0), c.x, sum); sum = fmaf(KG_B2F16(hi, 1), c.y, sum);
++                sum = fmaf(KG_B2F16(hi, 2), c.z, sum); sum = fmaf(KG_B2F16(hi, 3), c.w, sum);
+             }
++            sum = fmaf(65536.0f, sum, -sxb);
+             // hd.x = d | scales_h << 16, hd.y = scales_l[0..3]
+             const int ls = ((hd[r].y >> (4*s)) & 0xF) | (((hd[r].x >> (16 + 2*s)) & 3) << 4);
+             const float d = __half2float(__ushort_as_half((unsigned short) (hd[r].x & 0xFFFF)));
+@@ -901,9 +940,10 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+             if (ksplit && !narrow && a.nb/64 >= 4) {
+                 constexpr int KS = 4;
+                 const dim3 gks((units + NW/KS - 1) / (NW/KS), channels);
+-                kepler_gemv_q8_0<1, NW, MINB, false, KS><<<gks, NW*32, 0, stream>>>(a);
++                kepler_gemv_q8_0<1, NW, MINB, false, KS, false><<<gks, NW*32, 0, stream>>>(a); // P: +15% here (registers)
+                 break;
+             }
++            static const bool p_env = !getenv("KG_Q8_P") || atoi(getenv("KG_Q8_P")) != 0; // A/B: 0 = I2F path
+             const int ncols = dst->op == GGML_OP_MUL_MAT ? (int) src1->ne[1] : 1;
+             if (ncols > 1) {
+                 // R from the row count as above
+@@ -932,8 +972,10 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+                 break;
+             }
+             const dim3 grid(((units + R - 1)/R + NW - 1) / NW, channels);
+-#define KG_Q8_LAUNCH(RR) narrow ? kepler_gemv_q8_0<RR, NW, MINB, true><<<grid, NW*32, 0, stream>>>(a) \
+-                                : kepler_gemv_q8_0<RR, NW, MINB, false><<<grid, NW*32, 0, stream>>>(a)
++#define KG_Q8_LAUNCH(RR) p_env ? (narrow ? kepler_gemv_q8_0<RR, NW, MINB, true,  1, true><<<grid, NW*32, 0, stream>>>(a) \
++                                         : kepler_gemv_q8_0<RR, NW, MINB, false, 1, true><<<grid, NW*32, 0, stream>>>(a)) \
++                               : (narrow ? kepler_gemv_q8_0<RR, NW, MINB, true,  1, false><<<grid, NW*32, 0, stream>>>(a) \
++                                         : kepler_gemv_q8_0<RR, NW, MINB, false, 1, false><<<grid, NW*32, 0, stream>>>(a))
+             switch (R) {
+                 case 4:  KG_Q8_LAUNCH(4); break;
+                 case 2:  KG_Q8_LAUNCH(2); break;
+-- 
+2.34.1
+

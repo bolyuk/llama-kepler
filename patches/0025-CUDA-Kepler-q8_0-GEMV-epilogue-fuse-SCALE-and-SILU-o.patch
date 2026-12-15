@@ -1,0 +1,242 @@
+From f7f587f600779b50519b78a820609be9ab7ba60a Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 09:26:40 +0000
+Subject: [PATCH 25/25] CUDA: Kepler q8_0 GEMV epilogue: fuse SCALE and SILU of
+ a leading view
+
+Qwen4 hc_*_down_inject: MUL_MAT [8192 -> 260], SCALE(1/hc), then SILU of
+the first 256 rows (into hc_up) while the last 4 are read later. The q8_0
+GEMV now writes the scaled result and silu of the leading rows itself: one
+launch instead of three, twice per layer. GGML_CUDA_KEPLER_MM_EPILOGUE=0
+disables it. K40c Qwen4 slice: launches per token ~312 -> ~276, tg128
+106.4 -> 106.8-107.8 t/s (within run-to-run noise). New MM_SCALE_SILU_FUSION tests (K split, small, big and
+narrow q8_0 paths).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fusion.cu       | 55 ++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/kepler-gemv.cu  | 30 +++++++++++++---
+ ggml/src/ggml-cuda/kepler-gemv.cuh |  4 ++-
+ tests/test-backend-ops.cpp         | 39 +++++++++++++++++++++
+ 4 files changed, 123 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index ba29f0c..f0b97f6 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1914,6 +1914,58 @@ static __global__ void k_shexp_gate(const float * __restrict__ w, const float *
+     }
+ }
+ 
++// Kepler q8_0 GEMV + SCALE + SILU of a leading view of the scaled result (Qwen4 hc_*_down_inject: the first rows go
++// through silu into hc_up, the last ones are read later): one launch instead of three
++static int ggml_cuda_try_fuse_kepler_mm_scale_silu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    static const bool enabled = !getenv("GGML_CUDA_KEPLER_MM_EPILOGUE") || atoi(getenv("GGML_CUDA_KEPLER_MM_EPILOGUE")) != 0;
++    if (!enabled || !cuda_ctx->stream_context().concurrent_events.empty()) {
++        return 0;
++    }
++    const ggml_op ops[3] = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY };
++    int idxs[3];
++    int j = i;
++    for (int k = 0; k < 3; ++k, ++j) {
++        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
++            ++j;
++        }
++        if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != ops[k]) {
++            return 0;
++        }
++        idxs[k] = j;
++    }
++    const int outputs[2] = { idxs[1], idxs[2] };
++    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outputs, 2)) {
++        return 0;
++    }
++    ggml_tensor * mm    = cgraph->nodes[idxs[0]];
++    ggml_tensor * scale = cgraph->nodes[idxs[1]];
++    ggml_tensor * silu  = cgraph->nodes[idxs[2]];
++    const ggml_tensor * src0 = mm->src[0];
++    const ggml_tensor * src1 = mm->src[1];
++    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
++    if (src0->type != GGML_TYPE_Q8_0 || src1->ne[1] != 1 || ggml_get_src_scale(mm, 0) != nullptr ||
++            !ggml_cuda_kepler_gemv_supported(src0, src1, mm, cc)) {
++        return 0;
++    }
++    if (scale->src[0] != mm || ggml_get_op_params_f32(scale, 1) != 0.0f || scale->type != GGML_TYPE_F32 ||
++            !ggml_are_same_shape(scale, mm) || !ggml_is_contiguous(scale) || ggml_cuda_tensors_overlap(scale, src1)) {
++        return 0;
++    }
++    // silu reads a contiguous leading part of the scaled vector (a view at offset 0, or all of it)
++    const ggml_tensor * sin = silu->src[0];
++    const bool lead_view = sin == scale || (sin->view_src == scale && sin->view_offs == 0 && sin->data == scale->data);
++    if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || !lead_view || sin->ne[1] != 1 || sin->ne[0] > scale->ne[0] ||
++            silu->type != GGML_TYPE_F32 || !ggml_is_contiguous(silu) || silu->ne[0] != sin->ne[0] ||
++            ggml_cuda_tensors_overlap(silu, scale) || ggml_cuda_tensors_overlap(silu, src1)) {
++        return 0;
++    }
++    ggml_tensor mm_out = *mm; // the GEMV writes the SCALE result directly
++    mm_out.data = scale->data;
++    ggml_cuda_kepler_gemv(*cuda_ctx, src0, src1, &mm_out, ggml_get_op_params_f32(scale, 0), (float *) silu->data,
++        (int) silu->ne[0]);
++    return idxs[2] - i;
++}
++
+ static int ggml_cuda_try_fuse_shexp_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     static const bool enabled = !getenv("GGML_CUDA_FUSE_SHEXP_GATE") || atoi(getenv("GGML_CUDA_FUSE_SHEXP_GATE")) != 0;
+     if (!enabled || !cuda_ctx->stream_context().concurrent_events.empty()) {
+@@ -2091,6 +2143,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         if (int n = ggml_cuda_try_fuse_shexp_gate(cuda_ctx, cgraph, i)) {
+             return n;
+         }
++        if (int n = ggml_cuda_try_fuse_kepler_mm_scale_silu(cuda_ctx, cgraph, i)) {
++            return n;
++        }
+     }
+ 
+     if (node->op == GGML_OP_MUL) {
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 89483d2..e71b85f 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -28,8 +28,24 @@ struct kg_args {
+     int64_t s_y_slot, s_y_tok;  // floats
+     int64_t ids_s0, ids_s1;     // int32 elements
+     int nrows, nb, n_used, ne11;
++    // q8_0 MUL_MAT epilogue fusion (SCALE + SILU of a leading view, Qwen4 hc_*_down_inject): y = out_scale * W x,
++    // y_silu[i] = silu(y[i]) for i < n_silu
++    bool    fused_out;
++    float   out_scale;
++    float * y_silu;
++    int     n_silu;
+ };
+ 
++static __device__ __forceinline__ void kg_store(const kg_args & a, float * y, const int i, float v) {
++    if (a.fused_out) {
++        v *= a.out_scale;
++        if (a.y_silu != nullptr && i < a.n_silu) {
++            a.y_silu[i] = v / (1.0f + expf(-v));
++        }
++    }
++    y[i] = v;
++}
++
+ // returns false for a skipped expert (negative id): its rows of the result are zero
+ static __device__ __forceinline__ bool kg_channel(const kg_args & a, const char * & W, const float * & x, float * & y,
+         const char ** W2 = nullptr) {
+@@ -548,7 +564,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_
+             for (int i = 0; i < KS; ++i) {
+                 v += red[warp + i][lane];
+             }
+-            y[unit0 + lane] = v;
++            kg_store(a, y, unit0 + lane, v);
+         }
+     } else if (GLU) {
+ #pragma unroll
+@@ -564,7 +580,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_
+         for (int r = 0; r < R; ++r) {
+             const float v = warp_reduce_sum(acc[r][0] + acc[r][1]);
+             if (lane == 0 && unit0 + r < nrows) {
+-                y[unit0 + r] = v;
++                kg_store(a, y, unit0 + r, v);
+             }
+         }
+     } else {
+@@ -578,7 +594,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_
+                 }
+                 const int b = lane + 32*h;
+                 if (b % nb == 0 && unit0 + r < nunits) {
+-                    y[(unit0 + r)*rpc + b/nb] = v;
++                    kg_store(a, y, (unit0 + r)*rpc + b/nb, v);
+                 }
+             }
+         }
+@@ -931,8 +947,14 @@ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor
+     return ggml_get_src_scale(dst, 0) == nullptr;
+ }
+ 
+-void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
++        const float out_scale, float * y_silu, const int n_silu) {
+     kg_args a = {};
++    a.fused_out = out_scale != 1.0f || y_silu != nullptr;
++    a.out_scale = out_scale;
++    a.y_silu    = y_silu;
++    a.n_silu    = n_silu;
++    GGML_ASSERT(!a.fused_out || (src0->type == GGML_TYPE_Q8_0 && dst->op == GGML_OP_MUL_MAT && src1->ne[1] == 1));
+     a.W = (const char *) src0->data;
+     a.x = (const float *) src1->data;
+     a.y = (float *) dst->data;
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cuh b/ggml/src/ggml-cuda/kepler-gemv.cuh
+index 1e72668..cb0d9d5 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cuh
++++ b/ggml/src/ggml-cuda/kepler-gemv.cuh
+@@ -3,7 +3,9 @@
+ 
+ // Kepler (cc < 5.0) GEMV for quantized weights with an F32 vector, see kepler-gemv.cu
+ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
+-void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
++// out_scale / y_silu / n_silu (q8_0 MUL_MAT, one token only): dst = out_scale * src0 src1, y_silu[i] = silu(dst[i]), i < n_silu
++void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
++        float out_scale = 1.0f, float * y_silu = nullptr, int n_silu = 0);
+ 
+ // the same for a gate/up pair with its SWIGLU (one token): glu = silu(gate) * up in one launch
+ bool ggml_cuda_kepler_gemv_glu_supported(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, int cc);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 260d62d..f652b0e 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4802,6 +4802,41 @@ struct test_add_unary_mul : public test_case {
+     }
+ };
+ 
++// y = scale * (W x); out = concat(silu(y[0:n_lo]), y[n_lo:]) (Qwen4 hc_*_down_inject + hc_down silu)
++struct test_mm_scale_silu_fusion : public test_case {
++    const ggml_type type;
++    const int64_t k, n, n_lo;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "MM_SCALE_SILU_FUSION";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    std::string vars() override {
++        return VARS_TO_STR4(type, k, n, n_lo);
++    }
++
++    test_mm_scale_silu_fusion(ggml_type type = GGML_TYPE_Q8_0, int64_t k = 8192, int64_t n = 260, int64_t n_lo = 256)
++        : type(type), k(k), n(n), n_lo(n_lo) {}
++
++    double max_nmse_err() override {
++        return 5e-4; // as MUL_MAT: the CPU reference quantizes x for q8_0
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * w   = ggml_new_tensor_2d(ctx, type, k, n);
++        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
++        ggml_tensor * y   = ggml_scale(ctx, ggml_mul_mat(ctx, w, x), 0.25f);
++        ggml_tensor * lo  = ggml_silu(ctx, ggml_view_2d(ctx, y, n_lo, 1, y->nb[1], 0));
++        ggml_tensor * hi  = ggml_view_2d(ctx, y, n - n_lo, 1, y->nb[1], ggml_row_size(y->type, n_lo));
++        ggml_tensor * out = ggml_concat(ctx, lo, ggml_cont(ctx, hi), 0);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ // out = moe + shexp * sigmoid(w . x) (shared-expert gate of Qwen3Next / Qwen4)
+ struct test_shexp_gate_fusion : public test_case {
+     const int64_t n;
+@@ -13192,6 +13227,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+                 test_cases.emplace_back(new test_shexp_gate_fusion(2048, nt));
+             }
+             test_cases.emplace_back(new test_shexp_gate_fusion(1000, 2));
++            test_cases.emplace_back(new test_mm_scale_silu_fusion(GGML_TYPE_Q8_0, 8192, 260, 256)); // K split
++            test_cases.emplace_back(new test_mm_scale_silu_fusion(GGML_TYPE_Q8_0, 2048, 512, 500)); // small wide
++            test_cases.emplace_back(new test_mm_scale_silu_fusion(GGML_TYPE_Q8_0, 2048, 8192, 8000)); // big wide
++            test_cases.emplace_back(new test_mm_scale_silu_fusion(GGML_TYPE_Q8_0, 256, 8192, 8000)); // narrow
+         }
+         test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SIGMOID,    type, { 256, 16, 1, 1 }, 0.25f, 0.0f, 2.0f, 0.0f, "pre_post"));
+         test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SIGMOID,    type, { 133,  7, 1, 1 }, 0.25f, 0.0f, 2.0f, 0.0f, "pre_post"));
+-- 
+2.34.1
+

@@ -1,0 +1,414 @@
+From 59ab66bf3d80ff2f38048c672d84fecc378cd021 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 08:58:39 +0000
+Subject: [PATCH 23/25] CUDA: Kepler GEMV: fused gate/up/SWIGLU for one token
+ (q8_0, q4_K, iq4_xs)
+
+Upstream fuses MUL_MAT(_ID) gate + up + GLU only in mmvq/mmvf, and not
+below Volta; on Kepler that was three launches per FFN. The Kepler GEMV
+kernels now take a GLU variant: a warp computes R/2 rows of up and the same
+rows of gate from one x load and writes silu(gate) * up. Wide rows only
+(q8_0 K % 2048 == 0, q4_K / iq4_xs K >= 2048). GGML_CUDA_KEPLER_GLU=0
+disables it.
+
+K40c, Qwen4 slice: MoE gate+up+glu (iq4_xs, 8 x [2048 x 512]) 2 x 51 + 6
+-> 78 us, shared expert (q8_0) 2 x 13 + 6 -> 20 us; tg128 105.2 -> 107.4
+t/s; KLD vs unfused 0.000000, top-1 100%. New MUL_MAT_FUSION test cases
+with K = 2048 (plain, MoE, broadcast x, skipped experts).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fusion.cu       |   9 ++
+ ggml/src/ggml-cuda/kepler-gemv.cu  | 186 +++++++++++++++++++++++++----
+ ggml/src/ggml-cuda/kepler-gemv.cuh |   4 +
+ tests/test-backend-ops.cpp         |  14 +++
+ 4 files changed, 191 insertions(+), 22 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index cc3dbad..9fb3d9a 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -5,6 +5,7 @@
+ #include "fp8.cuh"
+ #include "gated_delta_net.cuh"
+ #include "inkling2.cuh"
++#include "kepler-gemv.cuh"
+ #include "mm.cuh"
+ #include "mmq-few.cuh"
+ #include "mmvf.cuh"
+@@ -2297,6 +2298,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+                 continue;
+             }
+ 
++            // Kepler: gate/up/SWIGLU in one GEMV launch (upstream fuses only in mmvq/mmvf, and only from Volta on)
++            if (ggml_cuda_kepler_gemv_glu_supported(up, gate, glu, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
++                ggml_cuda_kepler_gemv_glu(*cuda_ctx, up, gate, glu);
++                fused_mul_mat_vec = true;
++                fused_node_count  = 3;
++                break;
++            }
++
+             const ggml_tensor * src0 = up->src[0];
+             const ggml_tensor * src1 = up->src[1];
+             const ggml_tensor * ids  = op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index f67f10e..89483d2 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -18,6 +18,7 @@
+ // expert index is read from ids on the device (no host sync, CUDA-graph friendly)
+ struct kg_args {
+     const char    * W;          // src0 data
++    const char    * W2;         // GLU fusion: gate weights (same layout as W = up), else nullptr
+     const float   * x;          // src1 data
+     float         * y;          // dst data
+     const int32_t * ids;        // nullptr for mul_mat
+@@ -30,37 +31,57 @@ struct kg_args {
+ };
+ 
+ // returns false for a skipped expert (negative id): its rows of the result are zero
+-static __device__ __forceinline__ bool kg_channel(const kg_args & a, const char * & W, const float * & x, float * & y) {
++static __device__ __forceinline__ bool kg_channel(const kg_args & a, const char * & W, const float * & x, float * & y,
++        const char ** W2 = nullptr) {
+     const int c = blockIdx.y;
+     const int e = c % a.n_used, t = c / a.n_used;
+     const int expert = a.ids ? a.ids[e*a.ids_s0 + t*a.ids_s1] : 0;
+     W = a.W + expert*a.s_expert;
++    if (W2) {
++        *W2 = a.W2 + expert*a.s_expert;
++    }
+     x = a.x + (e % a.ne11)*a.s_x_slot + t*a.s_x_tok;
+     y = a.y + e*a.s_y_slot + t*a.s_y_tok;
+     return expert >= 0;
+ }
+ 
++// GLU (gate/up/SWIGLU fusion, one token): a warp's R rows are R/2 rows of up (W) and the same R/2 rows of gate (W2);
++// x is loaded once for both and y = silu(gate) * up is written. Saves the second GEMV launch and the GLU kernel.
++template <bool GLU, int R>
++static __device__ __forceinline__ const char * kg_wsel(const char * W, const char * W2, const int r) {
++    return GLU && r >= R/2 ? W2 : W;
++}
++template <bool GLU, int R>
++static __device__ __forceinline__ int kg_rsel(const int r) {
++    return GLU ? r % (R/2) : r;
++}
++static __device__ __forceinline__ float kg_swiglu(const float g, const float u) {
++    return g / (1.0f + expf(-g)) * u;
++}
++
+ // q4_K and q5_K share the layout (d, dmin, 12 scale bytes); q5_K adds qh[32] before qs: bit 2j / 2j+1 of qh[l] is the
+ // 5th bit of weight l of sub-block 2j / 2j+1. It is ORed into the nibble bytes before the PRMT, values 0..31.
+ // G = 4: the 4 eight-lane groups of a warp take blocks ib = sub, sub+4, ... of the same R rows (wide rows).
+ // G = 1: each eight-lane group takes all blocks of its own R rows, a warp covers 4*R rows (narrow rows: K = 256..1024,
+ //        e.g. MoE down projections with K = 512 would leave half of a G = 4 warp idle).
+-template <bool Q5, int R, int NW, int MINB, int G = 4>
++template <bool Q5, int R, int NW, int MINB, int G = 4, bool GLU = false>
+ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q45_K(
+         const kg_args a) {
+-    const char * W; const float * x; float * y;
+-    const bool active = kg_channel(a, W, x, y);
++    static_assert(!GLU || G == 4, "GLU: wide rows only");
++    constexpr int RH = GLU ? R/2 : R; // output rows per warp (G = 4)
++    const char * W; const float * x; float * y; const char * W2 = nullptr;
++    const bool active = kg_channel(a, W, x, y, GLU ? &W2 : nullptr);
+     const int nrows = a.nrows, nb = a.nb;
+     const int64_t row_stride = a.row_stride;
+     const int lane = threadIdx.x & 31;
+     const int  sub     = lane >> 3;   // G = 4: block within the warp step, G = 1: row group
+-    const int wrow0 = (blockIdx.x*NW + threadIdx.x/32) * R * (4/G);
++    const int wrow0 = (blockIdx.x*NW + threadIdx.x/32) * RH * (4/G);
+     const int row0  = G == 4 ? wrow0 : wrow0 + sub*R;
+     if (wrow0 >= nrows) {
+         return;
+     }
+     if (!active) {
+-        if (lane < R*(4/G) && wrow0 + lane < nrows) {
++        if (lane < RH*(4/G) && wrow0 + lane < nrows) {
+             y[wrow0 + lane] = 0.0f;
+         }
+         return;
+@@ -97,8 +118,8 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q45_K(
+         uint32_t dm[R], s0[R], s1[R], s2[R];
+ #pragma unroll
+         for (int r = 0; r < R; ++r) {
+-            const int row = min(row0 + r, nrows - 1);
+-            const char * b = W + row*row_stride + (int64_t) ib*(Q5 ? sizeof(block_q5_K) : sizeof(block_q4_K));
++            const int row = min(row0 + kg_rsel<GLU, R>(r), nrows - 1);
++            const char * b = kg_wsel<GLU, R>(W, W2, r) + row*row_stride + (int64_t) ib*(Q5 ? sizeof(block_q5_K) : sizeof(block_q4_K));
+             q[r]  = __ldg((const uint4 *) (b + (Q5 ? 48 : 16)) + s);
+             if (Q5) {
+                 qhv[r] = __ldg((const uint4 *) (b + 16) + (s & 1)); // qh bytes l0..l0+15
+@@ -138,6 +159,17 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q45_K(
+             acc[r] = fmaf(d*256.0f, fmaf(scl, al - hsxl, sch*(ah - hsxh)), fmaf(-dmin, fmaf(ml, sxl, mh*sxh), acc[r]));
+         }
+     }
++    if (GLU) {
++#pragma unroll
++        for (int r = 0; r < RH; ++r) {
++            const float u = warp_reduce_sum(acc[r]);
++            const float g = warp_reduce_sum(acc[RH + r]);
++            if (lane == 0 && row0 + r < nrows) {
++                y[row0 + r] = kg_swiglu(g, u);
++            }
++        }
++        return;
++    }
+ #pragma unroll
+     for (int r = 0; r < R; ++r) {
+         float v = acc[r];
+@@ -353,13 +385,15 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q6_K_mc(const
+ #define KG_Q8_CHUNK_WORDS 544
+ // P: int8 -> (q ^ 0x80) as an unsigned byte -> KG_B2F16 instead of I2F.S8; sum(q*x) = 65536*sum(f*x) - 32896*sum(x)
+ // PF: the next K chunk's weights are loaded before the current one is computed (wide rows with several chunks)
+-template <int R, int NW, int MINB, bool NARROW, int KS = 1, bool P = true, bool PF = false>
++template <int R, int NW, int MINB, bool NARROW, int KS = 1, bool P = true, bool PF = false, bool GLU = false>
+ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_args a) {
+     static_assert(KS == 1 || (!NARROW && NW % KS == 0), "K split: wide rows only");
++    static_assert(!GLU || (!NARROW && KS == 1 && R % 2 == 0), "GLU: wide rows, no K split");
++    constexpr int RH = GLU ? R/2 : R; // output units per warp
+     __shared__ uint32_t sbuf[NW][KG_Q8_CHUNK_WORDS];
+     __shared__ float    red[KS > 1 ? NW : 1][R];
+-    const char * W; const float * x; float * y;
+-    const bool active = kg_channel(a, W, x, y);
++    const char * W; const float * x; float * y; const char * W2 = nullptr;
++    const bool active = kg_channel(a, W, x, y, GLU ? &W2 : nullptr);
+     const int nrows = a.nrows, nb = a.nb;
+     const int64_t row_stride = a.row_stride;
+     const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+@@ -368,7 +402,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_
+     const int rpc     = NARROW ? 64 / nb : 1;                 // rows per chunk
+     const int nunits  = NARROW ? nrows / rpc : nrows;         // chunks (NARROW) or rows (WIDE)
+     const int kp      = warp % KS;                            // K part of this warp (KS > 1)
+-    const int unit0   = (blockIdx.x*(NW/KS) + warp/KS) * R;
++    const int unit0   = (blockIdx.x*(NW/KS) + warp/KS) * RH;
+     if (KS == 1 && unit0 >= nunits) {
+         return;
+     }
+@@ -376,7 +410,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_
+         if (kp != 0 || unit0 >= nunits) {
+             return;
+         }
+-        for (int i = lane; i < R*rpc; i += 32) {
++        for (int i = lane; i < RH*rpc; i += 32) {
+             if (unit0*rpc + i < nrows) {
+                 y[unit0*rpc + i] = 0.0f;
+             }
+@@ -404,8 +438,9 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_
+     auto load = [&](const int c, uint32_t (&dst)[R][17]) {
+ #pragma unroll
+         for (int r = 0; r < R; ++r) {
+-            const int u = min(unit0 + r, nunits - 1);
+-            const uint32_t * base = (const uint32_t *) (W + (NARROW ? (int64_t) u*2176 : u*row_stride + (int64_t) c*2176));
++            const int u = min(unit0 + kg_rsel<GLU, R>(r), nunits - 1);
++            const uint32_t * base = (const uint32_t *) (kg_wsel<GLU, R>(W, W2, r) +
++                (NARROW ? (int64_t) u*2176 : u*row_stride + (int64_t) c*2176));
+ #pragma unroll
+             for (int i = 0; i < 17; ++i) {
+                 dst[r][i] = __ldg(base + lane + 32*i);
+@@ -515,6 +550,15 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_
+             }
+             y[unit0 + lane] = v;
+         }
++    } else if (GLU) {
++#pragma unroll
++        for (int r = 0; r < RH; ++r) {
++            const float u = warp_reduce_sum(acc[r][0] + acc[r][1]);
++            const float g = warp_reduce_sum(acc[RH + r][0] + acc[RH + r][1]);
++            if (lane == 0 && unit0 + r < nrows) {
++                y[unit0 + r] = kg_swiglu(g, u);
++            }
++        }
+     } else if (!NARROW) {
+ #pragma unroll
+         for (int r = 0; r < R; ++r) {
+@@ -725,19 +769,20 @@ static __device__ __forceinline__ void kg_iq4nl_lookup(const uint32_t q, uint32_
+ // converts 32 values per clock per SMX, PRMT runs at 64): sum(v*x) = 65536*sum(f*x) - 32896*sum(x).
+ // Still compute-heavy (lookup + conversion ~1.75 PRMT per weight): MoE [2048 x 512] x 8 experts 52.5 -> 51.2 us,
+ // with the arithmetic removed it would take 27 us. Issuing two K steps' loads at once (short MoE rows) gave nothing.
+-template <int R, int NW, int MINB>
++template <int R, int NW, int MINB, bool GLU = false>
+ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_iq4_xs(const kg_args a) {
+-    const char * W; const float * x; float * y;
+-    const bool active = kg_channel(a, W, x, y);
++    constexpr int RH = GLU ? R/2 : R; // output rows per warp
++    const char * W; const float * x; float * y; const char * W2 = nullptr;
++    const bool active = kg_channel(a, W, x, y, GLU ? &W2 : nullptr);
+     const int nrows = a.nrows, nb = a.nb;
+     const int64_t row_stride = a.row_stride;
+     const int lane = threadIdx.x & 31;
+-    const int row0 = (blockIdx.x*NW + threadIdx.x/32) * R;
++    const int row0 = (blockIdx.x*NW + threadIdx.x/32) * RH;
+     if (row0 >= nrows) {
+         return;
+     }
+     if (!active) {
+-        if (lane < R && row0 + lane < nrows) {
++        if (lane < RH && row0 + lane < nrows) {
+             y[row0 + lane] = 0.0f;
+         }
+         return;
+@@ -754,8 +799,8 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_iq4_xs(const k
+         uint2 hd[R], q0[R], q1[R];
+ #pragma unroll
+         for (int r = 0; r < R; ++r) {
+-            const int row = min(row0 + r, nrows - 1);
+-            const uint2 * b = (const uint2 *) (W + row*row_stride + (int64_t) ib*136);
++            const int row = min(row0 + kg_rsel<GLU, R>(r), nrows - 1);
++            const uint2 * b = (const uint2 *) (kg_wsel<GLU, R>(W, W2, r) + row*row_stride + (int64_t) ib*136);
+             hd[r] = __ldcg(b);
+             q0[r] = __ldg(b + 1 + 2*s);
+             q1[r] = __ldg(b + 2 + 2*s);
+@@ -790,6 +835,17 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_iq4_xs(const k
+             acc[r] = fmaf(d * (float) (ls - 32), sum, acc[r]);
+         }
+     }
++    if (GLU) {
++#pragma unroll
++        for (int r = 0; r < RH; ++r) {
++            const float u = warp_reduce_sum(acc[r]);
++            const float g = warp_reduce_sum(acc[RH + r]);
++            if (lane == 0 && row0 + r < nrows) {
++                y[row0 + r] = kg_swiglu(g, u);
++            }
++        }
++        return;
++    }
+ #pragma unroll
+     for (int r = 0; r < R; ++r) {
+         const float v = warp_reduce_sum(acc[r]);
+@@ -1116,6 +1172,92 @@ static __device__ __forceinline__ void km_deq16(const km_raw & r, const int kc,
+     }
+ }
+ 
++// gate / up / SWIGLU fusion for one token (FFN and MoE experts): glu = silu(gate x) * up x in one launch
++bool ggml_cuda_kepler_gemv_glu_supported(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, int cc) {
++    static const bool enabled = !getenv("GGML_CUDA_KEPLER_GLU") || atoi(getenv("GGML_CUDA_KEPLER_GLU")) != 0;
++    if (!enabled || glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 ||
++            glu->src[0] != gate || glu->src[1] != up || glu->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (up->op != gate->op || (up->op != GGML_OP_MUL_MAT && up->op != GGML_OP_MUL_MAT_ID) || up->src[1] != gate->src[1] ||
++            (up->op == GGML_OP_MUL_MAT_ID && up->src[2] != gate->src[2])) {
++        return false;
++    }
++    const ggml_tensor * w = up->src[0], * wg = gate->src[0];
++    if (w->type != wg->type || !ggml_are_same_shape(w, wg) || !ggml_are_same_stride(w, wg) ||
++            (w->type != GGML_TYPE_IQ4_XS && w->type != GGML_TYPE_Q8_0 && w->type != GGML_TYPE_Q4_K)) {
++        return false;
++    }
++    if (!ggml_cuda_kepler_gemv_supported(w, up->src[1], up, cc) || !ggml_cuda_kepler_gemv_supported(wg, gate->src[1], gate, cc)) {
++        return false;
++    }
++    if (up->op == GGML_OP_MUL_MAT && (up->src[1]->ne[1] != 1 || !ggml_is_contiguous(glu))) {
++        return false;
++    }
++    const int64_t nb = w->ne[0] / (w->type == GGML_TYPE_Q8_0 ? QK8_0 : QK_K);
++    if ((w->type == GGML_TYPE_Q8_0 && nb % 64 != 0) || (w->type == GGML_TYPE_Q4_K && nb < kg_narrow_nb())) {
++        return false; // wide-row kernels only
++    }
++    return ggml_are_same_shape(glu, up) && glu->nb[0] == sizeof(float) && glu->nb[1] % sizeof(float) == 0 &&
++           glu->nb[2] % sizeof(float) == 0;
++}
++
++void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu) {
++    const ggml_tensor * src0 = up->src[0];
++    const ggml_tensor * src1 = up->src[1];
++    kg_args a = {};
++    a.W  = (const char *) src0->data;
++    a.W2 = (const char *) gate->src[0]->data;
++    a.x  = (const float *) src1->data;
++    a.y  = (float *) glu->data;
++    a.row_stride = (int64_t) src0->nb[1];
++    a.nrows = (int) src0->ne[1];
++    a.nb    = (int) (src0->ne[0] / (src0->type == GGML_TYPE_Q8_0 ? QK8_0 : QK_K));
++    int channels = 1;
++    a.n_used = 1;
++    a.ne11   = 1;
++    if (up->op == GGML_OP_MUL_MAT_ID) {
++        const ggml_tensor * ids = up->src[2];
++        a.ids      = (const int32_t *) ids->data;
++        a.s_expert = (int64_t) src0->nb[2];
++        a.s_x_slot = (int64_t) (src1->nb[1] / sizeof(float));
++        a.s_x_tok  = (int64_t) (src1->nb[2] / sizeof(float));
++        a.s_y_slot = (int64_t) (glu->nb[1] / sizeof(float));
++        a.s_y_tok  = (int64_t) (glu->nb[2] / sizeof(float));
++        a.ids_s0   = 1;
++        a.ids_s1   = (int64_t) (ids->nb[1] / sizeof(int32_t));
++        a.n_used   = (int) ids->ne[0];
++        a.ne11     = (int) src1->ne[1];
++        channels   = (int) (ids->ne[0] * src1->ne[2]);
++    }
++    cudaStream_t stream = ctx.stream();
++    switch (src0->type) {
++        case GGML_TYPE_IQ4_XS: { // 2 up + 2 gate rows per warp: the register footprint of the R = 4 kernel
++            constexpr int R = 4, NW = 8, MINB = 2;
++            const dim3 grid(((a.nrows + R/2 - 1)/(R/2) + NW - 1) / NW, channels);
++            kepler_gemv_iq4_xs<R, NW, MINB, true><<<grid, NW*32, 0, stream>>>(a);
++        } break;
++        case GGML_TYPE_Q4_K: {
++            constexpr int R = 4, NW = 8, MINB = 2;
++            const dim3 grid(((a.nrows + R/2 - 1)/(R/2) + NW - 1) / NW, channels);
++            kepler_gemv_q45_K<false, R, NW, MINB, 4, true><<<grid, NW*32, 0, stream>>>(a);
++        } break;
++        case GGML_TYPE_Q8_0: { // 1 up + 1 gate row per warp; small matrices in 4-warp blocks as in the plain GEMV
++            if (channels == 1 && (int64_t) a.nrows*a.row_stride < (4 << 20)) {
++                constexpr int NW = 4, MINB = 5;
++                const dim3 grid((a.nrows + NW - 1) / NW, 1);
++                kepler_gemv_q8_0<2, NW, MINB, false, 1, true, false, true><<<grid, NW*32, 0, stream>>>(a);
++            } else {
++                constexpr int NW = 8, MINB = 2;
++                const dim3 grid((a.nrows + NW - 1) / NW, channels);
++                kepler_gemv_q8_0<2, NW, MINB, false, 1, true, false, true><<<grid, NW*32, 0, stream>>>(a);
++            }
++        } break;
++        default:
++            GGML_ABORT("fatal error");
++    }
++}
++
+ // block: 128 threads, 64 rows x up to 64 columns (one tile of one expert), thread tile 8 rows x 4 columns;
+ // warp w owns columns 16w .. 16w+15 and skips the FMAs when the tile is narrower (warp-uniform)
+ template <ggml_type type>
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cuh b/ggml/src/ggml-cuda/kepler-gemv.cuh
+index 71bce7e..1e72668 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cuh
++++ b/ggml/src/ggml-cuda/kepler-gemv.cuh
+@@ -5,6 +5,10 @@
+ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
+ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+ 
++// the same for a gate/up pair with its SWIGLU (one token): glu = silu(gate) * up in one launch
++bool ggml_cuda_kepler_gemv_glu_supported(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, int cc);
++void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu);
++
+ // Kepler MUL_MAT_ID for many tokens (prefill): grouped expert GEMM with in-kernel dequantization, see kepler-gemv.cu
+ bool ggml_cuda_kepler_mmid_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
+ void ggml_cuda_kepler_mmid(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index fad5c5e..f538352 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -16823,6 +16823,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_opt_step_adamw(GGML_TYPE_F32, {10, 5, 4, 3}));
+     test_cases.emplace_back(new test_opt_step_sgd(GGML_TYPE_F32, {10, 5, 4, 3}));
+ 
++    // Kepler gate/up/SWIGLU GEMV fusion: wide rows (K = 2048), plain and MoE (incl. skipped experts), one token
++    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
++        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 512, 2048,
++            false, 1, 1, false, false, true, false, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 4096, 2048,
++            false, 1, 1, false, false, true, false, {1, 1}));
++        for (bool b : {false, true}) {
++            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 512, 2048,
++                true, 16, 8, b, false, true, false, {1, 1}));
++        }
++        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 512, 2048,
++            true, 16, 8, true, false, true, false, {1, 1}, true));
++    }
++
+     for (bool with_bias : {false, true}) {
+         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_F8_E4M3, GGML_GLU_OP_SWIGLU, 16, 32, 256,
+             false, 1, 1, false, with_bias, false, true, {1, 1}));
+-- 
+2.34.1
+

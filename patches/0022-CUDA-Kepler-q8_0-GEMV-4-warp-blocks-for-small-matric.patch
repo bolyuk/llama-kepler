@@ -1,0 +1,115 @@
+From 3cdadd83b75150d3693d2e2fc535ef87d3d7ffc9 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 08:50:12 +0000
+Subject: [PATCH 22/25] CUDA: Kepler q8_0 GEMV: 4-warp blocks for small
+ matrices, R = 2 in the K split
+
+The 2 KB/warp staging buffer limits 8-warp blocks to 2 per SMX; small single
+matrices (< 4 MB) now use 4-warp blocks, 5 per SMX. The K-split kernel takes
+2 rows per warp (half the x traffic) with the PRMT conversion when there are
+>= 256 rows. K40c, Qwen4 shapes: hc up [256 x 8192] 24.2 -> 21.0 us,
+hc down [8192 x 260] 24.0 -> 22.4, shared expert [2048 x 512] 14.0 -> 13.2,
+[512 x 2048] 15.4 -> 13.6. Tried and dropped: next-chunk prefetch in
+registers, R = 4 in the K split. Qwen4 slice tg128 103.6 -> 105.1 t/s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 52 +++++++++++++++++++++++++++----
+ 1 file changed, 46 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index c5b242c..f67f10e 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -352,7 +352,8 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q6_K_mc(const
+ //        are added through shared memory.
+ #define KG_Q8_CHUNK_WORDS 544
+ // P: int8 -> (q ^ 0x80) as an unsigned byte -> KG_B2F16 instead of I2F.S8; sum(q*x) = 65536*sum(f*x) - 32896*sum(x)
+-template <int R, int NW, int MINB, bool NARROW, int KS = 1, bool P = true>
++// PF: the next K chunk's weights are loaded before the current one is computed (wide rows with several chunks)
++template <int R, int NW, int MINB, bool NARROW, int KS = 1, bool P = true, bool PF = false>
+ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_args a) {
+     static_assert(KS == 1 || (!NARROW && NW % KS == 0), "K split: wide rows only");
+     __shared__ uint32_t sbuf[NW][KG_Q8_CHUNK_WORDS];
+@@ -400,17 +401,37 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_
+     }
+ 
+     const int nchunk = NARROW ? 1 : nb / 64;
+-    for (int c = kp; c < nchunk; c += KS) {
+-        uint32_t v[R][17];
++    auto load = [&](const int c, uint32_t (&dst)[R][17]) {
+ #pragma unroll
+         for (int r = 0; r < R; ++r) {
+             const int u = min(unit0 + r, nunits - 1);
+             const uint32_t * base = (const uint32_t *) (W + (NARROW ? (int64_t) u*2176 : u*row_stride + (int64_t) c*2176));
+ #pragma unroll
+             for (int i = 0; i < 17; ++i) {
+-                v[r][i] = __ldg(base + lane + 32*i);
++                dst[r][i] = __ldg(base + lane + 32*i);
+             }
+         }
++    };
++    uint32_t vn[R][17];
++    if (PF && kp < nchunk) {
++        load(kp, vn);
++    }
++    for (int c = kp; c < nchunk; c += KS) {
++        uint32_t v[R][17];
++        if (PF) {
++#pragma unroll
++            for (int r = 0; r < R; ++r) {
++#pragma unroll
++                for (int i = 0; i < 17; ++i) {
++                    v[r][i] = vn[r][i];
++                }
++            }
++            if (c + KS < nchunk) {
++                load(c + KS, vn);
++            }
++        } else {
++            load(c, v);
++        }
+         float4 xv[2][8];
+ #pragma unroll
+         for (int h = 0; h < 2; ++h) {
+@@ -938,9 +959,16 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+             static const int ks_env = getenv("KG_Q8_KS") ? atoi(getenv("KG_Q8_KS")) : -1; // tuning override
+             const bool ksplit = ks_env >= 0 ? ks_env > 1 : (!narrow && a.nb/64 >= 4 && units < 2*warps);
+             if (ksplit && !narrow && a.nb/64 >= 4) {
++                // [8192 x 260] (Qwen4 hc_*_down_inject): R = 2 + PRMT 22.4 us, R = 1 + I2F 24.0, R = 1 + PRMT 27,
++                // R = 4 26, next-chunk prefetch in registers 27
+                 constexpr int KS = 4;
+-                const dim3 gks((units + NW/KS - 1) / (NW/KS), channels);
+-                kepler_gemv_q8_0<1, NW, MINB, false, KS, false><<<gks, NW*32, 0, stream>>>(a); // P: +15% here (registers)
++                if (units >= 256) {
++                    const dim3 gks((units + 2*(NW/KS) - 1) / (2*(NW/KS)), channels);
++                    kepler_gemv_q8_0<2, NW, MINB, false, KS, true><<<gks, NW*32, 0, stream>>>(a);
++                } else {
++                    const dim3 gks((units + NW/KS - 1) / (NW/KS), channels);
++                    kepler_gemv_q8_0<1, NW, MINB, false, KS, false><<<gks, NW*32, 0, stream>>>(a);
++                }
+                 break;
+             }
+             static const bool p_env = !getenv("KG_Q8_P") || atoi(getenv("KG_Q8_P")) != 0; // A/B: 0 = I2F path
+@@ -971,6 +999,18 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+                 }
+                 break;
+             }
++            // small single matrices (< 4 MB: Qwen4 hc_*_up [256 x 8192], shared-expert [2048 x 512] / [512 x 2048]):
++            // 4-warp blocks, 5 per SMX (more resident warps; the 2 KB/warp staging buffer caps 8-warp blocks at 2):
++            // 24.2 -> 21.0, 14.0 -> 13.4, 15.4 -> 14.0 us. Bigger matrices are slower that way.
++            if (channels == 1 && (int64_t) a.nrows*a.row_stride < (4 << 20)) {
++                constexpr int NWS = 4, MBS = 5;
++                const dim3 gs(((units + R - 1)/R + NWS - 1) / NWS, 1);
++#define KG_Q8_SMALL(RR) narrow ? kepler_gemv_q8_0<RR, NWS, MBS, true><<<gs, NWS*32, 0, stream>>>(a) \
++                               : kepler_gemv_q8_0<RR, NWS, MBS, false><<<gs, NWS*32, 0, stream>>>(a)
++                if (R >= 2) { KG_Q8_SMALL(2); } else { KG_Q8_SMALL(1); }
++#undef KG_Q8_SMALL
++                break;
++            }
+             const dim3 grid(((units + R - 1)/R + NW - 1) / NW, channels);
+ #define KG_Q8_LAUNCH(RR) p_env ? (narrow ? kepler_gemv_q8_0<RR, NW, MINB, true,  1, true><<<grid, NW*32, 0, stream>>>(a) \
+                                          : kepler_gemv_q8_0<RR, NW, MINB, false, 1, true><<<grid, NW*32, 0, stream>>>(a)) \
+-- 
+2.34.1
+
