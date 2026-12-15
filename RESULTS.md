@@ -270,3 +270,11 @@ vs driver 470 -> "Internal profiling error 3959:999", even as root).
   this model: 34.08 vs 34.04.
 - **gated_delta_net launch bounds** (MINB 2/4/6/8): 36-39 us either way; the kernel is not occupancy-bound (state read+write
   floor 17 us, `bench/gdncopy.cu`).
+- **q4_K expert GEMV rewrites** (`bench/moe4k.cu`, K=2048 N=512 x 8 experts, gate was >= +10 % before integrating):
+  V3 (current, NW4 RPW2) 32.3 us on the K40c, 42.6 us on the K40m (NW2 RPW4). V5 = precomputed per-lane x sums: 35 vs 31 us
+  with the weights L2-resident (the extra loads cost more than the FADDs they save); split accumulators: no change. V6 = one
+  warp walks RW rows with double-buffered loads, x and its sums loaded once: best 33.4 us (K40c, 128 regs, no spill);
+  on the K40m (64-reg cap from MINB) most configs spill (198-260 us), best 41.4 us (NW2 RPW1 MINB8 RW8) = -3 %.
+  Rough issue budget with the measured op rates: ~16 K SM-clocks of work -> 19-22 us at 875-745 MHz; measured 31 us with
+  the weights in L2, so the kernel issues at ~65 % of what the op mix allows and neither fewer ops (V5) nor more latency
+  hiding (V6) moves it. The rest is likely Kepler dual-issue / register-bank stalls, which CUDA C cannot steer. Stopped here.
