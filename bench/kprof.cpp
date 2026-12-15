@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
@@ -16,7 +17,8 @@ static std::vector<rec> pending;
 static std::vector<cudaEvent_t> pool;
 static std::map<std::pair<const void *, unsigned>, std::pair<long, double>> acc;
 static std::mutex mtx;
-static long n_launch = 0, skip = -1;
+static long n_launch = 0, skip = -1, seq0 = -1, seqn = 0;
+static std::vector<std::pair<const void *, unsigned>> seq;
 
 static cudaEvent_t get_ev() {
     if (!pool.empty()) { cudaEvent_t e = pool.back(); pool.pop_back(); return e; }
@@ -34,7 +36,9 @@ static void drain() {
 
 extern "C" cudaError_t cudaLaunchKernel(const void * f, dim3 g, dim3 b, void ** args, size_t sh, cudaStream_t s) {
     static launch_t real = (launch_t) dlsym(RTLD_NEXT, "cudaLaunchKernel");
-    if (skip < 0) { const char * e = getenv("KPROF_SKIP"); skip = e ? atol(e) : 0; }
+    if (skip < 0) { const char * e = getenv("KPROF_SKIP"); skip = e ? atol(e) : 0;
+        const char * s = getenv("KPROF_SEQ"); if (s) { seq0 = atol(s); const char * c = strchr(s, (int) 44); seqn = c ? atol(c + 1) : 100; } }
+    if (seq0 >= 0 && n_launch >= seq0 && n_launch < seq0 + seqn) seq.push_back({f, (unsigned) (g.x*g.y*g.z)});
     std::lock_guard<std::mutex> lk(mtx);
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(s, &cs);
@@ -62,6 +66,11 @@ __attribute__((destructor)) static void report() {
         Dl_info di; const char * name = "?"; unsigned long off = 0; const char * lib = "?";
         if (dladdr(p.second.first, &di)) { if (di.dli_sname) name = di.dli_sname; off = (unsigned long) p.second.first - (unsigned long) di.dli_fbase; lib = di.dli_fname; }
         fprintf(fp, "%10.3f ms %8ld %8.2f us  %lx %s %s grid=%u blk=%u\n", p.first, acc[p.second].first, 1000*p.first/acc[p.second].first, off, lib, name, p.second.second / 2048u, p.second.second % 2048u);
+    }
+    for (auto & q : seq) {
+        Dl_info di; unsigned long off = 0; const char * lib = "?";
+        if (dladdr(q.first, &di)) { off = (unsigned long) q.first - (unsigned long) di.dli_fbase; lib = di.dli_fname; }
+        fprintf(fp, "SEQ %lx %s grid=%u\n", off, lib, q.second);
     }
     if (out) fclose(fp);
 }
