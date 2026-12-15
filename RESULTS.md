@@ -231,6 +231,8 @@ second perplexity chunk on (PPL 2.63 -> 486 -> nan; `KG_Q8_KS=1`: 2.65 -> 3.17 -
 test-backend-ops, cause unknown -> K split off by default.
 
 ### Tried on 2026-12-15 without gain (full Qwen4, K40m + K40c, tg128 t/s unless noted)
+All measured with `llama-bench -p 0 -n 128` on both sides: tg is ~34.1 there vs ~34.8 when a pp512 test runs first
+(same binary, same GPU graph time per device -> host side), so compare within this section only.
 - **`-sm tensor`**: 24.5 vs 28.5 for `-sm layer` (measured during a build, relative only). No P2P between the cards
   (`cudaDeviceCanAccessPeer` 0 both ways, topology PHB, K40c behind the PCH x4) -> closed.
 - **sm_35+37 build** (K40c reports cc 3.7, 128K regs and 112 KB smem per SM - verified, `bench/sm37.cu`: two 40 KB-smem
@@ -262,3 +264,9 @@ test-backend-ops, cause unknown -> K split off by default.
 so integer unpack costs ~3x the math. Next: a K-quant runtime layout that minimises integer ops per weight, at (almost)
 the same size - VRAM has ~3 GB left with experts taking 17.5 GB. nvprof metrics do not work on this rig (toolkit 11.8
 vs driver 470 -> "Internal profiling error 3959:999", even as root).
+- **MoE on two streams** (routed experts || shared expert inside the CUDA graph, branch wip-moe-streams, `KG_MOE_STREAMS=1`):
+  regions found and valid in all 40 layers, tg 33.96 -> 33.13. The fork/join in the graph costs more on Kepler than the
+  overlap of the two shared-expert kernels (~20 us/layer) saves. Stock `GGML_CUDA_GRAPH_OPT=1` (Q/K/V only) does not match
+  this model: 34.08 vs 34.04.
+- **gated_delta_net launch bounds** (MINB 2/4/6/8): 36-39 us either way; the kernel is not occupancy-bound (state read+write
+  floor 17 us, `bench/gdncopy.cu`).
