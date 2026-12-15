@@ -1,7 +1,7 @@
 From 5f13492a06a393536fa3e8594b903bb4120ab032 Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Mon, 14 Dec 2026 23:14:43 +0000
-Subject: [PATCH 06/12] ggml-cuda: segmented radix sort for multi-row argsort
+Subject: [PATCH 06/14] ggml-cuda: segmented radix sort for multi-row argsort
  on Kepler
 
 CUB DeviceSegmentedSort (CUDA 11.8) gives wrong orders for a few long rows on cc < 5.0

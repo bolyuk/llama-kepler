@@ -1,0 +1,108 @@
+From 32204dd297a678c01942a318afd02c3440e56701 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 01:48:55 +0000
+Subject: [PATCH 13/14] CUDA: Kepler q8_0 GEMV: K split over 4 warps for few
+ long rows
+
+[8192 x 260] (Qwen4 hyper-connection inject): 29.5 -> 24.0 us on K40.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 48 ++++++++++++++++++++++++++-----
+ 1 file changed, 41 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 0fa591c..b38275f 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -254,10 +254,14 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q6_K(
+ // WIDE   (nb % 64 == 0): a warp covers R rows, walking the row in 64-block chunks.
+ // NARROW (nb in {8, 16, 32}, rows contiguous): one chunk spans 64/nb whole rows, a warp takes R chunks;
+ //        partial sums are reduced over segments of nb lanes.
++// KS > 1 (WIDE only, few long rows, e.g. [8192 x 260]): KS warps of a block split one row group along K, partial sums
++//        are added through shared memory.
+ #define KG_Q8_CHUNK_WORDS 544
+-template <int R, int NW, int MINB, bool NARROW>
++template <int R, int NW, int MINB, bool NARROW, int KS = 1>
+ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_args a) {
++    static_assert(KS == 1 || (!NARROW && NW % KS == 0), "K split: wide rows only");
+     __shared__ uint32_t sbuf[NW][KG_Q8_CHUNK_WORDS];
++    __shared__ float    red[KS > 1 ? NW : 1][R];
+     const char * W; const float * x; float * y;
+     const bool active = kg_channel(a, W, x, y);
+     const int nrows = a.nrows, nb = a.nb;
+@@ -267,11 +271,15 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_
+ 
+     const int rpc     = NARROW ? 64 / nb : 1;                 // rows per chunk
+     const int nunits  = NARROW ? nrows / rpc : nrows;         // chunks (NARROW) or rows (WIDE)
+-    const int unit0   = (blockIdx.x*NW + warp) * R;
+-    if (unit0 >= nunits) {
++    const int kp      = warp % KS;                            // K part of this warp (KS > 1)
++    const int unit0   = (blockIdx.x*(NW/KS) + warp/KS) * R;
++    if (KS == 1 && unit0 >= nunits) {
+         return;
+     }
+-    if (!active) {
++    if (!active) { // uniform over the block (one channel per blockIdx.y)
++        if (kp != 0 || unit0 >= nunits) {
++            return;
++        }
+         for (int i = lane; i < R*rpc; i += 32) {
+             if (unit0*rpc + i < nrows) {
+                 y[unit0*rpc + i] = 0.0f;
+@@ -297,7 +305,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_
+     }
+ 
+     const int nchunk = NARROW ? 1 : nb / 64;
+-    for (int c = 0; c < nchunk; ++c) {
++    for (int c = kp; c < nchunk; c += KS) {
+         uint32_t v[R][17];
+ #pragma unroll
+         for (int r = 0; r < R; ++r) {
+@@ -352,7 +360,24 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8_0(const kg_
+         }
+     }
+ 
+-    if (!NARROW) {
++    if (!NARROW && KS > 1) {
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++            const float v = warp_reduce_sum(acc[r][0] + acc[r][1]);
++            if (lane == 0) {
++                red[warp][r] = v;
++            }
++        }
++        __syncthreads();
++        if (kp == 0 && lane < R && unit0 + lane < nrows) {
++            float v = 0.0f;
++#pragma unroll
++            for (int i = 0; i < KS; ++i) {
++                v += red[warp + i][lane];
++            }
++            y[unit0 + lane] = v;
++        }
++    } else if (!NARROW) {
+ #pragma unroll
+         for (int r = 0; r < R; ++r) {
+             const float v = warp_reduce_sum(acc[r][0] + acc[r][1]);
+@@ -608,7 +633,16 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+             const bool narrow = a.nb % 64 != 0;
+             const int units   = narrow ? a.nrows / (64 / a.nb) : a.nrows;
+             const int warps   = 2 * 15 * 16 / max(channels, 1);
+-            const int R       = units >= 4*warps ? 4 : units >= 2*warps ? 2 : 1;
++            static const int r_env = getenv("KG_Q8_R") ? atoi(getenv("KG_Q8_R")) : 0; // tuning override
++            const int R       = r_env ? r_env : units >= 4*warps ? 4 : units >= 2*warps ? 2 : 1;
++            static const int ks_env = getenv("KG_Q8_KS") ? atoi(getenv("KG_Q8_KS")) : -1; // tuning override
++            const bool ksplit = ks_env >= 0 ? ks_env > 1 : (!narrow && a.nb/64 >= 4 && units < 2*warps);
++            if (ksplit && !narrow && a.nb/64 >= 4) {
++                constexpr int KS = 4;
++                const dim3 gks((units + NW/KS - 1) / (NW/KS), channels);
++                kepler_gemv_q8_0<1, NW, MINB, false, KS><<<gks, NW*32, 0, stream>>>(a);
++                break;
++            }
+             const dim3 grid(((units + R - 1)/R + NW - 1) / NW, channels);
+ #define KG_Q8_LAUNCH(RR) narrow ? kepler_gemv_q8_0<RR, NW, MINB, true><<<grid, NW*32, 0, stream>>>(a) \
+                                 : kepler_gemv_q8_0<RR, NW, MINB, false><<<grid, NW*32, 0, stream>>>(a)
+-- 
+2.34.1
+

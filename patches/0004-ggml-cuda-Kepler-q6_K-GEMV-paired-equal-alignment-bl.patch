@@ -1,7 +1,7 @@
 From e217a1bd057e8de976d8e2395fdc43db2ef63de4 Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Mon, 14 Dec 2026 22:56:49 +0000
-Subject: [PATCH 04/12] ggml-cuda: Kepler q6_K GEMV (paired equal-alignment
+Subject: [PATCH 04/14] ggml-cuda: Kepler q6_K GEMV (paired equal-alignment
  blocks, funnel loads for 2-byte aligned ones)
 
 K40c tg128 Q4_K_M (q4_K + q6_K): Qwen3.5-4B 34.6, Qwen3.5-9B 22.8, gemma-4-12B 17.7 t/s.

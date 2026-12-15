@@ -1,7 +1,7 @@
 From 298c9c886503798139e107adb0f6589035433645 Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Mon, 14 Dec 2026 22:44:59 +0000
-Subject: [PATCH 03/12] ggml-cuda: Kepler q4_K GEMV for single-token matmuls
+Subject: [PATCH 03/14] ggml-cuda: Kepler q4_K GEMV for single-token matmuls
  (cc < 5.0)
 
 F32 x, nibble -> float via one __byte_perm (0.5 + q/256), branch-free scales, 4 rows per warp.

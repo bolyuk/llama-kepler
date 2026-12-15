@@ -37,7 +37,7 @@ mean KLD 0.00045, 99.9% KLD 0.0098, same top-1 99.5%, PPL ratio 1.0006 ± 0.0012
 (Greedy text diverges after a few tokens: near-tie flips between q8_1-quantized x in mmvq and exact F32 x here.)
 (The abort on the missing nc converter for K-quants in the cuBLAS path is fixed in 0005: gather + contiguous convert.)
 
-## Current state (patches 0001-0012), tg128 / pp512 t/s, K40c ECC off, app clocks 875 MHz
+## Current state (patches 0001-0014), tg128 / pp512 t/s, K40c ECC off, app clocks 875 MHz
 | model (Q4_K_M) | baseline tg | now tg | now tg, `GGML_CUDA_GRAPHS_PRE_VOLTA=1` | pp512 |
 |---|---|---|---|---|
 | Qwen3.5-4B | 21.8 | 36.6 | **37.6** (+72%) | 275 (unchanged) |
@@ -79,3 +79,28 @@ ops (44.6 ms) is close to the real figure (41 ms), so this is a fair estimate be
 `GGML_OP_CUSTOM` (QSA `indexer_sel` when n_group > 0) cannot be replayed from a test file (its op_params hold a host
 function pointer -> segfault in test-backend-ops); it is excluded from the profile.
 Biggest remaining items: ~1000 small non-matmul ops (~18 ms), q8_0 [2048 x 12288] 4.8 ms, lm_head 2.8 ms.
+
+### Patches 0013/0014 and the real-model check
+- 0013: q8_0 GEMV with few long rows (e.g. [12288 x 2048] down projections at R=1 still left SMXs idle) splits K over
+  4 warps and reduces in smem (`KG_Q8_KS` / `KG_Q8_R` env overrides for experiments).
+- 0014: **grouped MoE GEMM for prefill** (`MUL_MAT_ID`, q4_K / q5_K / iq4_xs, ne11 > 1). Upstream on Kepler loops over
+  experts on the host (2 syncs + one cuBLAS SGEMM each). Now: `mm_ids_helper` sorts the token/slot pairs into 64-column
+  expert tiles, one launch, each 128-thread block dequantizes 64 rows x 32 k into smem (thread = half a sub-block of one
+  row), gathers 64 x-columns as float4, 8x4 FMA register tile per thread, next K step prefetched in registers.
+  Qwen4 prefill MoE op (512 tokens): iq4_xs 8.62 -> 4.97 ms, q4_K 8.15 -> 5.23 ms. First version (128 x 16 tiles) was
+  slower than the old path (10.6 ms): 16 columns do not amortize the dequantization. `GGML_CUDA_KEPLER_MMID=0` = old path.
+
+Real run, Qwen4 8-layer mini model (`q4mini-8L.gguf`: first 8 layers of the real GGUF, 5.2 GB, PLE table left on the CPU
+via mmap with `-ot per_layer_token_embd=CPU` since it is read row by row), K40c, `-fa 1`, graphs on:
+| | pp512 | pp2048 | pp2048 `-ub 2048` | tg64 |
+|---|---|---|---|---|
+| before 0014 | 570 | 645 | - | 100 |
+| 0014 | 750 | 960 | **1191** | 100 |
+Op-sum calibration vs this real run: real ≈ 0.89 x the `test-backend-ops perf` sum (harness adds ~2 us per op), so the
+44 ms/token projection is ~39 ms → **~25 t/s tg for the full 40-layer model before MTP**; prefill ≈ 1191 x 8/40 ≈ 240 t/s.
+
+### test-backend-ops artifacts when replaying ops from a file (checked, not real bugs)
+- `GGML_OP_CUSTOM`: segfault (host function pointer in op_params).
+- SQRT / GATED_DELTA_NET NaN, CPY ERR=inf: random inputs outside the op domain.
+- TOP_K "fail": the generic file test compares order; the built-in `test_top_k` ({1088,2048}, k=512) compares sets and passes.
+- FLASH_ATTN_EXT illegal address on replay only; real pp512 at depth 1536 / 3584 runs fine.

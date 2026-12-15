@@ -1,7 +1,7 @@
 From b1f2ccda50dde906cb95014bbf4e73e742ef446c Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Tue, 15 Dec 2026 00:57:19 +0000
-Subject: [PATCH 10/12] CUDA: bitonic argsort: stage keys in shared memory
+Subject: [PATCH 10/14] CUDA: bitonic argsort: stage keys in shared memory
 
 Every stage compared x_row[dst_row[...]] straight from global memory: one dependent
 load round trip per stage. 256-column argsort (MoE routing) 42 -> 29 us on a K40.

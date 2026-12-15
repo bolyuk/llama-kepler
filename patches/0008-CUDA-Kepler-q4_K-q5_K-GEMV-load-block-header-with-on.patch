@@ -1,7 +1,7 @@
 From 21d41ad9d20a7dc1b935f53f128e6d09b2800733 Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Mon, 14 Dec 2026 23:47:38 +0000
-Subject: [PATCH 08/12] CUDA: Kepler q4_K/q5_K GEMV: load block header with one
+Subject: [PATCH 08/14] CUDA: Kepler q4_K/q5_K GEMV: load block header with one
  16-byte L2 load
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
