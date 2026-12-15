@@ -1,7 +1,7 @@
 From 925bb0c3287257ea35649e22f23c051889472366 Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Tue, 15 Dec 2026 10:38:43 +0000
-Subject: [PATCH 27/28] CUDA Kepler: iq4_xs GEMV without the lookup reorder,
+Subject: [PATCH 27/29] CUDA Kepler: iq4_xs GEMV without the lookup reorder,
  4-warp blocks
 
 The codebook lookup produced the bytes of the 4 low and the 4 high

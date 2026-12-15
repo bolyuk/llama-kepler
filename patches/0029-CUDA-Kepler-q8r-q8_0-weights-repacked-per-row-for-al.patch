@@ -1,0 +1,583 @@
+From 5ef8de15c9002af734e70622ef2a8f9de643558c Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 15 Dec 2026 16:58:29 +0100
+Subject: [PATCH 29/29] CUDA Kepler: q8r, q8_0 weights repacked per row for
+ aligned loads (tg +18%)
+
+A q8_0 row is nb blocks of {fp16 d, int8 qs[32]}: 34 bytes, 2-byte aligned, so the
+Kepler q8_0 GEMV stages every chunk through shared memory, which caps the resident
+warps; mid-size matrices ran at 60-130 GB/s. Weights are now repacked in place at
+their first MUL_MAT on a Kepler device (side stream, outside graph capture):
+[d_0..d_{nb-1}][qs_0..qs_{nb-1}], same size, qs 16-byte aligned. New kernels read
+a block with two LDG.128, no staging: wide rows (NW warps split K, RB rows per
+block, GLU pair, 1-4 columns), narrow rows (nb 8/16, x in registers). Prefill
+dequantizes q8r to F32/F16 for cuBLAS; GET_ROWS and get_tensor handle q8r too.
+GGML_CUDA_KEPLER_Q8R=0 disables it, =2 also repacks non-weight buffers (tests).
+
+Full Qwen4-35B-A3B on K40m + K40c: tg128 29.45 -> 34.71 t/s, pp512 unchanged.
+
+Also: the q8_0 K-split kernel is now off by default (KG_Q8_KS=4 to force): on the
+full model it corrupted the state from the second llama-perplexity chunk on
+(PPL 2.63 -> 486 -> nan), not reproduced by test-backend-ops.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/getrows.cu      |   5 +
+ ggml/src/ggml-cuda/ggml-cuda.cu    |   7 +
+ ggml/src/ggml-cuda/kepler-gemv.cu  | 389 ++++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/kepler-gemv.cuh |  10 +
+ ggml/src/ggml-cuda/mm.cu           |  22 +-
+ 5 files changed, 431 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/getrows.cu b/ggml/src/ggml-cuda/getrows.cu
+index d101e67..a85ef66 100644
+--- a/ggml/src/ggml-cuda/getrows.cu
++++ b/ggml/src/ggml-cuda/getrows.cu
+@@ -1,4 +1,5 @@
+ #include "getrows.cuh"
++#include "kepler-gemv.cuh"
+ #include "dequantize.cuh"
+ #include "convert.cuh"
+ 
+@@ -489,6 +490,10 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     GGML_TENSOR_BINARY_OP_LOCALS
+ 
+     GGML_ASSERT(src1->type == GGML_TYPE_I32);
++    if (ggml_cuda_kepler_q8r_is(src0)) {
++        GGML_ASSERT(ggml_cuda_kepler_q8r_get_rows(ctx, src0, src1, dst) && "q8r: unsupported GET_ROWS layout");
++        return;
++    }
+     GGML_ASSERT(ne13 == 1);
+ 
+     GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type));
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 247c7ce..3acb4c9 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4,6 +4,7 @@
+ 
+ #include "ggml-cuda/allreduce.cuh"
+ #include "ggml-cuda/common.cuh"
++#include "ggml-cuda/kepler-gemv.cuh"
+ #include "ggml-cuda/graph.cuh"
+ #include "ggml-cuda/acc.cuh"
+ #include "ggml-cuda/add-id.cuh"
+@@ -1142,6 +1143,7 @@ struct ggml_backend_cuda_buffer_context {
+ 
+ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
++    ggml_cuda_kepler_q8r_forget(ctx->dev_ptr, buffer->size);
+     delete ctx;
+ }
+ 
+@@ -1206,6 +1208,10 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
+     ggml_cuda_set_device(ctx->device);
+     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++    if (ggml_cuda_kepler_q8r_is(tensor)) {
++        GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor) && "q8r: partial read of a repacked weight");
++        ggml_cuda_kepler_q8r_unpack_host(tensor, data);
++    }
+ }
+ 
+ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
+@@ -2354,6 +2360,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
++    GGML_ASSERT(!ggml_cuda_kepler_q8r_is(tensor) && "q8r: async read of a repacked weight");
+ 
+     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+ }
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 704c2ea..e3a0b38 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -1099,6 +1099,370 @@ static bool kepler_gemv_enabled() {
+     return enabled;
+ }
+ 
++// ---------------------------------------------------------------------------------------------------------------------
++// q8r: q8_0 weights repacked in place per row on Kepler. A q8_0 row is nb blocks of {fp16 d, int8 qs[32]} (34 bytes,
++// only 2-byte aligned), so every q8_0 kernel above first stages a warp's chunk through shared memory. That buffer caps
++// the resident warps, and the mid-size Qwen4 matrices (1-9 MB) ran at 60-130 GB/s. Repacked row: [d_0 .. d_{nb-1}]
++// [qs_0 .. qs_{nb-1}], the same size; with nb % 8 == 0 the qs start 16-byte aligned, so a lane reads a block's 32 qs
++// with two LDG.128 and no staging. Weights are repacked lazily at their first MUL_MAT on a Kepler device (on a side
++// stream, outside any graph capture), and every consumer asks ggml_cuda_kepler_q8r_is() first.
++// GGML_CUDA_KEPLER_Q8R=0 turns it off.
++#include <map>
++#include <mutex>
++
++static std::mutex kg_q8r_mtx;
++static std::map<uintptr_t, uintptr_t> kg_q8r_ranges; // start -> end of repacked tensors
++
++static bool kg_q8r_enabled() {
++    static const bool on = !getenv("GGML_CUDA_KEPLER_Q8R") || atoi(getenv("GGML_CUDA_KEPLER_Q8R")) != 0;
++    return on;
++}
++
++static bool kg_q8r_lookup(const void * p) {
++    const uintptr_t u = (uintptr_t) p;
++    auto it = kg_q8r_ranges.upper_bound(u);
++    if (it == kg_q8r_ranges.begin()) {
++        return false;
++    }
++    --it;
++    return u < it->second;
++}
++
++bool ggml_cuda_kepler_q8r_is(const ggml_tensor * t) {
++    if (t->type != GGML_TYPE_Q8_0) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lk(kg_q8r_mtx);
++    return !kg_q8r_ranges.empty() && kg_q8r_lookup(t->data);
++}
++
++void ggml_cuda_kepler_q8r_forget(const void * base, size_t size) {
++    std::lock_guard<std::mutex> lk(kg_q8r_mtx);
++    const uintptr_t b = (uintptr_t) base;
++    kg_q8r_ranges.erase(kg_q8r_ranges.lower_bound(b), kg_q8r_ranges.lower_bound(b + size));
++}
++
++static __global__ void kg_q8r_repack_rows(char * W, const int64_t nrows, const int nb) {
++    extern __shared__ uint16_t kg_q8r_sm[];
++    const int nh = 17*nb;
++    for (int64_t r = blockIdx.x; r < nrows; r += gridDim.x) {
++        uint16_t * row = (uint16_t *) (W + r*34*nb);
++        __syncthreads();
++        for (int i = threadIdx.x; i < nh; i += blockDim.x) {
++            kg_q8r_sm[i] = row[i];
++        }
++        __syncthreads();
++        for (int i = threadIdx.x; i < nh; i += blockDim.x) {
++            const int j = i - nb;
++            row[i] = i < nb ? kg_q8r_sm[17*i] : kg_q8r_sm[17*(j/16) + 1 + j%16];
++        }
++    }
++}
++
++// repacks the weight behind src0 if it qualifies (idempotent); returns whether src0 is now q8r
++bool ggml_cuda_kepler_q8r_prepare(int device, const ggml_tensor * src0) {
++    if (src0->type != GGML_TYPE_Q8_0 || !kg_q8r_enabled() || !kepler_gemv_enabled()) {
++        return false;
++    }
++    const int cc = ggml_cuda_info().devices[device].cc;
++    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= 500) {
++        return false;
++    }
++    const ggml_tensor * w = src0->view_src ? src0->view_src : src0;
++    std::lock_guard<std::mutex> lk(kg_q8r_mtx);
++    if (!kg_q8r_ranges.empty() && kg_q8r_lookup(w->data)) {
++        return true;
++    }
++    const int64_t nb = w->ne[0] / QK8_0;
++    // GGML_CUDA_KEPLER_Q8R=2: any buffer, not only weights (test-backend-ops)
++    static const bool any_buf = getenv("GGML_CUDA_KEPLER_Q8R") && atoi(getenv("GGML_CUDA_KEPLER_Q8R")) == 2;
++    if (w->buffer == nullptr || (!any_buf && ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) ||
++            ggml_backend_buffer_get_type(w->buffer) != ggml_backend_cuda_buffer_type(device) || w->view_src != nullptr ||
++            w->ne[0] % (8*QK8_0) != 0 || nb > 1024 || w->ne[2] != 1 || w->ne[3] != 1 ||
++            w->nb[1] != (size_t) nb*sizeof(block_q8_0) || (uintptr_t) w->data % 16 != 0) {
++        return false;
++    }
++    // a view of the weight must cover whole rows
++    if (src0 != w && (((const char *) src0->data - (const char *) w->data) % w->nb[1] != 0 || src0->nb[1] != w->nb[1] ||
++            src0->ne[0] != w->ne[0])) {
++        return false;
++    }
++    ggml_cuda_set_device(device);
++    const int64_t nrows = w->ne[1];
++    const int grid = (int) std::min<int64_t>(nrows, 4096);
++    kg_q8r_repack_rows<<<grid, 256, 34*nb, cudaStreamPerThread>>>((char *) w->data, nrows, (int) nb);
++    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++    kg_q8r_ranges[(uintptr_t) w->data] = (uintptr_t) w->data + ggml_nbytes(w);
++    return true;
++}
++
++// host-side inverse for reads of a whole repacked tensor (get_tensor)
++void ggml_cuda_kepler_q8r_unpack_host(const ggml_tensor * t, void * data) {
++    const int64_t nb = t->ne[0] / QK8_0, nrows = ggml_nrows(t);
++    std::vector<uint16_t> tmp(17*nb);
++    for (int64_t r = 0; r < nrows; ++r) {
++        uint16_t * row = (uint16_t *) ((char *) data + r*34*nb);
++        memcpy(tmp.data(), row, 34*nb);
++        for (int64_t b = 0; b < nb; ++b) {
++            row[17*b] = tmp[b];
++            memcpy(row + 17*b + 1, tmp.data() + nb + 16*b, 32);
++        }
++    }
++}
++
++// q8r -> F32 / F16 rows (cuBLAS path of prefill, GET_ROWS)
++template <typename T>
++static __device__ __forceinline__ T kg_from_f(const float v) {
++    if constexpr (std::is_same<T, half>::value) {
++        return __float2half(v);
++    } else {
++        return v;
++    }
++}
++template <typename T>
++static __global__ void kg_q8r_dequant(const char * W, T * y, const int64_t nrows, const int nb, const int64_t row_stride,
++        const int32_t * ids, const int64_t y_row_stride) {
++    const int64_t K = 32*nb;
++    const int64_t n4 = nrows*K/4;
++    for (int64_t i = blockIdx.x*(int64_t) blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x*blockDim.x) {
++        const int64_t e = 4*i, r = e / K, k = e % K;
++        const int64_t rs = ids ? ids[r] : r;
++        const char * row = W + rs*row_stride;
++        const float d = __half2float(*(const half *) (row + 2*(k/32)));
++        const int q = *(const int *) (row + 2*nb + k);
++        T * yp = y + r*y_row_stride + k;
++        yp[0] = kg_from_f<T>(d*(float) (int8_t) (q      ));
++        yp[1] = kg_from_f<T>(d*(float) (int8_t) (q >>  8));
++        yp[2] = kg_from_f<T>(d*(float) (int8_t) (q >> 16));
++        yp[3] = kg_from_f<T>(d*(float) (int8_t) (q >> 24));
++    }
++}
++
++template <typename T>
++void ggml_cuda_kepler_q8r_to(const ggml_tensor * src0, T * y, cudaStream_t stream) {
++    const int64_t nrows = ggml_nrows(src0);
++    const int nb = (int) (src0->ne[0] / QK8_0);
++    const int64_t n4 = nrows*32*nb/4;
++    const int grid = (int) std::min<int64_t>((n4 + 255)/256, 65535);
++    kg_q8r_dequant<T><<<grid, 256, 0, stream>>>((const char *) src0->data, y, nrows, nb, (int64_t) src0->nb[1], nullptr, 32*nb);
++    CUDA_CHECK(cudaGetLastError());
++}
++template void ggml_cuda_kepler_q8r_to<float>(const ggml_tensor *, float *, cudaStream_t);
++template void ggml_cuda_kepler_q8r_to<half>(const ggml_tensor *, half *, cudaStream_t);
++
++// GET_ROWS from a q8r weight: src0 [K, N], src1 I32 ids (contiguous), dst F32 rows (contiguous)
++bool ggml_cuda_kepler_q8r_get_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    if (src1->type != GGML_TYPE_I32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) ||
++            src0->ne[2] != 1 || src0->ne[3] != 1) {
++        return false;
++    }
++    const int64_t n = ggml_nelements(src1);
++    const int nb = (int) (src0->ne[0] / QK8_0);
++    const int64_t n4 = n*32*nb/4;
++    const int grid = (int) std::min<int64_t>((n4 + 255)/256, 65535);
++    kg_q8r_dequant<float><<<grid, 256, 0, ctx.stream()>>>((const char *) src0->data, (float *) dst->data, n, nb,
++        (int64_t) src0->nb[1], (const int32_t *) src1->data, 32*nb);
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++
++// one block of 32 weights (two 16-byte words) times 32 floats of x
++static __device__ __forceinline__ float kg_q8r_dot(const uint4 q0, const uint4 q1, const float4 * xp) {
++    const uint32_t w[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
++    float s = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        const float4 xv = __ldg(xp + i);
++        s = fmaf((float) (int8_t) (w[i]      ), xv.x, s);
++        s = fmaf((float) (int8_t) (w[i] >>  8), xv.y, s);
++        s = fmaf((float) (int8_t) (w[i] >> 16), xv.z, s);
++        s = fmaf((float) (int8_t) (w[i] >> 24), xv.w, s);
++    }
++    return s;
++}
++
++// wide rows: a block owns RB rows (GLU: RB up rows of W + the same RB gate rows of W2), its NW warps split the row's
++// blocks (b = 32*warp + lane + 32*NW*j); NC columns of x (speculative verification) share the weight loads
++template <int NW, int RB, int MINB, int NC, bool GLU>
++static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r(const kg_args a) {
++    constexpr int RT = GLU ? 2*RB : RB;
++    __shared__ float red[NW][RT][NC];
++    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
++    const int nb = a.nb, nrows = a.nrows;
++    const int row0 = blockIdx.x*RB;
++    const char * rp[RT];
++#pragma unroll
++    for (int r = 0; r < RT; ++r) {
++        rp[r] = (GLU && r >= RB ? a.W2 : a.W) + (int64_t) min(row0 + r % RB, nrows - 1)*a.row_stride;
++    }
++    float acc[RT][NC];
++#pragma unroll
++    for (int r = 0; r < RT; ++r) {
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            acc[r][c] = 0.0f;
++        }
++    }
++    for (int b = 32*warp + lane; b < nb; b += 32*NW) {
++        uint4 q[RT][2]; float d[RT];
++#pragma unroll
++        for (int r = 0; r < RT; ++r) {
++            d[r] = __half2float(__ldg((const half *) rp[r] + b));
++            const uint4 * qp = (const uint4 *) (rp[r] + 2*nb + 32*b);
++            q[r][0] = __ldg(qp);
++            q[r][1] = __ldg(qp + 1);
++        }
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            const float4 * xp = (const float4 *) (a.x + c*a.s_x_tok + 32*b);
++#pragma unroll
++            for (int r = 0; r < RT; ++r) {
++                acc[r][c] = fmaf(d[r], kg_q8r_dot(q[r][0], q[r][1], xp), acc[r][c]);
++            }
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < RT; ++r) {
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            const float v = warp_reduce_sum(acc[r][c]);
++            if (lane == 0) {
++                red[warp][r][c] = v;
++            }
++        }
++    }
++    __syncthreads();
++    if (threadIdx.x < RB*NC) {
++        const int r = threadIdx.x % RB, c = threadIdx.x / RB;
++        if (row0 + r < nrows) {
++            float v = 0.0f, g = 0.0f;
++#pragma unroll
++            for (int w = 0; w < NW; ++w) {
++                v += red[w][r][c];
++                if (GLU) {
++                    g += red[w][RB + r][c];
++                }
++            }
++            float * y = a.y + c*a.s_y_tok;
++            if (GLU) {
++                y[row0 + r] = kg_swiglu(g, v);
++            } else if (NC == 1) {
++                kg_store(a, y, row0 + r, v);
++            } else {
++                y[row0 + r] = v;
++            }
++        }
++    }
++}
++
++// narrow rows (nb = L in {8, 16}): L lanes per row, 32/L rows per warp step, x of the lane's block in registers
++template <int L, int NW, int RPW, int MINB, int NC>
++static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_narrow(const kg_args a) {
++    constexpr int S = 32 / L;
++    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31, b = lane % L, sub = lane / L;
++    float4 xv[NC][8];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            xv[c][i] = __ldg((const float4 *) (a.x + c*a.s_x_tok + 32*b) + i);
++        }
++    }
++    const int rbase = (blockIdx.x*NW + warp)*RPW*S;
++#pragma unroll
++    for (int it = 0; it < RPW; ++it) {
++        const int row = rbase + it*S + sub;
++        if (rbase + it*S >= a.nrows) {
++            break; // warp-uniform
++        }
++        const char * rp = a.W + (int64_t) min(row, a.nrows - 1)*a.row_stride;
++        const float d = __half2float(__ldg((const half *) rp + b));
++        const uint4 * qp = (const uint4 *) (rp + 2*L + 32*b);
++        const uint4 q0 = __ldg(qp), q1 = __ldg(qp + 1);
++        const uint32_t w[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            float s = 0.0f;
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                s = fmaf((float) (int8_t) (w[i]      ), xv[c][i].x, s);
++                s = fmaf((float) (int8_t) (w[i] >>  8), xv[c][i].y, s);
++                s = fmaf((float) (int8_t) (w[i] >> 16), xv[c][i].z, s);
++                s = fmaf((float) (int8_t) (w[i] >> 24), xv[c][i].w, s);
++            }
++            s *= d;
++#pragma unroll
++            for (int o = 1; o < L; o <<= 1) {
++                s += __shfl_xor_sync(0xffffffff, s, o);
++            }
++            if (b == 0 && row < a.nrows) {
++                float * y = a.y + c*a.s_y_tok;
++                if (NC == 1) {
++                    kg_store(a, y, row, s);
++                } else {
++                    y[row] = s;
++                }
++            }
++        }
++    }
++}
++
++// launch configs from bench/q8r.cu (us, K40c / K40m): [2048 x 12288] NW2 RB4 109 / NW1 RB4 125, [4096 x 2048] NW2 RB4 44 /
++// NW2 RB2 47, [8192 x 260] NW2 RB2 17 / 17, [2048 x 512] NW2 RB2 8.8 / 8.8, [256 x 8192] narrow NW4 RPW1 14.5 / 15.7
++template <int NC>
++static void kg_launch_q8r_nc(const kg_args & a, const int cc, cudaStream_t stream) {
++    if (a.nb == 8 || a.nb == 16) {
++        constexpr int NW = 4, RPW = 1, MINB = 8;
++        const int rows_per_block = NW*RPW*(32/a.nb);
++        const dim3 grid((a.nrows + rows_per_block - 1) / rows_per_block);
++        if (a.nb == 8) {
++            kepler_gemv_q8r_narrow<8,  NW, RPW, MINB, NC><<<grid, NW*32, 0, stream>>>(a);
++        } else {
++            kepler_gemv_q8r_narrow<16, NW, RPW, MINB, NC><<<grid, NW*32, 0, stream>>>(a);
++        }
++        return;
++    }
++    static const int cfg_env = getenv("KG_Q8R_CFG") ? atoi(getenv("KG_Q8R_CFG")) : -1; // tuning override
++    int cfg = cfg_env;
++    if (cfg < 0) {
++        if (NC > 1) {
++            cfg = 1;
++        } else if (cc == 350) {
++            cfg = a.nrows >= 8192 ? 0 : 1;
++        } else {
++            cfg = a.nrows >= 2048 ? 2 : 1;
++        }
++    }
++    switch (cfg) {
++        case 0:  kepler_gemv_q8r<1, 4, 8, NC, false><<<(a.nrows + 3)/4, 32,  0, stream>>>(a); break;
++        case 2:  kepler_gemv_q8r<2, 4, 8, NC, false><<<(a.nrows + 3)/4, 64,  0, stream>>>(a); break;
++        case 3:  kepler_gemv_q8r<4, 2, 4, NC, false><<<(a.nrows + 1)/2, 128, 0, stream>>>(a); break;
++        case 4:  kepler_gemv_q8r<1, 2, 16, NC, false><<<(a.nrows + 1)/2, 32, 0, stream>>>(a); break;
++        default: kepler_gemv_q8r<2, 2, 8, NC, false><<<(a.nrows + 1)/2, 64,  0, stream>>>(a); break;
++    }
++}
++
++static void kg_launch_q8r(kg_args a, const int ncols, const int cc, cudaStream_t stream) {
++    for (int c0 = 0; c0 < ncols; c0 += 4) {
++        kg_args ac = a;
++        ac.x = a.x + c0*a.s_x_tok;
++        ac.y = a.y + c0*a.s_y_tok;
++        switch (std::min(4, ncols - c0)) {
++            case 4:  kg_launch_q8r_nc<4>(ac, cc, stream); break;
++            case 3:  kg_launch_q8r_nc<3>(ac, cc, stream); break;
++            case 2:  kg_launch_q8r_nc<2>(ac, cc, stream); break;
++            default: kg_launch_q8r_nc<1>(ac, cc, stream); break;
++        }
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
++static void kg_launch_q8r_glu(const kg_args & a, cudaStream_t stream) {
++    kepler_gemv_q8r<2, 2, 8, 1, true><<<(a.nrows + 1)/2, 64, 0, stream>>>(a);
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
+     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= 500 || !kepler_gemv_enabled()) {
+         return false;
+@@ -1108,6 +1472,11 @@ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor
+             src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+         return false;
+     }
++    if (src0->type == GGML_TYPE_Q8_0 && ggml_cuda_kepler_q8r_is(src0)) { // any row length, up to 8 columns
++        return dst->op == GGML_OP_MUL_MAT && src1->ne[1] >= 1 && src1->ne[1] <= 8 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
++            src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && (uintptr_t) src1->data % 16 == 0 &&
++            ggml_is_contiguous(dst) && ggml_get_src_scale(dst, 0) == nullptr;
++    }
+     if (src0->type == GGML_TYPE_Q8_0) {
+         // whole 64-block chunks: rows of 64k blocks, or 8/16/32-block rows packed contiguously (no padding between rows)
+         const int64_t nb = src0->ne[0] / QK8_0;
+@@ -1192,6 +1561,12 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         a.ne11     = (int) src1->ne[1];
+         channels   = (int) (ids->ne[0] * src1->ne[2]);
+     }
++    if (src0->type == GGML_TYPE_Q8_0 && dst->op == GGML_OP_MUL_MAT && ggml_cuda_kepler_q8r_prepare(ctx.device, src0)) {
++        a.s_x_tok = (int64_t) (src1->nb[1] / sizeof(float));
++        a.s_y_tok = (int64_t) (dst->nb[1] / sizeof(float));
++        kg_launch_q8r(a, (int) src1->ne[1], ggml_cuda_info().devices[ctx.device].cc, ctx.stream());
++        return;
++    }
+     cudaStream_t stream = ctx.stream();
+     switch (src0->type) {
+         case GGML_TYPE_Q4_K: {
+@@ -1254,7 +1629,10 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+             // R = 4 was never faster than R = 2 (more blocks = smaller last wave; 2 blocks/SMX by shared memory)
+             const int R       = r_env ? r_env : units >= 2*warps ? 2 : 1;
+             static const int ks_env = getenv("KG_Q8_KS") ? atoi(getenv("KG_Q8_KS")) : -1; // tuning override
+-            const bool ksplit = ks_env >= 0 ? ks_env > 1 : (!narrow && a.nb/64 >= 4 && units < 2*warps);
++            // off by default: on the full Qwen4 (hc_*_down_inject [8192 x 260]) the K split corrupted the state from the second
++            // llama-perplexity chunk on (PPL 2.63 -> 486 -> nan; KG_Q8_KS=1: 2.65 -> 3.17 -> 3.70 -> 4.60), not reproduced by
++            // test-backend-ops. Unexplained; q8r (below) covers these matrices anyway.
++            const bool ksplit = ks_env > 1 && !narrow && a.nb/64 >= 4 && units < 2*warps;
+             if (ksplit && !narrow && a.nb/64 >= 4) {
+                 // [8192 x 260] (Qwen4 hc_*_down_inject): R = 2 + PRMT 22.4 us, R = 1 + I2F 24.0, R = 1 + PRMT 27,
+                 // R = 4 26, next-chunk prefetch in registers 27
+@@ -1471,6 +1849,15 @@ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tenso
+         a.ne11     = (int) src1->ne[1];
+         channels   = (int) (ids->ne[0] * src1->ne[2]);
+     }
++    if (src0->type == GGML_TYPE_Q8_0 && up->op == GGML_OP_MUL_MAT) {
++        const bool r_up = ggml_cuda_kepler_q8r_prepare(ctx.device, src0);
++        const bool r_gate = ggml_cuda_kepler_q8r_prepare(ctx.device, gate->src[0]);
++        GGML_ASSERT(r_up == r_gate && "q8r: gate and up weights repacked differently");
++        if (r_up) {
++            kg_launch_q8r_glu(a, ctx.stream());
++            return;
++        }
++    }
+     cudaStream_t stream = ctx.stream();
+     switch (src0->type) {
+         case GGML_TYPE_IQ4_XS: { // 2 up + 2 gate rows per warp: the register footprint of the R = 4 kernel
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cuh b/ggml/src/ggml-cuda/kepler-gemv.cuh
+index cb0d9d5..b9b9e16 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cuh
++++ b/ggml/src/ggml-cuda/kepler-gemv.cuh
+@@ -11,6 +11,16 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+ bool ggml_cuda_kepler_gemv_glu_supported(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, int cc);
+ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu);
+ 
++// q8r: q8_0 weights repacked per row ([d...][qs...], same size, 16-byte aligned qs) on Kepler, see kepler-gemv.cu.
++// prepare() repacks the weight behind src0 at its first use (idempotent) and returns whether src0 is q8r now;
++// is() only looks it up. Every consumer of a q8_0 weight on a Kepler device has to check is().
++bool ggml_cuda_kepler_q8r_prepare(int device, const ggml_tensor * src0);
++bool ggml_cuda_kepler_q8r_is(const ggml_tensor * t);
++void ggml_cuda_kepler_q8r_forget(const void * base, size_t size);
++void ggml_cuda_kepler_q8r_unpack_host(const ggml_tensor * t, void * data);
++template <typename T> void ggml_cuda_kepler_q8r_to(const ggml_tensor * src0, T * y, cudaStream_t stream);
++bool ggml_cuda_kepler_q8r_get_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
++
+ // Kepler MUL_MAT_ID for many tokens (prefill): grouped expert GEMM with in-kernel dequantization, see kepler-gemv.cu
+ bool ggml_cuda_kepler_mmid_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
+ void ggml_cuda_kepler_mmid(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 3066e91..74e3e3a 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -142,7 +142,18 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     } else {
+         src0_alloc.alloc(ggml_nelements(src0));
+ 
+-        if (ggml_is_contiguously_allocated(src0)) {
++        if (ggml_cuda_kepler_q8r_is(src0)) {
++            GGML_ASSERT(src0->ne[2] == 1 && src0->ne[3] == 1);
++            if constexpr (std::is_same<cuda_t, float>::value || std::is_same<cuda_t, half>::value) {
++                ggml_cuda_kepler_q8r_to<cuda_t>(src0, src0_alloc.get(), main_stream);
++            } else {
++                GGML_ABORT("q8r: no conversion to this compute type");
++            }
++            s01 = ne00;
++            s02 = ne01*s01;
++            s03 = ne02*s02;
++            is_src0_cont_2 = true;
++        } else if (ggml_is_contiguously_allocated(src0)) {
+             const auto convert_func = traits::convert(src0->type);
+             GGML_ASSERT(convert_func != nullptr);
+             convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
+@@ -497,6 +508,15 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         return false;
+     }
+ 
++    // Kepler: q8_0 weights are repacked at their first use (q8r) and then only the Kepler GEMV and cuBLAS read them
++    if (src0->type == GGML_TYPE_Q8_0 && ggml_cuda_kepler_q8r_prepare(ctx.device, src0)) {
++        if (ggml_cuda_kepler_gemv_supported(src0, src1, dst, ggml_cuda_info().devices[ctx.device].cc)) {
++            ggml_cuda_kepler_gemv(ctx, src0, src1, dst);
++            return false;
++        }
++        return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
++    }
++
+     // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
+     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
+         (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
+-- 
+2.34.1
+

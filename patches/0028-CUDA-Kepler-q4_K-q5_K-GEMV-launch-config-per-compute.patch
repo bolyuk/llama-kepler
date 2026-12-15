@@ -1,7 +1,7 @@
 From 6aedb58dcfee7c1ce73345592574d489d7196c6b Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Tue, 15 Dec 2026 15:06:47 +0100
-Subject: [PATCH 28/28] CUDA Kepler: q4_K/q5_K GEMV launch config per compute
+Subject: [PATCH 28/29] CUDA Kepler: q4_K/q5_K GEMV launch config per compute
  capability (K40m +3.5%)
 
 cc 3.5 (GK110B, K40m) has half the registers (64K) and shared memory (48 KB)

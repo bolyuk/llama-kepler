@@ -1,7 +1,7 @@
 From 3cdadd83b75150d3693d2e2fc535ef87d3d7ffc9 Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Tue, 15 Dec 2026 08:50:12 +0000
-Subject: [PATCH 22/28] CUDA: Kepler q8_0 GEMV: 4-warp blocks for small
+Subject: [PATCH 22/29] CUDA: Kepler q8_0 GEMV: 4-warp blocks for small
  matrices, R = 2 in the K split
 
 The 2 KB/warp staging buffer limits 8-warp blocks to 2 per SMX; small single

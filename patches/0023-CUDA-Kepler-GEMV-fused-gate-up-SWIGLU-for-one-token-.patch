@@ -1,7 +1,7 @@
 From 59ab66bf3d80ff2f38048c672d84fecc378cd021 Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Tue, 15 Dec 2026 08:58:39 +0000
-Subject: [PATCH 23/28] CUDA: Kepler GEMV: fused gate/up/SWIGLU for one token
+Subject: [PATCH 23/29] CUDA: Kepler GEMV: fused gate/up/SWIGLU for one token
  (q8_0, q4_K, iq4_xs)
 
 Upstream fuses MUL_MAT(_ID) gate + up + GLU only in mmvq/mmvf, and not

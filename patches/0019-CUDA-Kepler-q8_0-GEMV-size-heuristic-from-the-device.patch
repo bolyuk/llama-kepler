@@ -1,7 +1,7 @@
 From 314ceb3caae392b8914a794b7279c328b593ab7b Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Tue, 15 Dec 2026 04:14:26 +0000
-Subject: [PATCH 19/28] CUDA: Kepler q8_0 GEMV: size heuristic from the device
+Subject: [PATCH 19/29] CUDA: Kepler q8_0 GEMV: size heuristic from the device
  SM count (K80 dies have 13 SMX)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

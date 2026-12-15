@@ -1,7 +1,7 @@
 From 30d4e724b175641fbaff4605620ec136ee12bc88 Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Tue, 15 Dec 2026 08:29:05 +0000
-Subject: [PATCH 21/28] CUDA: Kepler q8_0 / iq4_xs GEMV: byte -> float with
+Subject: [PATCH 21/29] CUDA: Kepler q8_0 / iq4_xs GEMV: byte -> float with
  PRMT instead of I2F
 
 Kepler converts only 32 int8 values per clock per SMX (I2F.S8) while PRMT runs

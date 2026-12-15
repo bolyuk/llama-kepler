@@ -1,7 +1,7 @@
 From d6b08b6d8d6c8cc79f5fdbad3640020cee82a707 Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Tue, 15 Dec 2026 02:29:50 +0000
-Subject: [PATCH 15/28] CUDA: get_rows: one warp per row for short rows (ne00
+Subject: [PATCH 15/29] CUDA: get_rows: one warp per row for short rows (ne00
  <= 256)
 
 The one-block-per-row float kernel leaves most of a 256-thread block idle

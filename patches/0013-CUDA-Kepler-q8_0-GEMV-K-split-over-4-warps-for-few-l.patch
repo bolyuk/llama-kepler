@@ -1,7 +1,7 @@
 From 32204dd297a678c01942a318afd02c3440e56701 Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Tue, 15 Dec 2026 01:48:55 +0000
-Subject: [PATCH 13/28] CUDA: Kepler q8_0 GEMV: K split over 4 warps for few
+Subject: [PATCH 13/29] CUDA: Kepler q8_0 GEMV: K split over 4 warps for few
  long rows
 
 [8192 x 260] (Qwen4 hyper-connection inject): 29.5 -> 24.0 us on K40.

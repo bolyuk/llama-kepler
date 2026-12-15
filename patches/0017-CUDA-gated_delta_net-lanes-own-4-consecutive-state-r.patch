@@ -1,7 +1,7 @@
 From 99031d951480757f847ee59e2bb25b4fce255fd5 Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Tue, 15 Dec 2026 03:12:46 +0000
-Subject: [PATCH 17/28] CUDA: gated_delta_net: lanes own 4 consecutive state
+Subject: [PATCH 17/29] CUDA: gated_delta_net: lanes own 4 consecutive state
  rows, float4 loads
 
 Each lane of a column segment now holds groups of 4 consecutive rows, so

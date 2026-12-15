@@ -205,3 +205,27 @@ Where a full-model token goes (`bench/kprof.cpp`, now with per-device event pool
 -> 11.6 ms at 260 GB/s, i.e. ~95 GB/s effective now. Mid-size q8_0 GEMVs (~2 MB matrices, 20-70 us, 70-100 GB/s,
 latency-bound) ~10 ms/token; attn_qkv_gate q8_0 [2048 x 12288] 187 us (143 GB/s) x 30 = 5.6 ms; ~600 kernels under
 15 us ~3-4 ms; f32 router `ffn_gate_inp` 84 MB/token at 88 GB/s.
+
+### Patch 0029: q8r - q8_0 weights repacked per row (full Qwen4 tg 29.45 -> 34.71 t/s)
+Cost of a graph node on a K40 (`bench/gnode.cu`): 1.7-2.9 us for small kernels, so the ~1290 launches/token are ~3 ms;
+the rest is kernel efficiency. q8_0 blocks are 34 bytes (2-byte aligned), so every q8_0 kernel stages its chunk in
+shared memory, which caps resident warps. Repacked row `[d_0..d_{nb-1}][qs_0..qs_{nb-1}]` (same size, qs 16-byte
+aligned for nb % 8 == 0) lets a lane read a block with two LDG.128. Standalone (`bench/q8r.cu`, graph of 200 launches,
+us, K40c / K40m, plain read of the same bytes in brackets):
+| matrix [K x N] | old q8_0 | q8r | read |
+|---|---|---|---|
+| attn_qkv_gate [2048 x 12288] | ~140 | 109 / 125 | 107 |
+| attn_q [2048 x 8192] | ~128 | 75.5 / 86.6 | 73 |
+| ssm_out [4096 x 2048] | ~67 | 43.7 / 46.5 | 38 |
+| hc_down_inject [8192 x 260] | 22.4 | 17.1 / 16.8 | 12 |
+| hc_up [256 x 8192] (narrow) | 21.0 | 14.5 / 15.7 | 12 |
+Repacked lazily at the first MUL_MAT (side stream, legal inside a relaxed graph capture); a range registry tells all
+consumers (Kepler GEMV, GLU, scale+silu epilogue, cuBLAS conversion for prefill, GET_ROWS, get_tensor).
+llama-bench full model, K40m + K40c, `-ts 45/55`: **tg128 29.45 -> 34.71**, pp512 146.4 -> 145.5.
+test-backend-ops MUL_MAT (128) / GET_ROWS (242) pass on both cards with `GGML_CUDA_KEPLER_Q8R=2`.
+Quality (llama-perplexity -c 256 --chunks 4 -ub 1, README text): q8r vs old q8_0 path KLD 0.0106, top-1 97.0 %;
+vs upstream mmvq (`GGML_CUDA_KEPLER_GEMV=0`): q8r KLD 0.0614 / top-1 94.1 %, old path 0.0621 / 93.5 % - q8r is no
+worse; the ~0.06 gap of all Kepler GEMVs to mmvq on this model is open (mmvq quantizes x to q8_1).
+**Bug found on the way:** the q8_0 K-split kernel (hc_*_down_inject) corrupted the state on the full model from the
+second perplexity chunk on (PPL 2.63 -> 486 -> nan; `KG_Q8_KS=1`: 2.65 -> 3.17 -> 3.70 -> 4.60); not reproduced by
+test-backend-ops, cause unknown -> K split off by default.

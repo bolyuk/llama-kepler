@@ -1,7 +1,7 @@
 From b6015f78b166f45f25f0ecb04071ea4c54dded7f Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Tue, 15 Dec 2026 03:55:46 +0000
-Subject: [PATCH 18/28] CUDA: sparse tile flash attention on NVIDIA GPUs
+Subject: [PATCH 18/29] CUDA: sparse tile flash attention on NVIDIA GPUs
  without MMA (Kepler..Pascal)
 
 Below Turing the CUDA backend has no K/V row lists (ggml_flash_attn_ext_rows),
