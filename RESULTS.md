@@ -516,4 +516,25 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   n-gram cache hits, 184 of 194 drafted tokens accepted) **25.5-28.4 t/s**. Even near-perfect drafts lose: 3-4 token
   verify passes cost 42.7 / 55.8 ms vs 27.5 for one. Same wall as MTP n-max 2; revisit after the wide-verify work.
 
+### Negative: exact pruned lm_head (sketch + Cauchy-Schwarz bound, idea from seppia)
+- Study on the real q6_K lm_head (248320 x 2048) and 363 real lm_head inputs (EN / RU / code generations), CPU tool
+  `bench/prune_study.cpp`: rows mean-centred, residual quantized to b bits per row, bound |e.x| <= |e| |x|.
+- |x| ~ 94.5 while the logit spread is small (top-1 12-27, top-40 6-14, median ~ -1). Mean relative residual norm
+  per b = 0/1/2/3/4 bits: 0.72 / 0.44 / 0.26 / 0.15 / 0.08 -> radius ~42 / 24 / 14 / 7.8 logits at 1/2/3/4 bits.
+  Survivors with the bound (threshold = K-th lower bound): K=1 at 4 bits median 41.7k of 248k, K=40 ~all rows.
+  An exact pruned head does not work for this model.
+- Approximate variant works: the true argmax was inside the top-16 of a 1-bit sketch for 48/48 inputs (top-10 inside
+  top-1024: 99.6 %, top-40 inside top-1024: 97 %; 2-bit: top-40 inside top-256 99.7 %). Usable where exactness is not
+  needed: the MTP draft argmax (a wrong draft only costs acceptance). See PLAN.
+
+### Negative (for now): DFlash2 drafter (`foobarbif/Qwen4-35B-A3B-DFlash2-GGUF`, Q8_0, 411 MiB)
+- `-sm tensor`: aborts at init, `ggml-backend-meta.cpp:587 GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_0)`
+  (target-feature extraction under the meta backend).
+- `-sm layer`, drafter on the K40c (`-devd CUDA1 -ngld 99`), srvtest 3 rounds x EN/RU/code, temp 0, 256 tokens:
+  plain 35.6, MTP n-max 1 37.1-38.4 (147 drafted / 108 accepted), **DFlash2 n-max 2 26.9-28.3** (267 / 121 = 45 %,
+  ~1.91 tokens per round), **n-max 3 21.0-23.4** (366 / 132 = 36 %, ~2.1 per round).
+- Acceptance is low on this abliterated target (drafter trained on the base model): +0.17 tokens per round over MTP
+  for a 3-token verify (42.7 vs 31.4 ms in tensor mode). Break-even with MTP would need a 3-token pass <= ~33 ms and a
+  free draft; not worth fixing the tensor-mode assert before the wide-verify work.
+
 **Fastest config now: `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
