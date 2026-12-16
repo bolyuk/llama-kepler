@@ -595,7 +595,10 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   (~48.0 before, -2 %). Device order (CUDA_VISIBLE_DEVICES=1,0) changes nothing. Likely cause: the slower card (K40m)
   now also has the slower link, so its AllReduce reads add to the critical path; before, the faster K40c absorbed its
   x4 link while waiting for the K40m. -> the old layout is better.
+- **Layout 2 (kept): K40m on CPU 00:01.0 (x16), K40c on CPU 00:06.0 (x4)** - both on CPU lanes, the PCH slot empty:
+  tg128 **43.65** (41.8 old layout, +4.4 %), pp512 194.8 (same), CLI MTP **49.3 / 49.5** (~48.0, +3 %). The K40c's
+  reads no longer cross the DMI. x8/x8 (black + blue slots) is the only layout left untested (cooling).
 - P2P: still CNS (driver: chipset not supported); IOMMU is already off (no VT-d on the G1610, 0 iommu groups), so
   iommu=pt / ACS settings cannot change it.
 
-**Fastest config now (2026-12-16): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0042): server 47-49.6 t/s, llama-bench tg 41.8.** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
+**Fastest config now (2026-12-16): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0043), K40m CPU x16 + K40c CPU x4: CLI MTP 49.3-49.5 t/s, llama-bench tg 43.65, pp512 195.** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**

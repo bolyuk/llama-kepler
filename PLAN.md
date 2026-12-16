@@ -33,6 +33,8 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
       draft step ~4.5 -> ~3 ms, ~+2-3 % with MTP.
 - [ ] Prefill: server `-ub 1024/2048` (grouped MoE GEMM amortizes better; +20-25 % pp on the 8-layer slice), VRAM check.
 
+- Slot move done 2026-12-16 with the Celeron: K40c on CPU 00:06.0 x4 (+4.4 % tg, +3 % MTP, RESULTS). x8/x8 untested (cooling).
+
 ## Stage 2b - ideas from seppia (single-model Qwen4-35B-A3B engine for sm_86+; BUSL-1.1: ideas only, no code)
 - [x] **GDN decode tail** (patch 0042: +1.0 % plain, +0.3 % MTP): the prologue (q/k norm, gates, beta) and conv+state are already fused upstream (fresh kprof:
       ssm_conv_state, gdn<prologue>, rms_norm+mul, unary_gated per layer). Left: fold rms_norm + sigmoid(z) gate into
