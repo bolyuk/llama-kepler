@@ -503,4 +503,17 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   a step costs ~60 ms (verify 42.7 + two chained draft decodes ~15 ms with graph rebuilds + host) for 2.2 tokens.
   n-max 2 would need verify ~35 ms AND draft ~9 ms. Helps multi-slot decoding (2-4 requests in parallel) as is.
 
+### 0040 hc_post_rms_norm split per HC stream
+- `dsv4_hc_post_rms_norm_f32` ran as one 512-thread block per token (12-16 us, 80x per token per card). Split: one block
+  per (token, stream) when dst / mul / x do not overlap (exact in-place aliasing with the residual allowed). In ~2/3 of
+  the calls xn (mul output) overlaps x, which every stream block reads = real cross-block race -> original kernel there.
+- tg128 tensor 50/50: 40.98 / 41.05 -> 41.42 / 41.46 t/s (+1 %), CLI MTP output byte-identical. Server MTP after 0040:
+  EN 44.9-46.6, RU 45.7-46.5, code 47.6-48.7 t/s.
+
+### Negative: MTP + ngram-mod hybrid (`--spec-type draft-mtp,ngram-mod`)
+- Defaults (n-min 48 / n-max 64) abort: cudaGraphInstantiate out of memory on the wide verify batch.
+- n-match 8, n-min 2, n-max 3: first round EN 44.8 (like MTP), RU 29.5, code 39.7; rounds 2-3 (prompts repeat, so the
+  n-gram cache hits, 184 of 194 drafted tokens accepted) **25.5-28.4 t/s**. Even near-perfect drafts lose: 3-4 token
+  verify passes cost 42.7 / 55.8 ms vs 27.5 for one. Same wall as MTP n-max 2; revisit after the wide-verify work.
+
 **Fastest config now: `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**

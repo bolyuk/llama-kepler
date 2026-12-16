@@ -22,15 +22,33 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
 - [ ] 3-4 token verify: dense q8r GEMV with 3-4 columns 2.5x slower than 2 columns (228 vs 91 us, attn_qkv_gate).
       Cause: every 2-row block re-reads x (NC x 8 KB) -> L2-bound; fewer blocks with more rows (`KG_Q8R_MC_CFG`).
       Then MTP n-max 2 with confidence-gated second draft.
-- [ ] Draft lm_head on a frequency-ranked vocab subset (mirrored small tensor + id map, no concat under the meta
+- [~] (superseded by the pruned exact lm_head below) Draft lm_head on a frequency-ranked vocab subset (mirrored small tensor + id map, no concat under the meta
       backend). Rank from real EN/RU/code generations, keep Cyrillic.
 - [ ] AllReduce epilogue fusion: AR + hc_post_rms_norm in one kernel (80 boundaries per token).
+      Partial: patch 0040 splits hc_post per HC stream when buffers do not alias (+1 %).
 - [ ] Router `ffn_gate_inp` f32 -> f16 (84 -> 42 MB/token, mirrored), KLD check.
 - [ ] Shape autotuner: at model load time every real GEMV shape x config (per device, sm_35 vs sm_37), best one cached
       to a file; replaces hand-written row-count heuristics (configs differ up to 2.2x on the same op).
 - [ ] Draft head on ONE card instead of tensor split (no ARs for a 1-layer head; its own KV on that card):
       draft step ~4.5 -> ~3 ms, ~+2-3 % with MTP.
 - [ ] Prefill: server `-ub 1024/2048` (grouped MoE GEMM amortizes better; +20-25 % pp on the 8-layer slice), VRAM check.
+
+## Stage 2b - ideas from seppia (single-model Qwen4-35B-A3B engine for sm_86+; BUSL-1.1: ideas only, no code)
+- [ ] **GDN decode megakernel** (first glue target): ssm_conv + conv-state write (cpy/concat) + gated_delta_net +
+      rms_norm + gated output in one kernel (seppia: conv + recurrent step + gates + norm + gate + act-quant fused).
+      Now ~6 kernels per GDN layer x 30; kprof K40c ~96 us per layer (profiled, inflated). Est. 1-1.8 ms/token/card, +3-7 %.
+- [ ] **Pruned exact lm_head**: 1-bit sign sketch of mean-centred lm_head rows (+ low-bit residual planes) with error
+      bounds -> survivor rows -> exact q6_K rescore. Exact argmax and top-k <= 64, not an approximation. lm_head q6_K is
+      1.2-1.5 ms per token per card and is read twice per MTP round; popc is native on sm_35. Start with the MTP draft
+      argmax (replaces the KG_MTP_VOCAB idea that asserts under tensor mode), then top-k for the sampler. Est. +4-6 % with MTP.
+- [ ] MoE tail before the AR: moe_weighted_reduction + shexp gate + add in one kernel (seppia folds this plus the
+      post-AR part into hc_post_combine). -40 kernels/token, +1-2 %.
+- [ ] PLE rows gathered in-kernel from mapped pinned host memory (UVA) instead of the CPU get_rows split.
+      Measure the cost of the CPU split first.
+- Wide-draft speculative (DFlash2 / DSpark / ngram-mod) is blocked by the verify cost on Kepler (4 tokens = 2x one,
+  ngram-mod hybrid measured as a loss, RESULTS). Revisit after a 4-token pass <= ~35 ms. DFlash2 acceptance measurement
+  on the K40s needs the 754 MB drafter (owner OK pending). A slot-powered draft card (P4 / T4 / GTX 1650 class, driver
+  470 = Ampere at most; GTX 1060 3GB on hand for a test) only makes sense after that.
 
 ## Ceilings per direction (ms per token per card of ~24; "ideal" = the part free or at the physical bound)
 | direction | now | ideal | ceiling | realistic |
