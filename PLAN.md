@@ -45,6 +45,11 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
         order changes -> KLD / PPL check instead of byte identity.
   - [ ] Profiling with 0046 on: kprof3's per-launch gate kernels deadlock with the deferred AR; teach kprof3 to skip
         the gate for kernels launched while an AR is pending (or time ARs untimed), else profile with KG_AR_DEFER=0.
+  - [ ] LL-style AllReduce (NCCL "LL" protocol idea, from an external web review): today a block writes its data,
+        __threadfence_system, writes a flag; the peer spins on the flag, then reads the data = two dependent PCIe round
+        trips after the fence. With 8-byte {value, token} words the peer polls the data itself (the token tells it is
+        fresh): no separate flag write/fence, one round trip. Decode AR is 8 KB -> 16 KB on the wire, latency-bound
+        anyway. Est. 2-4 us of ~18 us per AR x 80 = ~1 %. Fits the 0046 kernels (both use the same exchange helper).
   - [ ] L2 prefetch of the next big GEMV during the AR spin: the fused AR kernel (item 1) idles ~10 us per AR on PCIe
         flags; issue `prefetch.global.L2` for the next MUL_MAT's first ~1 MB there, only for large weights (not hc_*,
         router, narrow q8r). RESEARCH "weight prefetch during glue", smaller variant.
