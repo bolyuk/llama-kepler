@@ -29,7 +29,7 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
          already spins on the peer's flags, the 4-block norm runs in it after the sum). -80 launches + ~5-8 us
          kernel time per token. Hard part: the AR lives in the meta backend, the epilogue has to go through its
          interface. Partial: patch 0040 splits hc_post per HC stream when buffers do not alias (+1 %).
-  2. [ ] Shexp tail as the `q8r_narrow` epilogue: fold `k_moe_shexp_tail` (0045) into the shexp down GEMV.
+  2. [~] (patch 0047, opt-in: tg +1.1 %, MTP -0.6..-1.3 %; gate-in-router variant left) Shexp tail as the `q8r_narrow` epilogue: fold `k_moe_shexp_tail` (0045) into the shexp down GEMV.
          -40 kernels/token, simpler, smaller gain.
   3. [ ] Then the GEMV load-latency hypothesis (external review): measure production q45_K / iq4_xs GB/s on real
          Qwen4 shapes vs a read-only kernel (old NOCOMP ~25 us vs V3 ~40 us), regs/spills and loads in flight per
@@ -41,6 +41,10 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
   - [ ] Per-device `KG_ID_GEMV_MAX` / mmid config: `kepler_mmid_gemm` is 2.5x slower on the K40m (cc 3.5) than on the
         K40c (cc 3.7), the K40c waits in the AR. Try GEMV for all batch sizes on the K40m, mmid above 256 only on the
         K40c. Prefill only (decode / 2-token verify already use the GEMV). Cheap; fold into the shape autotuner.
+  - [ ] Shexp gate g as a 257th row of the router GEMV (same x, F32): makes 0047 cheap enough for MTP; reduction
+        order changes -> KLD / PPL check instead of byte identity.
+  - [ ] Profiling with 0046 on: kprof3's per-launch gate kernels deadlock with the deferred AR; teach kprof3 to skip
+        the gate for kernels launched while an AR is pending (or time ARs untimed), else profile with KG_AR_DEFER=0.
   - [ ] L2 prefetch of the next big GEMV during the AR spin: the fused AR kernel (item 1) idles ~10 us per AR on PCIe
         flags; issue `prefetch.global.L2` for the next MUL_MAT's first ~1 MB there, only for large weights (not hc_*,
         router, narrow q8r). RESEARCH "weight prefetch during glue", smaller variant.

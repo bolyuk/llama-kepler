@@ -1,0 +1,331 @@
+From 82f3cbb4d2a92b2d7332cf6a3cb2b308d12179df Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 16 Dec 2026 23:44:59 +0100
+Subject: [PATCH] kepler: MoE tail as the shared-expert down GEMV epilogue
+ (opt-in)
+
+While the MoE weighted reduction is deferred (0045), the shared-expert
+gate/up GLU launch gets one extra block computing g = sigmoid(w . x)
+(same 256-lane reduction order as k_shexp_gate), and the q8r_narrow down
+GEMV writes sum_e experts*scale*weight + down*g straight into the ADD.
+Bit-identical. One token only. Off by default, KG_MOE_TAIL_EPI=1
+enables: tg128 +1.1 %, but MTP -0.6 % (2 tokens: -1.3 %).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fusion.cu       |  70 ++++++++++++++++
+ ggml/src/ggml-cuda/kepler-gemv.cu  | 125 ++++++++++++++++++++++++++---
+ ggml/src/ggml-cuda/kepler-gemv.cuh |  20 +++++
+ 3 files changed, 206 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 0b06589..f07e9b6 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2212,6 +2212,61 @@ static bool ggml_cuda_find_moe_shexp_tail(const ggml_cgraph * cgraph, int i, con
+     return true;
+ }
+ 
++// Kepler: ask the shared-expert GEMVs to do the tail (kg_moe_tail_req): the GLU launch computes the gate, the down GEMV
++// (q8r_narrow) writes the ADD result. Only when the down output feeds nothing but the gate MUL. Off by default
++// (KG_MOE_TAIL_EPI=1 enables): tg128 +1.1 % but MTP -0.6 % (the MTP mode is the one in use).
++static void ggml_cuda_moe_tail_request_epilogue(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i,
++        const ggml_cuda_moe_weighted_reduction_match & match, const ggml_cuda_shexp_gate_match & sg) {
++    static const bool enabled = getenv("KG_MOE_TAIL_EPI") && atoi(getenv("KG_MOE_TAIL_EPI")) != 0;
++    kg_moe_tail_req & tr = ggml_cuda_kepler_moe_tail_req(cuda_ctx->device);
++    tr = kg_moe_tail_req();
++    const ggml_tensor * down = sg.shexp;
++    const int64_t nt = sg.x->ne[1];
++    // one token only: at 2 tokens (MTP verify) the GLU's extra gate block and the per-row expert sum cost more than the
++    // saved launch (MTP 49.03 -> 48.38 t/s), at 1 token tg128 +1.1 %
++    if (!enabled || ggml_cuda_info().devices[cuda_ctx->device].cc >= GGML_CUDA_CC_PASCAL || nt > 1 ||
++            down->op != GGML_OP_MUL_MAT || down->src[0]->type != GGML_TYPE_Q8_0 ||
++            (down->src[0]->ne[0] != 8*QK8_0 && down->src[0]->ne[0] != 16*QK8_0) || down->ne[0] != sg.w->ne[0] ||
++            !ggml_is_contiguous(match.experts) || !ggml_is_contiguous(match.weights) ||
++            (match.expert_scale != nullptr && !ggml_is_contiguous(match.expert_scale))) {
++        return;
++    }
++    // the down output is never written when fused: the gate MUL must be its only reader
++    int idx_mul = -1;
++    for (int j = i; j < cgraph->n_nodes; ++j) {
++        const ggml_tensor * nj = cgraph->nodes[j];
++        for (int k = 0; k < GGML_MAX_SRC; ++k) {
++            if (nj->src[k] && (nj->src[k] == down || nj->src[k]->view_src == down)) {
++                if (nj->op != GGML_OP_MUL || idx_mul >= 0) {
++                    return;
++                }
++                idx_mul = j;
++            }
++        }
++    }
++    static float * g_scratch[GGML_CUDA_MAX_DEVICES] = {};
++    if (g_scratch[cuda_ctx->device] == nullptr) {
++        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
++        CUDA_CHECK(cudaStreamIsCapturing(cuda_ctx->stream(), &st));
++        if (st != cudaStreamCaptureStatusNone) {
++            return; // allocated during the warm-up (direct) evaluation
++        }
++        CUDA_CHECK(cudaMalloc((void **) &g_scratch[cuda_ctx->device], 64*sizeof(float)));
++    }
++    tr.active  = true;
++    tr.gd_x    = sg.x->data;
++    tr.gd_w    = (const float *) sg.w->data;
++    tr.gd_n    = (int) sg.w->ne[0];
++    tr.gd_sx   = (int64_t) (sg.x->nb[1] / sizeof(float));
++    tr.g       = g_scratch[cuda_ctx->device];
++    tr.down    = down;
++    tr.experts = (const float *) match.experts->data;
++    tr.escale  = match.expert_scale ? (const float *) match.expert_scale->data : nullptr;
++    tr.weights = (const float *) match.weights->data;
++    tr.ne      = (int) match.experts->ne[1];
++    tr.dst     = sg.add;
++}
++
+ struct ggml_cuda_moe_tail_pending {
+     ggml_cuda_moe_weighted_reduction_match match;
+     ggml_cuda_shexp_gate_match sg;
+@@ -2232,6 +2287,7 @@ static int ggml_cuda_try_defer_moe_reduction(ggml_backend_cuda_context * cuda_ct
+     auto & pd = g_moe_tail_pending[cuda_ctx->device];
+     GGML_ASSERT(!pd.active);
+     pd.match = match; pd.sg = sg; pd.active = true;
++    ggml_cuda_moe_tail_request_epilogue(cuda_ctx, cgraph, i, match, sg);
+     return match.node_count - 1;
+ }
+ 
+@@ -2246,6 +2302,20 @@ static int ggml_cuda_try_launch_moe_tail(ggml_backend_cuda_context * cuda_ctx, g
+         return 0; // another MUL_MAT between the reduction and its gate chain (the shared-expert GEMVs)
+     }
+     pd.active = false;
++    kg_moe_tail_req & tr = ggml_cuda_kepler_moe_tail_req(cuda_ctx->device);
++    const bool epi_done = tr.active && tr.down_done;
++    static const bool dbg = getenv("KG_MOE_TAIL_DEBUG") != nullptr;
++    if (dbg) {
++        static int n_dbg = 0;
++        if (n_dbg++ < 8) {
++            fprintf(stderr, "moe tail dev %d: req %d gate %d down %d (%s)\n", cuda_ctx->device, tr.active, tr.gd_done, tr.down_done,
++                tr.down ? tr.down->name : "-");
++        }
++    }
++    tr = kg_moe_tail_req();
++    if (epi_done) {
++        return sg.idx_add - i; // the shared-expert down GEMV already wrote the ADD
++    }
+     const auto & match = pd.match;
+     const int64_t n = sg.w->ne[0], nt = sg.x->ne[1];
+     const dim3 grid((unsigned) ((n + 255) / 256), (unsigned) nt);
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 385a622..5282527 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -35,8 +35,74 @@ struct kg_args {
+     float * y_silu;
+     int     n_silu;
+     int64_t s_silu_tok; // floats between the y_silu columns (NC > 1)
++    // MoE tail (kg_moe_tail_req): GLU extra block -> gd_out[c] = sigmoid(gd_w . x_c)
++    const float * gd_w;
++    float *       gd_out;
++    int           gd_n;
++    // q8r_narrow epilogue: t_dst[c*t_sd + row] = sum_e (t_experts * t_escale) * t_weights + y_row * t_g[c]
++    const float * t_experts;
++    const float * t_escale;
++    const float * t_weights;
++    const float * t_g;
++    float *       t_dst;
++    int           t_ne;
++    int64_t       t_sd;
+ };
+ 
++static kg_moe_tail_req g_kg_moe_tail_req[GGML_CUDA_MAX_DEVICES];
++
++static bool kg_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
++    const char * a0 = (const char *) a->data, * a1 = a0 + ggml_nbytes(a);
++    const char * b0 = (const char *) b->data, * b1 = b0 + ggml_nbytes(b);
++    return a0 < b1 && b0 < a1;
++}
++kg_moe_tail_req & ggml_cuda_kepler_moe_tail_req(int device) {
++    return g_kg_moe_tail_req[device];
++}
++
++// the shexp gate dot exactly as k_shexp_gate computes it with 256 threads (strided fmaf per lane, warp sums, sum of the
++// 8 warp sums in one warp), emulated by the block's real warps taking the 8 virtual warps in turn
++// (all tokens and 8 strides per pass so the loads are in flight together; the per-lane fmaf order is unchanged)
++template <int NC>
++static __device__ void kg_gate_dot_block(const kg_args & a) {
++    __shared__ float gred[NC][8];
++    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31, nw = blockDim.x / 32;
++#pragma unroll 4
++    for (int vw = warp; vw < 8; vw += nw) {
++        float s[NC];
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            s[c] = 0.0f;
++        }
++#pragma unroll 8
++        for (int i = vw*32 + lane; i < a.gd_n; i += 256) {
++            const float w = __ldg(a.gd_w + i);
++#pragma unroll
++            for (int c = 0; c < NC; ++c) {
++                s[c] = fmaf(w, __ldg(a.x + c*a.s_x_tok + i), s[c]);
++            }
++        }
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            s[c] = warp_reduce_sum(s[c]);
++            if (lane == 0) {
++                gred[c][vw] = s[c];
++            }
++        }
++    }
++    __syncthreads();
++    if (warp == 0) {
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            float s = lane < 8 ? gred[c][lane] : 0.0f;
++            s = warp_reduce_sum(s);
++            if (lane == 0) {
++                a.gd_out[c] = 1.0f / (1.0f + expf(-s));
++            }
++        }
++    }
++}
++
+ static __device__ __forceinline__ void kg_store(const kg_args & a, float * y, const int i, float v, const int c = 0) {
+     if (a.fused_out) {
+         v *= a.out_scale;
+@@ -1424,6 +1490,10 @@ static __device__ __forceinline__ float kg_q8r_dot_reg(const uint4 q0, const uin
+ // blocks (b = 32*warp + lane + 32*NW*j); NC columns of x (speculative verification) share the weight loads
+ template <int NW, int RB, int MINB, int NC, bool GLU>
+ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r(const kg_args a) {
++    if (GLU && a.gd_w != nullptr && blockIdx.x == gridDim.x - 1) {
++        kg_gate_dot_block<NC>(a);
++        return;
++    }
+     constexpr int RT = GLU ? 2*RB : RB;
+     __shared__ float red[NW][RT][NC];
+     const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+@@ -1573,11 +1643,24 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_narrow(con
+                 s += __shfl_xor_sync(0xffffffff, s, o);
+             }
+             if (b == 0 && row < a.nrows) {
+-                float * y = a.y + c*a.s_y_tok;
+-                if (NC == 1) {
+-                    kg_store(a, y, row, s);
++                if (a.t_dst != nullptr) {
++                    const int64_t r0 = (int64_t) c*a.t_ne;
++                    const float   s0 = a.t_escale != nullptr ? a.t_escale[r0] : 1.0f;
++                    float sum = (a.t_experts[r0*a.nrows + row] * s0) * a.t_weights[r0];
++#pragma unroll 8
++                    for (int e = 1; e < a.t_ne; ++e) {
++                        const int64_t r  = r0 + e;
++                        const float   sc = a.t_escale != nullptr ? a.t_escale[r] : 1.0f;
++                        sum += (a.t_experts[r*a.nrows + row] * sc) * a.t_weights[r];
++                    }
++                    a.t_dst[c*a.t_sd + row] = sum + s * a.t_g[c];
+                 } else {
+-                    y[row] = s;
++                    float * y = a.y + c*a.s_y_tok;
++                    if (NC == 1) {
++                        kg_store(a, y, row, s);
++                    } else {
++                        y[row] = s;
++                    }
+                 }
+             }
+         }
+@@ -1713,11 +1796,12 @@ static void kg_launch_q8r(kg_args a, const int ncols, const int cc, cudaStream_t
+ }
+ 
+ static void kg_launch_q8r_glu(const kg_args & a, const int ncols, cudaStream_t stream) {
++    const int grid = (a.nrows + 1)/2 + (a.gd_w != nullptr ? 1 : 0); // + the MoE-tail gate block
+     switch (ncols) {
+-        case 4:  kepler_gemv_q8r<2, 2, 8, 4, true><<<(a.nrows + 1)/2, 64, 0, stream>>>(a); break;
+-        case 3:  kepler_gemv_q8r<2, 2, 8, 3, true><<<(a.nrows + 1)/2, 64, 0, stream>>>(a); break;
+-        case 2:  kepler_gemv_q8r<2, 2, 8, 2, true><<<(a.nrows + 1)/2, 64, 0, stream>>>(a); break;
+-        default: kepler_gemv_q8r<2, 2, 8, 1, true><<<(a.nrows + 1)/2, 64, 0, stream>>>(a); break;
++        case 4:  kepler_gemv_q8r<2, 2, 8, 4, true><<<grid, 64, 0, stream>>>(a); break;
++        case 3:  kepler_gemv_q8r<2, 2, 8, 3, true><<<grid, 64, 0, stream>>>(a); break;
++        case 2:  kepler_gemv_q8r<2, 2, 8, 2, true><<<grid, 64, 0, stream>>>(a); break;
++        default: kepler_gemv_q8r<2, 2, 8, 1, true><<<grid, 64, 0, stream>>>(a); break;
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
+@@ -2166,7 +2250,12 @@ static void kgs_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, c
+ 
+ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+         const float out_scale, float * y_silu, const int n_silu, const int64_t s_silu_tok) {
+-    if (out_scale == 1.0f && y_silu == nullptr && kgs_wanted(src0, src1, dst)) {
++    kg_moe_tail_req & tr = g_kg_moe_tail_req[ctx.device];
++    const bool tail = tr.active && tr.gd_done && !tr.down_done && dst == tr.down && dst->op == GGML_OP_MUL_MAT &&
++        src0->type == GGML_TYPE_Q8_0 && out_scale == 1.0f && y_silu == nullptr && src1->ne[1] <= 4 &&
++        (src0->ne[0] == 8*QK8_0 || src0->ne[0] == 16*QK8_0) && ggml_cuda_kepler_q8r_prepare(ctx.device, src0) &&
++        !kg_tensors_overlap(tr.dst, src1);
++    if (!tail && out_scale == 1.0f && y_silu == nullptr && kgs_wanted(src0, src1, dst)) {
+         kgs_run(ctx, src0, src1, dst);
+         return;
+     }
+@@ -2216,6 +2305,16 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+     if (src0->type == GGML_TYPE_Q8_0 && dst->op == GGML_OP_MUL_MAT && ggml_cuda_kepler_q8r_prepare(ctx.device, src0)) {
+         a.s_x_tok = (int64_t) (src1->nb[1] / sizeof(float));
+         a.s_y_tok = (int64_t) (dst->nb[1] / sizeof(float));
++        if (tail) {
++            a.t_experts = tr.experts;
++            a.t_escale  = tr.escale;
++            a.t_weights = tr.weights;
++            a.t_g       = tr.g;
++            a.t_dst     = (float *) tr.dst->data;
++            a.t_ne      = tr.ne;
++            a.t_sd      = (int64_t) (tr.dst->nb[1] / sizeof(float));
++            tr.down_done = true;
++        }
+         kg_launch_q8r(a, (int) src1->ne[1], ggml_cuda_info().devices[ctx.device].cc, ctx.stream());
+         return;
+     }
+@@ -2534,6 +2633,14 @@ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tenso
+         if (r_up) {
+             a.s_x_tok = (int64_t) (src1->nb[1] / sizeof(float));
+             a.s_y_tok = (int64_t) (glu->nb[1] / sizeof(float));
++            kg_moe_tail_req & tr = g_kg_moe_tail_req[ctx.device];
++            if (tr.active && !tr.gd_done && tr.gd_x == src1->data && src1->ne[0] == tr.gd_n && src1->ne[1] <= 4 &&
++                    (src1->ne[1] == 1 || a.s_x_tok == tr.gd_sx)) {
++                a.gd_w   = tr.gd_w;
++                a.gd_n   = tr.gd_n;
++                a.gd_out = tr.g;
++                tr.gd_done = true;
++            }
+             kg_launch_q8r_glu(a, (int) src1->ne[1], ctx.stream());
+             return;
+         }
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cuh b/ggml/src/ggml-cuda/kepler-gemv.cuh
+index d1f3276..a21cb35 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cuh
++++ b/ggml/src/ggml-cuda/kepler-gemv.cuh
+@@ -25,6 +25,26 @@ bool ggml_cuda_kepler_q8r_get_rows(ggml_backend_cuda_context & ctx, const ggml_t
+ bool ggml_cuda_kepler_mmid_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
+ void ggml_cuda_kepler_mmid(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+ 
++// MoE tail as the shared-expert down GEMV epilogue (Kepler, fusion.cu fills it while a MoE reduction is deferred):
++// the shared-expert gate/up GLU launch gets one extra block that computes g = sigmoid(w . x) per token into g (same
++// 256-lane reduction order as k_shexp_gate), and the q8r_narrow down GEMV for `down` writes
++// dst[row] = sum_e (experts[e][row] * escale[e]) * weights[e] + down[row] * g instead of down itself.
++struct kg_moe_tail_req {
++    bool active = false;
++    const void  * gd_x = nullptr;     // the GLU's src1 data must be this (the gate's x)
++    const float * gd_w = nullptr;
++    int           gd_n = 0;
++    int64_t       gd_sx = 0;          // floats between the tokens of x
++    float       * g = nullptr;        // device scratch, >= 4 floats
++    bool          gd_done = false;
++    const ggml_tensor * down = nullptr;
++    const float * experts = nullptr, * escale = nullptr, * weights = nullptr;
++    int           ne = 0;
++    const ggml_tensor * dst = nullptr;
++    bool          down_done = false;
++};
++kg_moe_tail_req & ggml_cuda_kepler_moe_tail_req(int device);
++
+ // q8r hc_up MUL_MAT fused with the gated DSV4_HC_PRE reading it; false = not handled, nothing launched
+ bool ggml_cuda_kepler_q8r_hc_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+         const ggml_tensor * xn, ggml_tensor * dst, float scale);
+-- 
+2.34.1
+

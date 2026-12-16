@@ -710,4 +710,20 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   tg absolute values move with the page cache (the fusion pair above ran after profiling runs: ~1.5 t/s lower for
   both sides). Only alternating A/Bs within one session are comparable.
 
+### Patch 0047: MoE tail as the shared-expert down GEMV epilogue - opt-in, mixed (2026-12-16)
+- What: removes 0045's `k_moe_shexp_tail` launch (40 per token). The gate g = sigmoid(w . x) needs all of x, too costly
+  in each of the 128 q8r_narrow blocks, so the shared-expert gate/up GLU launch (same x, runs earlier) gets one extra
+  block that computes it, emulating k_shexp_gate's 256-thread reduction order with its 2 warps; the q8r_narrow down
+  GEMV then writes `sum_e experts*scale*weight + down*g` into the ADD directly. Output byte-identical.
+- A/B (`KG_MOE_TAIL_EPI=0/1`, alternating, 2x): llama-bench tg128 44.41 / 44.66 -> **45.12 / 44.90 (+1.1 %)**, but
+  CLI MTP 49.02 / 49.03 -> 48.40 / 48.37 (**-1.3 %**). First version (serial loads in the gate block): MTP -2.0 %, tg
+  +0.5 %; batching the loads (8 strides and both tokens in flight) fixed tg, not MTP. One token only (verify keeps
+  0045): MTP 49.27 -> 48.99 (one pair, -0.6 %).
+- Why MTP loses (not profiled; kprof3 cannot run with 0046): the extra block makes the GLU kernel end later (its 2048-long
+  dot is a latency chain of ~8 L2 round trips per virtual warp, 4 virtual warps per real warp), and the per-row expert
+  sum runs on 1 lane of 8 in q8r_narrow; at 1-2 tokens per launch that is about what the saved launch was worth.
+- Kept **off by default** (MTP is the mode in use); `KG_MOE_TAIL_EPI=1` for plain decode. Better variant to try:
+  compute g in the router GEMV (same x, F32 weights, 256 rows already) as a 257th row - needs a different reduction
+  order, so no byte-identity, KLD check instead.
+
 **Fastest config now (2026-12-16, 0046): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0046), K40m CPU x16 + K40c CPU x4: CLI MTP 50.0-50.1 t/s, llama-bench tg 44.3-44.5, pp512 ~250 (0046).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
