@@ -7,5 +7,6 @@ upstream commit, plus Kepler-specific kernels and the benchmark harness. Not a f
 - `patches/` — `git format-patch` output from the `kepler` branch. Revert = drop a patch and rebuild.
 - `bench/` — standalone kernels/benchmarks (`gemv_q4k.cu`, `bw.cu`), per-token op profiler (`prof.py`).
 - `tools/gpu-watchdog.sh` — logs temp/power/clocks, kills test processes at 82 °C.
+- `RESEARCH.md` — ideas from outside the repo (papers, other engines), ranked, with first steps; not measured yet.
 - `RESULTS.md` — every measurement, baseline first. A kernel change only lands if it beats the baseline and
   passes `test-backend-ops` against the CPU backend.
