@@ -464,4 +464,6 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Device balance under tensor MTP (kprof3, graphs on): the K40m spends 13 % more time in graphs than the K40c (mostly the
   q6_K lm_head, 1.42x slower there), the K40c waits at each AllReduce.
 
+- Uneven lm_head split re-tested under MTP (patch 0037, `LLAMA_TP_OUTPUT_SPLIT` from tp-output-split.diff): 0.50 -> 46.37/46.45 t/s, 0.44 -> 46.53/46.53, 0.40 -> 46.14. +0.2-0.3% = noise, not integrated.
+
 **Fastest config now: `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
