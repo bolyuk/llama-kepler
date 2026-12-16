@@ -588,4 +588,14 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Side finding: the K40c reports compute capability **3.7** (GK210: 2x registers, 112 KB smem per SM), the K40m 3.5 -
   the likely cause of the 1.2-2.5x per-kernel gap between the cards on register/smem-heavy kernels.
 
+### Slot swap test (2026-12-16 evening; Celeron G1610, ASUS P8B WS)
+- Before: K40m on CPU 00:01.0 (x16), K40c on PCH 00:1c.0 (x4). Tried: K40c on 00:01.0 (x16), K40m on CPU 00:06.0 (x4),
+  both gen2 max. Fan layout allows only these positions (the K40c's blower needs the room); x8/x8 is not possible.
+- Result (patches up to 0043): tg128 42.0 (41.8 before, same), **pp512 178 (194-196 before, -9 %)**, CLI MTP 47.05 / 47.13
+  (~48.0 before, -2 %). Device order (CUDA_VISIBLE_DEVICES=1,0) changes nothing. Likely cause: the slower card (K40m)
+  now also has the slower link, so its AllReduce reads add to the critical path; before, the faster K40c absorbed its
+  x4 link while waiting for the K40m. -> the old layout is better.
+- P2P: still CNS (driver: chipset not supported); IOMMU is already off (no VT-d on the G1610, 0 iommu groups), so
+  iommu=pt / ACS settings cannot change it.
+
 **Fastest config now (2026-12-16): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0042): server 47-49.6 t/s, llama-bench tg 41.8.** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
