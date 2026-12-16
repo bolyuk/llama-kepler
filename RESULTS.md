@@ -620,4 +620,17 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   path 4.6059 = before, to the digit).
 - **pp512 195 -> 249 t/s (+27 %), pp1024 260.** Decode untouched (mmid only runs above 256 tokens).
 
+### Negative: ptxas 10.2 instead of 11.8 (RESEARCH I; `bench/ptxas-wrap.sh`)
+- CUDA 10.2 toolkit extracted to `/opt/llm/cuda-10.2` (runfile `--noexec --target`, no driver, nothing installed system-wide).
+  nvcc 10.2 itself cannot be used: it rejects gcc 11, and with the check bypassed glibc 2.35 headers fail to parse.
+- `/opt/llm/cuda-mix` = 11.8 toolkit with `bin/ptxas` replaced by a wrapper: it rewrites `.version` in the 11.8 PTX to 6.5
+  and runs ptxas 10.2 (`KG_PTXAS_LOG` logs every call). Configure with `-DCMAKE_CUDA_COMPILER=/opt/llm/cuda-mix/bin/nvcc
+  -DCUDAToolkit_ROOT=/opt/llm/cuda-11.8` (without the root FindCUDAToolkit fails on the symlinked layout). The executables
+  then fail to link (libcudart not found via rpath-link); not needed: the A/B swaps only `libggml-cuda.so` into a copy of
+  build-rig/bin (same source, LD_LIBRARY_PATH beats RUNPATH, checked with ldd + md5).
+- cuobjdump over all 9774 kernels: ptxas 10.2 uses more registers in 2737, fewer in 873, more stack in 763. Hot Kepler
+  kernels (GEMV, mmid, GDN): +-1-5 registers, no spills either way.
+- llama-bench tensor 50/50, alternating x2: tg128 43.65 / 43.63 (11.8) vs **43.12 / 43.14 (10.2, -1.2 %)**, pp512 253.4 / 252.6
+  vs 251.7 / 250.5 (noise). The "CUDA 11 is slower on Kepler" reports do not hold for these kernels; 11.8 stays.
+
 **Fastest config now (2026-12-16): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0043), K40m CPU x16 + K40c CPU x4: CLI MTP 49.3-49.5 t/s, llama-bench tg 43.65, pp512 249 (0044).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**

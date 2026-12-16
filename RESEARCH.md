@@ -123,6 +123,7 @@ big GEMVs ~11, mirrored small ops ~5, per-kernel overhead ~2.8 (overlaps), AllRe
   persistent kernel per segment is the incremental path (PLAN Stage 4 first item).
 
 ### I. Older ptxas for the hot kernels - cheap A/B, needs a toolkit install
+- **Done 2026-12-16: negative** (tg -1.2 % with ptxas 10.2, RESULTS.md).
 - Forum reports of CUDA 11 nvcc producing 8-80 % slower code than CUDA 10.x, sm_3x included (no Kepler-specific root
   cause published). Our ~65 % issue efficiency in the MoE GEMV may partly be ptxas 11.8.
 - A/B `bench/moe4k.cu`, `bench/q8r.cu`, `bench/gemv_q6k.cu` built with CUDA 10.2 (last fully Kepler-tuned
