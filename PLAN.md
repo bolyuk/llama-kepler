@@ -26,7 +26,20 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
       backend). Rank from real EN/RU/code generations, keep Cyrillic.
 - [ ] AllReduce epilogue fusion: AR + hc_post_rms_norm in one kernel (80 boundaries per token).
 - [ ] Router `ffn_gate_inp` f32 -> f16 (84 -> 42 MB/token, mirrored), KLD check.
+- [ ] Draft head on ONE card instead of tensor split (no ARs for a 1-layer head; its own KV on that card):
+      draft step ~4.5 -> ~3 ms, ~+2-3 % with MTP.
 - [ ] Prefill: server `-ub 1024/2048` (grouped MoE GEMM amortizes better; +20-25 % pp on the 8-layer slice), VRAM check.
+
+## Ceilings per direction (ms per token per card of ~24; "ideal" = the part free or at the physical bound)
+| direction | now | ideal | ceiling | realistic |
+|---|---|---|---|---|
+| layer glue: small ops + launches (stage 4, first item) | ~9 | ~3-4 | ~+25-30 % | +10-15 % |
+| dense q8_0 (6-bit format or SASS) | ~5.8 | ~4.2 | ~+7 % | +3-4 % |
+| experts (own format or SASS) | ~2.5 | ~1.1 | ~+6 % | +2-4 % |
+| AllReduce (slot) | ~2.2 | ~1.0 | ~+5 % | +4-5 % |
+| draft head on one card | ~4.5/step | ~3 | ~+4 % | +2-3 % |
+| host (Xeon) | ~1.5 | ~0.6 | ~+4 % | +2-3 % |
+-> the biggest architectural lever is the graph (glue), not the weight format: experts are 0.57 of 3.0 GB/token.
 
 ## Stage 3 - approach change: formats
 - [ ] Dense q8_0 -> own linear 6-bit format (4 weights in 3 bytes, one fp16 scale per group, no K-quant scale
@@ -36,11 +49,12 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
       no room for larger experts). ~+1-3 %; earlier kernel-level attempts gave nothing (RESULTS: moe4k V3-V6).
 
 ## Stage 4 - approach change: kernels below CUDA C
-- [ ] Hand-fused layer glue: everything between two big GEMVs (hc_post + rms_norm + hc_pre + router + top-k +
+- [ ] **Main architectural lever.** Hand-fused layer glue: everything between two big GEMVs (hc_post + rms_norm + hc_pre + router + top-k +
       shexp gate) in as few kernels as possible; 1255 kernels/token x ~2.2 us + mirrored small ops ~5 ms are the target.
 - [ ] SASS for the hottest kernels (MoE GEMV q4_K + iq4_xs, maybe q8r): the remaining ~35 % issue loss is ptxas
       scheduling / dual-issue / register banks / control words, not reachable from CUDA C or inline PTX.
-      Tool: KeplerAs (Zhang et al., PPoPP 2017, GK110 / sm_35 SGEMM near peak). First: check it builds and
+      Start by reading the SASS of the current q4_K / iq4_xs GEMV (dependency chains, dual-issue pairs, bank
+      conflicts) before writing any. Tool: KeplerAs (Zhang et al., PPoPP 2017, GK110 / sm_35 SGEMM near peak). First: check it builds and
       round-trips our cubins on sm_35 AND sm_37 (K40c), else this stage is dead. Expected +2-4 %, weeks of work.
 
 ## Ruled out (details in RESULTS.md)
