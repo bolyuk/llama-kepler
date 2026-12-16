@@ -1,0 +1,39 @@
+From 22de3a14c450cc8efe8f9436438239315b3d5b9c Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 16 Dec 2026 19:31:44 +0100
+Subject: [PATCH] kepler: mmid tile without smem padding (3 blocks per SM on cc
+ 3.5)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 7e38a7f..385a622 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -2387,6 +2387,9 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+ #define KM_BM 64
+ #define KM_BN 64
+ #define KM_KC 32
++#ifndef KM_PAD
++#define KM_PAD 0 // 16 KB per block: 3 blocks per SM on cc 3.5 (48 KB), 2 with the old +4 padding
++#endif
+ 
+ // Half (16 weights) of the 32-weight sub-block kc of one quantized row; raw bytes loaded one K step ahead.
+ struct km_raw {
+@@ -2583,8 +2586,8 @@ static __global__ void __launch_bounds__(128, 2) kepler_mmid_gemm(
+         const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
+         const int K, const int nrows, const int64_t row_stride, const int64_t s_expert,
+         const int64_t s11, const int64_t s1, const int64_t s2, const int n_used, const int ntok) {
+-    __shared__ float As[KM_KC][KM_BM + 4];
+-    __shared__ float Bs[KM_KC][KM_BN + 4];
++    __shared__ float As[KM_KC][KM_BM + KM_PAD];
++    __shared__ float Bs[KM_KC][KM_BN + KM_PAD];
+ 
+     const ggml_cuda_mm_id_tile_spec ts = tile_spec[blockIdx.y];
+     const int ncols = ts.col_high - ts.col_low;
+-- 
+2.34.1
+

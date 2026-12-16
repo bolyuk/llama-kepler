@@ -612,4 +612,12 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   earlier multi-column q4_K/q5_K GEMV negative. The saving (~20 % of the expert weight decodes in verify passes only)
   does not cover it. Would need x in shared memory per channel (KM-style staging) - not pursued.
 
-**Fastest config now (2026-12-16): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0043), K40m CPU x16 + K40c CPU x4: CLI MTP 49.3-49.5 t/s, llama-bench tg 43.65, pp512 195.** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
+### 0044 kepler_mmid_gemm without smem padding: 3 blocks per SM on the K40m (prefill +27 %)
+- pp512 kprof3 (RESEARCH D): `kepler_mmid_gemm` (grouped MoE GEMM, batches > 256 tokens since 0043) is ~1.24 s of a
+  ~2.7 s pp512 on the K40m vs ~0.54 s on the K40c (cc 3.7, 112 KB smem per SM). Tile As/Bs [32][64+4] floats = 17408 B:
+  on cc 3.5 (48 KB) only 2 blocks per SM fit. The +4 padding is not needed (stores are consecutive per warp, reads are
+  float4 broadcasts) -> 16384 B, 3 blocks per SM. Registers unchanged (106-133), arithmetic unchanged (PPL on the mmid
+  path 4.6059 = before, to the digit).
+- **pp512 195 -> 249 t/s (+27 %), pp1024 260.** Decode untouched (mmid only runs above 256 tokens).
+
+**Fastest config now (2026-12-16): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0043), K40m CPU x16 + K40c CPU x4: CLI MTP 49.3-49.5 t/s, llama-bench tg 43.65, pp512 249 (0044).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
