@@ -448,5 +448,20 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Why not GPU sampling under tensor mode: the meta backend has no all-gather, and an all-gather of the logits would move
   the same ~0.5 MB per card over PCIe as the CPU path; only a two-stage (per-device top-k, then gather 2k candidates)
   scheme would save transfer, for ~0.15 ms/token more. Not worth it after 0036.
+- **Patch 0037: deferred MTP catch-up (one draft decode per step).** Host-side timing (temporary instrumentation of
+  `process_ubatch` / `ggml_backend_sched_alloc_graph`): the draft context rebuilt its graph on all 288 calls of a
+  258-token run, because catch-up (2 tokens) and draft (1 token) alternate and llama reuses only the last graph:
+  build 0.17 + alloc 1.07 ms (`alloc_splits` 0.94 ms for 164 nodes: gallocr re-plans) + 1.6 ms graph_compute host time
+  under tensor mode (meta subgraph rebuild on every new graph uid) per call. The target graph costs 3.6 ms build +
+  49 ms alloc under tensor mode (6741 nodes, layer: 5.5 ms) - rare, but `LLAMA_GRAPH_REUSE_DISABLE=1` shows it:
+  verify 48.6 -> 83 ms/call. The deferred catch-up from 2026-12-15 (then -1.2 % / +0.6 % in layer mode, not kept) now
+  pays: draft builds 288 -> 41, **tensor MTP EN 43.3 -> 46.6 t/s, RU 43.4 -> 46.0 t/s**, byte-identical output; layer
+  `-bs` 37.9 -> 38.1. `KG_MTP_MERGE=0` = old behaviour.
+- MTP `--spec-draft-n-max 2` / 3 under tensor mode: 34.7 / 27.1 t/s (acceptance 61 / 46 %): verification of 3-4 tokens
+  is too expensive on Kepler (more experts per layer), n-max 1 stays best.
+- Negative: Kepler q4_K/q5_K GEMV for up to 8 columns (the 8-column eh_proj of the catch-up runs on mmvq, 354-484 us in
+  the kprof3 profile): 43.1-43.3 t/s either way, not on the critical path.
+- Device balance under tensor MTP (kprof3, graphs on): the K40m spends 13 % more time in graphs than the K40c (mostly the
+  q6_K lm_head, 1.42x slower there), the K40c waits at each AllReduce.
 
-**Fastest config now: `-sm tensor -ts 50/50` (patches 0034-0036): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.5 t/s plain, 43.2 t/s with MTP (`--spec-type draft-mtp --spec-draft-n-max 1`).**
+**Fastest config now: `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
