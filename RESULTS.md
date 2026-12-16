@@ -436,5 +436,17 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   Celeron G1610).
 - Hardware note: the rig's CPU root port 00:06.0 (x4) is free; the K40c sits on the PCH x4 (00:1c.0). x8 for the K40c would
   roughly halve the AR time (~+4-5 % tg in tensor mode).
+- **Patch 0036: CPU sampling prefilter** (`common/sampling.cpp`, all split modes). Backend sampling is refused under
+  `-sm tensor` (vocab-split logits), and the CPU path cost 1.12 ms/token: building all 248K `llama_token_data` (~0.65 ms
+  on the Celeron, `/tmp/samp.cpp` microbench) + the chain's first full pass (~0.4 ms). When the chain reaches top-k only
+  through samplers that lower a bounded set of logits (penalties, biases <= 0, suppressed tokens) or are disabled (dry,
+  top-n-sigma), set_logits now builds only the top_k + n_lowered largest raw logits (one pass, 16-wide block skip +
+  min-heap). Grammar / reasoning budget / n_probs / mirostat keep the full set. `LLAMA_SAMPLING_PREFILTER=0` = off.
+  Sampling 1.12 -> 0.18 ms/token, byte-identical output (greedy and temp 0.7 + seed). End-to-end, tensor 50/50:
+  llama-completion 40.8 -> 42.5 t/s; hash-table prompt plain 42.0 vs **MTP 43.2 t/s** (40.3 before, acceptance 80 %)
+  -> MTP pays off in tensor mode now, if only by ~3 %. Layer MTP with `-bs` on the same prompt: 38.0.
+- Why not GPU sampling under tensor mode: the meta backend has no all-gather, and an all-gather of the logits would move
+  the same ~0.5 MB per card over PCIe as the CPU path; only a two-stage (per-device top-k, then gather 2k candidates)
+  scheme would save transfer, for ~0.15 ms/token more. Not worth it after 0036.
 
-**Fastest config now: `-sm tensor -ts 50/50` (patches 0034+0035), tg 41.5 t/s, pp ~192 t/s (+18 % / +32 % over layer split).**
+**Fastest config now: `-sm tensor -ts 50/50` (patches 0034-0036): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.5 t/s plain, 43.2 t/s with MTP (`--spec-type draft-mtp --spec-draft-n-max 1`).**
