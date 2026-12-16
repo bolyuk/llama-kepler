@@ -37,6 +37,21 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
          one kernel (needs KeplerAs grammar for LDG.E.T/.128.T, IADD32I.CC, TEXDEPBAR or an ELF instruction
          reorderer); then Q4_K vs Q6_K load scheduling, register allocation, a GK110-specific GEMV layout.
          Small gap -> close with numbers.
+- **External ideas (Gemini, 2026-12-16), checked against RESULTS:**
+  - [ ] Per-device `KG_ID_GEMV_MAX` / mmid config: `kepler_mmid_gemm` is 2.5x slower on the K40m (cc 3.5) than on the
+        K40c (cc 3.7), the K40c waits in the AR. Try GEMV for all batch sizes on the K40m, mmid above 256 only on the
+        K40c. Prefill only (decode / 2-token verify already use the GEMV). Cheap; fold into the shape autotuner.
+  - [ ] L2 prefetch of the next big GEMV during the AR spin: the fused AR kernel (item 1) idles ~10 us per AR on PCIe
+        flags; issue `prefetch.global.L2` for the next MUL_MAT's first ~1 MB there, only for large weights (not hc_*,
+        router, narrow q8r). RESEARCH "weight prefetch during glue", smaller variant.
+  - [~] Glue as two compact fusions instead of one monolith (hc_post + norm + hc_pre / router + top-k + shexp gate):
+        this is already the route taken (hc_post+norm, hc_up+hc_pre, 0045, item 1); router + top-k + shexp gate is
+        the remaining cluster.
+  - [~] ncols == 2 specialization: the GEMV kernels are already templated on NC (2-column body is its own
+        instantiation, no runtime branches for 3-4).
+  - [-] Cheaper verify for confident drafts (skip small ops on the 2nd token): not exact, the verify must equal the
+        normal forward; no.
+
 - [ ] Router `ffn_gate_inp` f32 -> f16 (84 -> 42 MB/token, mirrored), KLD check.
 - [ ] Shape autotuner: at model load time every real GEMV shape x config (per device, sm_35 vs sm_37), best one cached
       to a file; replaces hand-written row-count heuristics (configs differ up to 2.2x on the same op).
