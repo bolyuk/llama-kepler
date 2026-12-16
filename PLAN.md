@@ -24,8 +24,19 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
       Then MTP n-max 2 with confidence-gated second draft.
 - [~] (superseded by the pruned exact lm_head below) Draft lm_head on a frequency-ranked vocab subset (mirrored small tensor + id map, no concat under the meta
       backend). Rank from real EN/RU/code generations, keep Cyrillic.
-- [ ] AllReduce epilogue fusion: AR + hc_post_rms_norm in one kernel (80 boundaries per token).
-      Partial: patch 0040 splits hc_post per HC stream when buffers do not alias (+1 %).
+- **Next, in this order (owner, 2026-12-16):**
+  1. [ ] AllReduce epilogue fusion: AR + hc_post_rms_norm in one kernel (80 boundaries per token; the AR kernel
+         already spins on the peer's flags, the 4-block norm runs in it after the sum). -80 launches + ~5-8 us
+         kernel time per token. Hard part: the AR lives in the meta backend, the epilogue has to go through its
+         interface. Partial: patch 0040 splits hc_post per HC stream when buffers do not alias (+1 %).
+  2. [ ] Shexp tail as the `q8r_narrow` epilogue: fold `k_moe_shexp_tail` (0045) into the shexp down GEMV.
+         -40 kernels/token, simpler, smaller gain.
+  3. [ ] Then the GEMV load-latency hypothesis (external review): measure production q45_K / iq4_xs GB/s on real
+         Qwen4 shapes vs a read-only kernel (old NOCOMP ~25 us vs V3 ~40 us), regs/spills and loads in flight per
+         SM on K40m and K40c. Gap > ~15 % -> dependency graph LDG -> unpack -> FFMA and a hand-reordered SASS of
+         one kernel (needs KeplerAs grammar for LDG.E.T/.128.T, IADD32I.CC, TEXDEPBAR or an ELF instruction
+         reorderer); then Q4_K vs Q6_K load scheduling, register allocation, a GK110-specific GEMV layout.
+         Small gap -> close with numbers.
 - [ ] Router `ffn_gate_inp` f32 -> f16 (84 -> 42 MB/token, mirrored), KLD check.
 - [ ] Shape autotuner: at model load time every real GEMV shape x config (per device, sm_35 vs sm_37), best one cached
       to a file; replaces hand-written row-count heuristics (configs differ up to 2.2x on the same op).
