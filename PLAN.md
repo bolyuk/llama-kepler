@@ -50,6 +50,15 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
         trips after the fence. With 8-byte {value, token} words the peer polls the data itself (the token tells it is
         fresh): no separate flag write/fence, one round trip. Decode AR is 8 KB -> 16 KB on the wire, latency-bound
         anyway. Est. 2-4 us of ~18 us per AR x 80 = ~1 %. Fits the 0046 kernels (both use the same exchange helper).
+  - [ ] MTP head version (external web review, unverified): the Qwen4-35B-A3B card reportedly got an updated MTP module
+        on 2026-12-07 (main weights unchanged). Our GGUF has no provenance metadata (no date / source keys), so it is
+        unknown whether its `blk.N.nextn.*` predates that. Check upstream; if newer, graft only the nextn tensors
+        (same shapes) into our file and compare acceptance (now 82 % CLI, 75-89 % server). Free speed if it raises it.
+  - [ ] Long-context decode: server tg falls from 47-49 (short) to 41-42 by ~2-3k context, then stays flat up to 32k
+        (sparse attention budget ~2048 tokens plausibly explains the plateau). All our benches run at depth 0:
+        `llama-bench -d 2048/8192/16384` to see the attention / sparse-index cost per token, then optimise that path.
+  - [ ] per_layer_token_embd (the n-gram embedding, ~20B params) stays in the mmap on a 3.8 GB RAM host: cold rows
+        hit the disk. Measure major faults per token in the server; options: more RAM, or a hot-row cache in VRAM.
   - [ ] L2 prefetch of the next big GEMV during the AR spin: the fused AR kernel (item 1) idles ~10 us per AR on PCIe
         flags; issue `prefetch.global.L2` for the next MUL_MAT's first ~1 MB there, only for large weights (not hc_*,
         router, narrow q8r). RESEARCH "weight prefetch during glue", smaller variant.
