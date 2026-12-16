@@ -26,6 +26,8 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
       backend). Rank from real EN/RU/code generations, keep Cyrillic.
 - [ ] AllReduce epilogue fusion: AR + hc_post_rms_norm in one kernel (80 boundaries per token).
 - [ ] Router `ffn_gate_inp` f32 -> f16 (84 -> 42 MB/token, mirrored), KLD check.
+- [ ] Shape autotuner: at model load time every real GEMV shape x config (per device, sm_35 vs sm_37), best one cached
+      to a file; replaces hand-written row-count heuristics (configs differ up to 2.2x on the same op).
 - [ ] Draft head on ONE card instead of tensor split (no ARs for a 1-layer head; its own KV on that card):
       draft step ~4.5 -> ~3 ms, ~+2-3 % with MTP.
 - [ ] Prefill: server `-ub 1024/2048` (grouped MoE GEMM amortizes better; +20-25 % pp on the 8-layer slice), VRAM check.
@@ -40,6 +42,8 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
 | draft head on one card | ~4.5/step | ~3 | ~+4 % | +2-3 % |
 | host (Xeon) | ~1.5 | ~0.6 | ~+4 % | +2-3 % |
 -> the biggest architectural lever is the graph (glue), not the weight format: experts are 0.57 of 3.0 GB/token.
+Gains are in t/s (24 -> 18.5 ms = +30 % t/s, -23 % latency) and overlap (launch overhead sits inside the small ops,
+q8r and experts share the GEMV budget): they do not add up.
 
 ## Stage 3 - approach change: formats
 - [ ] Dense q8_0 -> own linear 6-bit format (4 weights in 3 bytes, one fp16 scale per group, no K-quant scale
@@ -49,6 +53,11 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
       no room for larger experts). ~+1-3 %; earlier kernel-level attempts gave nothing (RESULTS: moe4k V3-V6).
 
 ## Stage 4 - approach change: kernels below CUDA C
+- [ ] **Dependency map first** (before any fusion): dump one layer's graph per device - op, shapes, split vs mirrored,
+      AR points, what could stay in registers / shared memory - and mark the fusion islands. ~81 segments per token
+      are cut by the AllReduces; the natural island is AR + hc_post + rms_norm + hc_pre (the AR kernel already spins on
+      host flags in-kernel, so this is partial cross-layer fusion without a whole-model persistent kernel).
+      Target set from the map, not a fixed "2-3 kernels per layer"; ballpark 1255 -> 500-700 kernels per token.
 - [ ] **Main architectural lever.** Hand-fused layer glue: everything between two big GEMVs (hc_post + rms_norm + hc_pre + router + top-k +
       shexp gate) in as few kernels as possible; 1255 kernels/token x ~2.2 us + mirrored small ops ~5 ms are the target.
 - [ ] SASS for the hottest kernels (MoE GEMV q4_K + iq4_xs, maybe q8r): the remaining ~35 % issue loss is ptxas
