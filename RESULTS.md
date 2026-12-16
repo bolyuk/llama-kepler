@@ -358,3 +358,54 @@ vs driver 470 -> "Internal profiling error 3959:999", even as root).
   Rough issue budget with the measured op rates: ~16 K SM-clocks of work -> 19-22 us at 875-745 MHz; measured 31 us with
   the weights in L2, so the kernel issues at ~65 % of what the op mix allows and neither fewer ops (V5) nor more latency
   hiding (V6) moves it. The rest is likely Kepler dual-issue / register-bank stalls, which CUDA C cannot steer. Stopped here.
+
+## Tensor parallelism on the two K40s (`-sm tensor`, patch 0034, 2026-12-16)
+The "closed" `-sm tensor` entry above was wrong about the cause: without P2P the meta backend's AllReduce did not need
+P2P at all, it fell back to synchronous host copies because the internal AllReduce (`ggml-cuda/allreduce.cu`: mapped
+pinned host buffer, arrival flags spun on inside the kernel) was disabled below Volta only for want of `__nanosleep`.
+Patch 0034 enables it on cc >= 3.5 with a plain spin (each flag read is one PCIe round trip anyway), keeps the wire
+in F32 pre-Volta and splits the Qwen4 shared expert like dsv4/glm5.
+
+Run: `-sm tensor -ts 50/50` (other ratios do not work: `ffn_down_exps` has K = 512 = 2 q4 blocks, any other ratio
+rounds one card's share to 0 and the whole model lands on the other -> OOM).
+
+| (llama-bench -r 3) | tensor 50/50 | layer |
+|---|---|---|
+| tg128 | **40.71 ± 0.34** | 35.07 |
+| pp512 | **193.95** | 144.86 |
+| batch of 1 / 2 / 3 tokens, ms | 29.0 / 31.9 / 47.3 | 31.3 / 40.5 / 70.6 |
+
+Steps: stock tensor 27.6 -> internal AllReduce 32.4 (tg32) / ~39.8 (tg128) -> + shared-expert split 40.7.
+Max GPU temp 53 C (watchdog on throughout).
+
+- **Accuracy** (`llama-perplexity --kl-divergence`, base = layer split, `-c 256 --chunks 4 -ub 1`, noise floor
+  0.005-0.01): F32 wire KLD 0.0051, same top-1 98.4 %; BF16 wire (upstream default) 0.026 / 95.7 % -> F32 default
+  pre-Volta, `GGML_CUDA_AR_BF16_THRESHOLD=1` turns BF16 back on. The BF16 wire saved nothing measurable (tensors are 8 KB).
+- **End-to-end** (`llama-completion`, 256 tokens, temp 0, sampling included): tensor 40.6-40.8 t/s vs layer
+  35.28 with `-bs` / 35.02 without (`-c 2048`; layer `-ts 45/55 -bs` at the
+  default context OOMs on CUDA1 by ~1 GB of compute buffer). Backend sampling (`-bs`) is unsupported in tensor mode (`llama_context::set_sampler`) -> CPU sampling,
+  ~1.1 ms/token more host time than layer `-bs`, already included in these numbers.
+- **MTP in tensor mode**: works, output identical to layer mode, but 39.3 / 38.2 t/s, i.e. no better than plain tensor
+  decoding (layer MTP with `-bs`: 37.4-38.0). Per MTP step (`bench/dt2.cpp`, all devices synced after each call):
+  target verify of 2 tokens 33 ms (layer 40), draft catch-up 4.5 ms (2.75), draft decode 5.6 ms (4.9), host gaps
+  3 x 1.28 ms (3 x 0.17, CPU sampling). The draft head is tiny, so splitting it only adds AllReduces.
+  Would need: backend sampling over the vocab-split logits, and the draft head kept on one device.
+- **Where the time goes** (`bench/ktl.cpp` timeline tracer + `ktl_an.py`, per device per token): ~21 ms inside the
+  ~81 CUDA graphs (one per segment between AllReduces), 80 AllReduces at ~28 us each (2048 floats), ~1.8 ms host gap
+  between tokens. ~7-8 ms per device is mirrored work done on both cards (hc ops, router/top-k, norms) - the
+  remaining ceiling.
+
+Negative / dead ends:
+- Graph splitting is not the cost: `bench/ggap.cu`, 80 graphs vs 1 graph with the same kernels -> 2.2 us/kernel either
+  way on Kepler (plain launches: 3.9 us K40m, 6.3 us K40c).
+- `GGML_CUDA_AR_POOL_SIZE` 2 -> 16: no change.
+- `CUDA_LAUNCH_BLOCKING=1` deadlocks tensor mode (the AR kernels spin waiting for the peer device that is never
+  launched) -> profile with event/sync shims instead (`bench/dt2.cpp`, `bench/kprof2.cpp`).
+- Merged MTP catch-up decode (layer split): -1.2 % without `-bs`, +0.6 % with -> reverted.
+- `-ts` other than 50/50: see above.
+
+Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun.sh` (MTP run), `bench/dt2.cpp`
+(per-call timer), `bench/kprof2.cpp` + `kpname2.py` (per-context kernel profile), `bench/ktl.cpp` + `ktl_an.py`
+(graph/kernel timeline).
+
+**Fastest config now: `-sm tensor -ts 50/50`, tg 40.7 t/s, pp 194 t/s (+16 % / +34 % over layer split).**

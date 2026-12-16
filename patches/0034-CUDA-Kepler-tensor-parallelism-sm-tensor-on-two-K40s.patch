@@ -1,0 +1,73 @@
+From 12fbc42491446ca26d6e292e945b6f9474e2adb3 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 16 Dec 2026 08:28:08 +0100
+Subject: [PATCH] CUDA Kepler: tensor parallelism (-sm tensor) on two K40s:
+ internal AllReduce on cc 3.5+, F32 wire pre-Volta, Qwen4 shared expert split
+
+- allreduce.cu: the in-kernel host-memory AllReduce only needed __nanosleep from Volta; Kepler spins
+  without it. Without this the meta backend fell back to synchronous host copies (27.6 t/s).
+- BF16 wire off by default pre-Volta: no measurable gain for the few-KB tg tensors, KLD 0.005 -> 0.026.
+- qwen4exp: split the shared expert (gate/up rows, down K) like dsv4/glm5; its partial sum joins the
+  FFN AllReduce.
+
+Qwen4-35B-A3B, K40m + K40c, -sm tensor -ts 50/50: tg128 35.1 -> 40.7 t/s, pp512 145 -> 194 t/s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/allreduce.cu | 12 +++++++++---
+ src/llama-model.cpp             |  2 +-
+ 2 files changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index 39b23be..4dac16a 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -168,7 +168,7 @@ static __global__ void ggml_cuda_ar_kernel(
+ #elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+             __nanosleep(100);
+ #else
+-            NO_DEVICE_CODE;
++            // pre-Volta (Kepler): no __nanosleep, plain spin; each read is one PCIe round trip anyway
+ #endif // GGML_USE_HIP
+         }
+     }
+@@ -409,7 +409,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+     // __builtin_amdgcn_s_sleep (AMD).
+     for (size_t i = 0; i < n_devices; ++i) {
+         const int cc = ggml_cuda_info().devices[devices[i]].cc;
+-        if (cc < GGML_CUDA_CC_VOLTA) {
++        if (cc < GGML_CUDA_CC_VOLTA && !(GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 350)) {
+             GGML_LOG_DEBUG("%s: internal AllReduce requires compute capability >= %d "
+                            "(device %d has cc=%d); falling back\n",
+                            __func__, GGML_CUDA_CC_VOLTA, devices[i], cc);
+@@ -432,7 +432,13 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+     // Default 1: BF16 round-trip is always on for F32 inputs (any non-zero
+     // ne).  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable, or to a larger
+     // byte threshold to opt out for small tensors.
+-    p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
++    // pre-Volta (Kepler, tg tensors of a few KB): the BF16 wire saves nothing measurable but costs accuracy
++    // (Qwen4 35B KLD 0.008 -> 0.027), so it is off by default there
++    bool any_pre_volta = false;
++    for (size_t i = 0; i < n_devices; ++i) {
++        any_pre_volta |= ggml_cuda_info().devices[devices[i]].cc < GGML_CUDA_CC_VOLTA;
++    }
++    p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", any_pre_volta ? 0 : 1);
+     for (size_t i = 0; i < n_devices; ++i) {
+         p->devices[i] = devices[i];
+     }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index f2a21cd..c618f51 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -635,7 +635,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
+             }
+         }
+-        if (is_dsv4 || is_glm5_next) {
++        if (is_dsv4 || is_glm5_next || ud->model->arch == LLM_ARCH_QWEN4EXP) {
+             if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
+                     std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight)) {
+                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
+-- 
+2.34.1
+
