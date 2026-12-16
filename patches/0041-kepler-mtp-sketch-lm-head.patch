@@ -1,0 +1,278 @@
+From 8a3928c9cf18fc1699f31b4c39ffb544daa2fff0 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 16 Dec 2026 15:44:48 +0100
+Subject: [PATCH] CUDA Kepler: 1-bit sketch lm_head for the Qwen4 MTP draft
+ (KG_MTP_SKETCH=1)
+
+The draft head only needs its argmax: a wrong draft costs acceptance, never
+output. With KG_MTP_SKETCH=1 the MTP graph names its lm_head node *_mtpsk and
+the Kepler GEMV scores the q6_K rows with a 1-bit sketch (sign bits of the
+mean-centred row plus its mean |c|, nibble table of x in shared memory), keeps
+the best row per thread and the best 16 per block, rescores only those exactly
+and writes -inf elsewhere. The sketch (K/8 bytes + 4 per row, ~32 MB per card)
+is built at the first draft call.
+
+Per draft step and card: ~0.37 ms score + 0.03 ms rescore instead of
+1.3-1.6 ms. CLI MTP 46.8 -> 47.9 t/s with identical output and acceptance;
+server EN/RU/code 47.0 / 47.8 / 49.6 t/s (was 46.5 / 46.5 / 48.6).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 222 ++++++++++++++++++++++++++++++
+ src/models/qwen4exp.cpp           |   5 +
+ 2 files changed, 227 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 8b8556f..0e80315 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -1942,8 +1942,230 @@ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor
+     return ggml_get_src_scale(dst, 0) == nullptr;
+ }
+ 
++// ---- 1-bit sketch lm_head for the MTP draft (KG_MTP_SKETCH=1, node named "*_mtpsk") ----
++// The draft only needs its argmax: a wrong draft costs acceptance, never output. Per weight row r: the sign bits of
++// c = w_r - mu (mu = column mean) and s_r = mean|c|; score_r = s_r * (2 * sum_{bit=1} x - sum x) ranks the rows
++// (sum_{bit=1} x via a nibble table in shared memory). Every thread keeps its best row, every block its best 16 of
++// those, and only these candidates get an exact q6_K dot; all other logits are -inf. On real Qwen4 lm_head inputs the
++// true argmax was among the candidates for 360/363 tokens; score ~0.4 ms vs ~1.2-1.5 ms for the full q6_K GEMV per
++// half vocabulary. The sketch (K/8 bytes + 4 per row) is built lazily at the first draft call, outside the stream.
++#define KGS_T 16
++#define KGS_NT 1024
++
++static __device__ __forceinline__ float kgs_q6_elem(const block_q6_K * b, const int l) {
++    const int n = l >> 7, j = l & 127, q = j >> 5, l2 = j & 31;
++    const uint8_t qlb = b->ql[n*64 + l2 + ((q & 1) << 5)];
++    const int lo = (q & 2) ? (qlb >> 4) : (qlb & 0xF);
++    const int hi = (b->qh[n*32 + l2] >> (2*q)) & 3;
++    return __half2float(*(const half *) &b->d) * b->scales[n*8 + (l2 >> 4) + 2*q] * (float) ((lo | (hi << 4)) - 32);
++}
++
++static __global__ void kgs_mu_partial(const char * W, const int64_t row_stride, const int nrows, const int nb, float * part) {
++    const int r0 = (int) ((int64_t) nrows * blockIdx.x / gridDim.x), r1 = (int) ((int64_t) nrows * (blockIdx.x + 1) / gridDim.x);
++    for (int i = 0; i < nb; ++i) {
++        float acc = 0.f;
++        for (int r = r0; r < r1; ++r) {
++            acc += kgs_q6_elem((const block_q6_K *) (W + r*row_stride) + i, threadIdx.x);
++        }
++        part[(int64_t) blockIdx.x*nb*256 + i*256 + threadIdx.x] = acc;
++    }
++}
++
++static __global__ void kgs_mu_final(const float * part, const int nparts, const int K, const int nrows, float * mu) {
++    for (int k = blockIdx.x*blockDim.x + threadIdx.x; k < K; k += gridDim.x*blockDim.x) {
++        double s = 0;
++        for (int p = 0; p < nparts; ++p) {
++            s += part[(int64_t) p*K + k];
++        }
++        mu[k] = (float) (s / nrows);
++    }
++}
++
++// one warp per row; word w = ballot over columns 32w + lane; layout [w/4][row][4] so a warp reads 32 rows coalesced
++static __global__ void kgs_build_bits(const char * W, const int64_t row_stride, const int nrows, const int nb, const float * mu,
++        uint32_t * bits, float * scale) {
++    const int r = blockIdx.x * (blockDim.x/32) + threadIdx.x/32, lane = threadIdx.x & 31;
++    if (r >= nrows) {
++        return;
++    }
++    const int nw = nb * 8;
++    float sa = 0.f;
++    for (int w = 0; w < nw; ++w) {
++        const int k = 32*w + lane;
++        const float c = kgs_q6_elem((const block_q6_K *) (W + r*row_stride) + k/256, k & 255) - mu[k];
++        sa += fabsf(c);
++        const uint32_t m = __ballot_sync(0xffffffffu, c >= 0.f);
++        if (lane == 0) {
++            bits[((int64_t) (w >> 2) * nrows + r)*4 + (w & 3)] = m;
++        }
++    }
++    sa = warp_reduce_sum(sa);
++    if (lane == 0) {
++        scale[r] = sa / (32.f * nw);
++    }
++}
++
++static __global__ void __launch_bounds__(KGS_NT) kgs_score(const uint4 * bits, const float * scale, const int nrows, const int K,
++        const float * x, int * cand, float * y) {
++    extern __shared__ float kgs_sm[];
++    float * T  = kgs_sm;                // [K/4][16]: T[p*16 + v] = sum_{j<4, v>>j & 1} x[4p + j]
++    float * cs = kgs_sm + K*4;          // KGS_NT candidate scores
++    int   * ci = (int *) (cs + KGS_NT); // KGS_NT candidate rows
++    __shared__ float red[KGS_NT/32];
++    const int tid = threadIdx.x;
++    for (int e = tid; e < K*4; e += KGS_NT) {
++        const int p = e >> 4, v = e & 15;
++        const float4 xv = *(const float4 *) (x + 4*p);
++        T[e] = ((v & 1) ? xv.x : 0.f) + ((v & 2) ? xv.y : 0.f) + ((v & 4) ? xv.z : 0.f) + ((v & 8) ? xv.w : 0.f);
++    }
++    float sx = 0.f;
++    for (int k = tid; k < K; k += KGS_NT) {
++        sx += x[k];
++    }
++    sx = warp_reduce_sum(sx);
++    if ((tid & 31) == 0) {
++        red[tid >> 5] = sx;
++    }
++    __syncthreads();
++    sx = 0.f;
++    for (int i = 0; i < KGS_NT/32; ++i) {
++        sx += red[i];
++    }
++    const int r0 = (int) ((int64_t) nrows * blockIdx.x / gridDim.x), r1 = (int) ((int64_t) nrows * (blockIdx.x + 1) / gridDim.x);
++    const int nq = K / 128;
++    float b0 = -INFINITY;
++    int   i0 = -1;
++    for (int r = r0 + tid; r < r1; r += KGS_NT) {
++        float p = 0.f;
++#pragma unroll 4
++        for (int q = 0; q < nq; ++q) {
++            const uint4 u = __ldg(bits + (int64_t) q*nrows + r);
++            const float * Tq = T + q*512;
++            const uint32_t w[4] = {u.x, u.y, u.z, u.w};
++#pragma unroll
++            for (int h = 0; h < 4; ++h) {
++#pragma unroll
++                for (int n = 0; n < 8; ++n) {
++                    p += Tq[(h*8 + n)*16 + ((w[h] >> (4*n)) & 15)];
++                }
++            }
++        }
++        const float sc = __ldg(scale + r) * (2.f*p - sx);
++        if (sc > b0) {
++            b0 = sc;
++            i0 = r;
++        }
++        y[r] = -INFINITY;
++    }
++    cs[tid] = b0;
++    ci[tid] = i0;
++    __syncthreads();
++    for (int k = 2; k <= KGS_NT; k <<= 1) {
++        for (int j = k >> 1; j > 0; j >>= 1) {
++            const int l = tid ^ j;
++            if (l > tid) {
++                const bool desc = (tid & k) == 0;
++                if ((cs[tid] < cs[l]) == desc) {
++                    const float t = cs[tid]; cs[tid] = cs[l]; cs[l] = t;
++                    const int   u = ci[tid]; ci[tid] = ci[l]; ci[l] = u;
++                }
++            }
++            __syncthreads();
++        }
++    }
++    if (tid < KGS_T) {
++        cand[blockIdx.x*KGS_T + tid] = ci[tid];
++    }
++}
++
++static __global__ void __launch_bounds__(256) kgs_rescore(const char * W, const int64_t row_stride, const int nb, const float * x,
++        const int * cand, float * y) {
++    __shared__ float red[8];
++    const int r = cand[blockIdx.x];
++    if (r < 0) {
++        return;
++    }
++    float acc = 0.f;
++    for (int i = 0; i < nb; ++i) {
++        acc += kgs_q6_elem((const block_q6_K *) (W + r*row_stride) + i, threadIdx.x) * x[i*256 + threadIdx.x];
++    }
++    acc = warp_reduce_sum(acc);
++    if ((threadIdx.x & 31) == 0) {
++        red[threadIdx.x >> 5] = acc;
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        y[r] = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
++    }
++}
++
++struct kgs_sketch {
++    uint32_t * bits  = nullptr;
++    float    * scale = nullptr;
++    int      * cand  = nullptr;
++    int        nblk  = 0;
++};
++static std::mutex kgs_mtx;
++static std::map<std::pair<int, const void *>, kgs_sketch> kgs_cache;
++
++static bool kgs_wanted(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
++    static const bool on = getenv("KG_MTP_SKETCH") && atoi(getenv("KG_MTP_SKETCH")) != 0;
++    if (!on || src0->type != GGML_TYPE_Q6_K || dst->op != GGML_OP_MUL_MAT || src1->ne[1] != 1 || src1->type != GGML_TYPE_F32) {
++        return false;
++    }
++    const size_t n = strlen(dst->name);
++    return n >= 6 && strcmp(dst->name + n - 6, "_mtpsk") == 0 && src0->ne[0] % 256 == 0 && src0->ne[0] <= 2048 &&
++        ggml_is_contiguous(src1) && ggml_is_contiguous(dst) && (uintptr_t) src1->data % 16 == 0;
++}
++
++static void kgs_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    const int K = (int) src0->ne[0], nb = K / QK_K, nrows = (int) src0->ne[1];
++    const int64_t rs = (int64_t) src0->nb[1];
++    kgs_sketch sk;
++    {
++        std::lock_guard<std::mutex> lk(kgs_mtx);
++        auto it = kgs_cache.find({ctx.device, src0->data});
++        if (it == kgs_cache.end()) {
++            ggml_cuda_set_device(ctx.device);
++            const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
++            sk.nblk = nsm;
++            float * part = nullptr, * mu = nullptr;
++            const int NP = 240;
++            CUDA_CHECK(cudaMalloc(&sk.bits, (size_t) nrows * K / 8));
++            CUDA_CHECK(cudaMalloc(&sk.scale, (size_t) nrows * sizeof(float)));
++            CUDA_CHECK(cudaMalloc(&sk.cand, (size_t) sk.nblk * KGS_T * sizeof(int)));
++            CUDA_CHECK(cudaMalloc(&part, (size_t) NP * K * sizeof(float)));
++            CUDA_CHECK(cudaMalloc(&mu, (size_t) K * sizeof(float)));
++            cudaStream_t st = cudaStreamPerThread;
++            kgs_mu_partial<<<NP, 256, 0, st>>>((const char *) src0->data, rs, nrows, nb, part);
++            kgs_mu_final<<<8, 256, 0, st>>>(part, NP, K, nrows, mu);
++            kgs_build_bits<<<(nrows + 7)/8, 256, 0, st>>>((const char *) src0->data, rs, nrows, nb, mu, sk.bits, sk.scale);
++            CUDA_CHECK(cudaGetLastError());
++            CUDA_CHECK(cudaStreamSynchronize(st));
++            CUDA_CHECK(cudaFree(part));
++            CUDA_CHECK(cudaFree(mu));
++            CUDA_CHECK(cudaFuncSetAttribute(kgs_score, cudaFuncAttributeMaxDynamicSharedMemorySize, K*16 + KGS_NT*8));
++            kgs_cache[{ctx.device, src0->data}] = sk;
++            GGML_LOG_INFO("%s: device %d: 1-bit sketch of %s (%d x %d) built for the MTP draft head\n", __func__, ctx.device,
++                src0->name, nrows, K);
++        } else {
++            sk = it->second;
++        }
++    }
++    cudaStream_t stream = ctx.stream();
++    const float * x = (const float *) src1->data;
++    float * y = (float *) dst->data;
++    kgs_score<<<sk.nblk, KGS_NT, K*16 + KGS_NT*8, stream>>>((const uint4 *) sk.bits, sk.scale, nrows, K, x, sk.cand, y);
++    kgs_rescore<<<sk.nblk*KGS_T, 256, 0, stream>>>((const char *) src0->data, rs, nb, x, sk.cand, y);
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+         const float out_scale, float * y_silu, const int n_silu, const int64_t s_silu_tok) {
++    if (out_scale == 1.0f && y_silu == nullptr && kgs_wanted(src0, src1, dst)) {
++        kgs_run(ctx, src0, src1, dst);
++        return;
++    }
+     kg_args a = {};
+     a.fused_out  = out_scale != 1.0f || y_silu != nullptr;
+     a.out_scale  = out_scale;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index e800677..49595a9 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -700,6 +700,11 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+         cur = build_lora_mm(model.output, cur);
+     }
+     cb(cur, "result_output", -1);
++    // KG_MTP_SKETCH=1: the CUDA Kepler GEMV scores this head with a 1-bit sketch (draft argmax only, see kepler-gemv.cu)
++    static const bool mtp_sketch = getenv("KG_MTP_SKETCH") && atoi(getenv("KG_MTP_SKETCH")) != 0;
++    if (mtp_sketch) {
++        ggml_format_name(cur, "%s_mtpsk", cur->name);
++    }
+     res->t_logits = cur;
+ }
+ 
+-- 
+2.34.1
+

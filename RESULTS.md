@@ -537,4 +537,15 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   for a 3-token verify (42.7 vs 31.4 ms in tensor mode). Break-even with MTP would need a 3-token pass <= ~33 ms and a
   free draft; not worth fixing the tensor-mode assert before the wide-verify work.
 
-**Fastest config now: `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
+### 0041 1-bit sketch lm_head for the MTP draft (`KG_MTP_SKETCH=1`)
+- Draft head only needs its argmax. q6_K lm_head rows -> sign bits of the mean-centred row + mean |c| (~32 MB per
+  card, built at the first draft call); score via a nibble table of x in shared memory, best row per thread, best 16
+  per block, exact q6_K rescore of the 240 candidates, -inf elsewhere. Microbench `bench/sketch.cu` on the real
+  lm_head + 363 real inputs: global argmax kept for 360/363; score 380-390 us per half vocabulary (first version with
+  256-thread blocks 440-650 us: one 34 KB table per SM = 8 warps), rescore 30 us.
+- kprof: kgs_score 363-371 us + kgs_rescore 29-33 us per draft step per card instead of q6_K 1.3-1.6 ms.
+- CLI MTP tensor 50/50: 46.8 / 46.9 -> 47.9 / 47.9 t/s, output byte-identical, acceptance unchanged (80.4 %).
+  Server (srvtest): EN 44.9-47.1, RU 46.8-47.8, code 48.5-49.7 t/s (before EN 44.9-46.6, RU 45.7-46.5, code 47.6-48.7).
+- Side finding: the verify pass lm_head with 2 columns (q6_K_st2) costs 2.8 ms on the K40m and 1.95 ms on the K40c.
+
+**Fastest config now (2026-12-16): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0041): server 47-49.6 t/s.** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
