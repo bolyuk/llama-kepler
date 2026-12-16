@@ -466,4 +466,21 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 
 - Uneven lm_head split re-tested under MTP (patch 0037, `LLAMA_TP_OUTPUT_SPLIT` from tp-output-split.diff): 0.50 -> 46.37/46.45 t/s, 0.44 -> 46.53/46.53, 0.40 -> 46.14. +0.2-0.3% = noise, not integrated.
 
+- **Patch 0038: llama-server fix for 0037.** The server trims the slot memory to the reused prompt prefix before the
+  next request; the deferred catch-up rows of the previous request were then decoded at their old positions and the
+  new prompt batch failed the M-RoPE position check (`X = 296 < Y = 13`): every second request errored. Deferred rows
+  are now dropped unless they continue the draft KV. CLI output byte-identical. `bench/srvtest.sh` (3 rounds x EN/RU/code,
+  256 tok, temp 0, `-c 4096 -np 1`), tensor 50/50:
+
+  | | EN | RU | code |
+  |---|---|---|---|
+  | plain | 42.0-43.0 | 41.8-43.0 | 42.1-42.9 |
+  | MTP n-max 1 | 44.5-46.3 (77.6 %) | 45.2-46.1 (76.4 %) | 47.1-48.3 (82.1 %) |
+
+  Acceptance is identical across rounds (no collapse on later requests, unlike the old `-bs` + MTP case). First
+  request of a server run is ~2 t/s slower (warm-up).
+- Negative: `KG_MTP_VOCAB` (prefix-cut draft lm_head) aborts under `-sm tensor` (`ggml-backend-meta.cpp:612
+  GGML_ASSERT(concat_axis != src_ss[0].axis)`: the -inf padding is concatenated along the split vocab axis). Not fixed:
+  in layer mode it cost ~5 points of EN acceptance and broke RU, ceiling ~2 %.
+
 **Fastest config now: `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
