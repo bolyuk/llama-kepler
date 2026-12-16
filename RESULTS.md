@@ -688,4 +688,26 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - A/B (`KG_MOE_TAIL=0/1`, alternating, 2x each): MTP 49.51 -> 49.71 t/s (output byte-identical, accept 82.27 % both),
   llama-bench tg128 43.64 -> 44.00 (+0.8 %), pp512 252.7 -> 250.8 (within the +-4 noise).
 
-**Fastest config now (2026-12-16, 0045): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0045), K40m CPU x16 + K40c CPU x4: CLI MTP 49.7 t/s, llama-bench tg 44.0, pp512 ~251 (0045).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
+### Patch 0046: deferred AllReduce, fused with hc_post + rms_norm (2026-12-16)
+- What: after each of the 80 ARs per token the next subgraph starts with `[SCALE ->] SIGMOID -> SCALE -> HC_POST(x) ->
+  RMS_NORM -> MUL`. The comm call now only records small F32 ARs (<= 64 KB, kernel path) per device; the device's next
+  graph_compute launches it at its first compute node, as one kernel with the hc_post + norm when that node matches
+  (one block per token: stage my row, wait for the peer, x = mine + peer, then the unchanged hc_post + norm math).
+  -80 launches per token per card, the AR moves into the CUDA graph (fewer host launches on the Celeron).
+- Design points: token and staging slot in device memory (a graph replay must not bake host arguments in); every
+  kernel signals all 8 arrival flags and waits on all 8 of the peer's, so a fused kernel on one card can pair with the
+  plain one on the other; a graph captured with an AR pending is replayed only while one is pending (else recaptured).
+- **Deadlock found on the way** (llama-bench fine, MTP run hung with one card at 100 %): the card whose AR is launched
+  spins until the peer's AR runs, and the peer's is only launched when the host reaches the peer's subgraph. Any
+  host-blocking call in between (pool cudaFree / cudaMalloc during warm-up, syncs) deadlocks. Rule now: flush all pending
+  ARs before blocking calls, and flush the peers' whenever a device takes its own outside a pure graph replay (direct
+  eval or capture). In steady state both cards replay, so both stay fused.
+- kprof3 cannot profile it (its per-launch gate kernels hang with the deferred AR); verified by A/B instead.
+- A/B (`KG_AR_DEFER=0/1`, alternating, 2x): CLI MTP 49.53 / 49.57 -> 49.99 / 50.12 t/s (**first time > 50**), output
+  byte-identical, accept 82.27 % both; llama-bench tg128 43.95 / 43.22 -> 44.31 / 44.48, pp512 unchanged (~250).
+  Fusion share (`KG_AR_FUSE=0/1` with defer on, alternating, 2x): 42.38 / 42.49 -> 42.81 / 43.25.
+- Noise note: the rig has 3.8 GB RAM and `per_layer_token_embd` stays on the CPU, read from the mmap of the 33 GB file;
+  tg absolute values move with the page cache (the fusion pair above ran after profiling runs: ~1.5 t/s lower for
+  both sides). Only alternating A/Bs within one session are comparable.
+
+**Fastest config now (2026-12-16, 0046): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0046), K40m CPU x16 + K40c CPU x4: CLI MTP 50.0-50.1 t/s, llama-bench tg 44.3-44.5, pp512 ~250 (0046).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**

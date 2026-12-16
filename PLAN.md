@@ -25,7 +25,7 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
 - [~] (superseded by the pruned exact lm_head below) Draft lm_head on a frequency-ranked vocab subset (mirrored small tensor + id map, no concat under the meta
       backend). Rank from real EN/RU/code generations, keep Cyrillic.
 - **Next, in this order (owner, 2026-12-16):**
-  1. [ ] AllReduce epilogue fusion: AR + hc_post_rms_norm in one kernel (80 boundaries per token; the AR kernel
+  1. [x] (patch 0046: MTP 49.55 -> 50.05, tg +1-1.8 %) AllReduce epilogue fusion: AR + hc_post_rms_norm in one kernel (80 boundaries per token; the AR kernel
          already spins on the peer's flags, the 4-block norm runs in it after the sum). -80 launches + ~5-8 us
          kernel time per token. Hard part: the AR lives in the meta backend, the epilogue has to go through its
          interface. Partial: patch 0040 splits hc_post per HC stream when buffers do not alias (+1 %).

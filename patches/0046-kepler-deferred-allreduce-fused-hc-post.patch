@@ -1,0 +1,641 @@
+From 65991415e86559d04593f506277bf5b15b64d461 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 16 Dec 2026 23:06:00 +0100
+Subject: [PATCH] kepler: deferred AllReduce, fused with hc_post + rms_norm
+
+Small F32 reductions (<= 64 KB, kernel path) are no longer launched by the
+comm call: they are recorded per device and launched at the first compute
+node of the device's next graph_compute, i.e. inside its CUDA graph. If
+that node starts HC_POST(x = AR result) -> RMS_NORM -> MUL, one kernel does
+the exchange and the hc_post + norm (bit-identical to AR -> hc_post).
+
+The token and staging slot live in device memory (a replayed graph must
+not bake them in); every kernel signals all 8 arrival flags and waits on
+all of the peer's, so plain and fused kernels can be mixed across devices.
+A graph captured with an AR pending is only replayed while one is pending.
+Deadlock rule: a device whose AR is launched waits for the peer's, so all
+pending ARs are flushed before host-blocking calls, and the peers' are
+flushed whenever a device takes its own outside a pure graph replay.
+KG_AR_DEFER=0 / KG_AR_FUSE=0 disable it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/allreduce.cu  | 117 +++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/allreduce.cuh |  76 ++++++++++++++++++++
+ ggml/src/ggml-cuda/dsv4-hc.cu    | 111 ++++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/dsv4-hc.cuh   |   4 +-
+ ggml/src/ggml-cuda/fusion.cu     |  22 +++++-
+ ggml/src/ggml-cuda/fusion.cuh    |   1 +
+ ggml/src/ggml-cuda/ggml-cuda.cu  |  42 +++++++++++
+ ggml/src/ggml-cuda/graph.cuh     |   1 +
+ 8 files changed, 371 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index 4dac16a..e9c099b 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -335,8 +335,62 @@ struct ggml_cuda_ar_pipeline {
+     // memory; CPU never reads/writes -- only the kernel and cudaMemset.
+     // Use ggml_cuda_ar_arrival_ptr() to index.
+     ggml_cuda_ar_host_mapping arrival;
++
++    // Kepler deferred AllReduce (see allreduce.cuh): own staging, flags and device-side token per device
++    bool                      dt_enabled;
++    ggml_cuda_ar_host_mapping dt_buf[GGML_CUDA_MAX_DEVICES];
++    ggml_cuda_ar_host_mapping dt_arrival;
++    int *                     dt_ctr[GGML_CUDA_MAX_DEVICES];
+ };
+ 
++static ggml_cuda_ar_pending g_ar_pending[GGML_CUDA_MAX_DEVICES];
++
++ggml_cuda_ar_pending & ggml_cuda_ar_pending_get(int device) {
++    return g_ar_pending[device];
++}
++
++static __global__ void kg_ar_dt_kernel(float * buf, const int count4, const ggml_cuda_ar_dev_args a) {
++    const int token = kg_ar_dt_token(a);
++    const int slot  = token & 1;
++    float4       * hm = (float4 *) (a.host_mine + (size_t) slot*KG_AR_DT_MAX_ELEMS);
++    const float4 * ho = (const float4 *) (a.host_other + (size_t) slot*KG_AR_DT_MAX_ELEMS);
++    float4       * b4 = (float4 *) buf;
++    const int gtid = blockIdx.x*blockDim.x + threadIdx.x;
++    const int gnt  = gridDim.x*blockDim.x;
++    for (int i = gtid; i < count4; i += gnt) {
++        hm[i] = b4[i];
++    }
++    kg_ar_dt_exchange(a, token);
++    for (int i = gtid; i < count4; i += gnt) {
++        const float4 o = ho[i];
++        const float4 l = b4[i];
++        b4[i] = make_float4(l.x + o.x, l.y + o.y, l.z + o.z, l.w + o.w);
++    }
++    kg_ar_dt_finish(a, token);
++}
++
++void ggml_cuda_ar_flush_pending(int device) {
++    ggml_cuda_ar_pending & pd = g_ar_pending[device];
++    if (!pd.active) {
++        return;
++    }
++    pd.active = false;
++    int prev = 0;
++    CUDA_CHECK(cudaGetDevice(&prev));
++    ggml_cuda_set_device(device);
++    kg_ar_dt_kernel<<<KG_AR_DT_FLAGS, 128, 0, pd.stream>>>((float *) pd.t->data, (int) (ggml_nelements(pd.t)/4), pd.a);
++    CUDA_CHECK(cudaGetLastError());
++    ggml_cuda_set_device(prev);
++}
++
++void ggml_cuda_ar_flush_pending_except(int device_except) {
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
++        if (d != device_except && g_ar_pending[d].active) {
++            ggml_cuda_ar_flush_pending(d);
++        }
++    }
++}
++
+ // Base pointer for the (slot, rank) per-block token block.  The kernel adds
+ // blockIdx.x * (ARRIVAL_STRIDE/sizeof(int)) internally to land on its own slot.
+ static int * ggml_cuda_ar_arrival_ptr(const ggml_cuda_ar_pipeline * p, int slot, int rank) {
+@@ -518,6 +572,30 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+         }
+     }
+ 
++    {
++        const char * e = getenv("KG_AR_DEFER");
++        p->dt_enabled = e == nullptr || atoi(e) != 0;
++    }
++    if (p->dt_enabled) {
++        const size_t dt_arrival_bytes = (size_t) n_devices * 2 * KG_AR_DT_SLOT_INTS * sizeof(int);
++        bool ok = p->dt_arrival.alloc(dt_arrival_bytes) == cudaSuccess;
++        if (ok) {
++            memset(p->dt_arrival.host, 0, dt_arrival_bytes);
++        }
++        for (size_t i = 0; ok && i < n_devices; ++i) {
++            ggml_cuda_set_device(p->devices[i]);
++            ok = p->dt_buf[i].alloc((size_t) 2 * KG_AR_DT_MAX_ELEMS * sizeof(float)) == cudaSuccess &&
++                 cudaMalloc(reinterpret_cast<void **>(&p->dt_ctr[i]), 2*sizeof(int)) == cudaSuccess &&
++                 cudaMemset(p->dt_ctr[i], 0, 2*sizeof(int)) == cudaSuccess &&
++                 cudaDeviceSynchronize() == cudaSuccess;
++        }
++        if (!ok) {
++            GGML_LOG_WARN("%s: deferred AllReduce buffers failed, KG_AR_DEFER off\n", __func__);
++            (void) cudaGetLastError();
++            p->dt_enabled = false;
++        }
++    }
++
+     // Copy-engine path: pinned host staging + device scratch, sized for the
+     // largest tensor we accept on this path (GGML_CUDA_AR_COPY_MAX_BYTES).
+     // dev_tmp is single-buffered; cross-AR safety is enforced by an explicit
+@@ -588,6 +666,14 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+         }
+     }
+     p->arrival.free();
++    p->dt_arrival.free();
++    for (int i = 0; i < p->n_devices; ++i) {
++        p->dt_buf[i].free();
++        if (p->dt_ctr[i]) {
++            ggml_cuda_set_device(p->devices[i]);
++            CUDA_CHECK(cudaFree(p->dt_ctr[i]));
++        }
++    }
+     delete p;
+ }
+ 
+@@ -794,6 +880,29 @@ bool ggml_cuda_ar_allreduce(
+         p->copy_threshold > 0 &&
+         nbytes >= p->copy_threshold;
+ 
++    // Kepler: defer small F32 reductions to the start of each device's next graph_compute (allreduce.cuh)
++    if (p->dt_enabled && input_type == GGML_TYPE_F32 && !use_bf16 && !use_copy_engine && compute_flag[0] && compute_flag[1] &&
++            ne % 4 == 0 && ne <= KG_AR_DT_MAX_ELEMS && ggml_is_contiguous(tensors[0]) && ggml_is_contiguous(tensors[1]) &&
++            (uintptr_t) tensors[0]->data % 16 == 0 && (uintptr_t) tensors[1]->data % 16 == 0) {
++        for (int i = 0; i < n; ++i) {
++            const int peer = 1 - i;
++            ggml_cuda_ar_pending & pd = g_ar_pending[p->devices[i]];
++            if (pd.active) { // the previous one was never consumed (no graph_compute in between)
++                ggml_cuda_ar_flush_pending(p->devices[i]);
++            }
++            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
++            pd.active = true;
++            pd.t      = tensors[i];
++            pd.stream = cuda_ctx->stream(cuda_ctx->device, 0);
++            pd.a.ctr        = p->dt_ctr[i];
++            pd.a.host_mine  = (float *) p->dt_buf[i].dev;
++            pd.a.host_other = (const float *) p->dt_buf[peer].dev;
++            pd.a.arr_mine   = (int *) p->dt_arrival.dev + (size_t) i*2*KG_AR_DT_SLOT_INTS;
++            pd.a.arr_other  = (const int *) p->dt_arrival.dev + (size_t) peer*2*KG_AR_DT_SLOT_INTS;
++        }
++        return true;
++    }
++
+     // BF16 inactive-shard zeroing: when use_bf16 is on, the combined kernel
+     // (chunked kernel path) and the combined add kernel (copy_engine path)
+     // both accumulate into the F32 tensor data directly, so an inactive
+@@ -979,5 +1088,13 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline *) {
+ bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tensor **) {
+     return false;
+ }
++static ggml_cuda_ar_pending g_ar_pending[GGML_CUDA_MAX_DEVICES];
++ggml_cuda_ar_pending & ggml_cuda_ar_pending_get(int device) {
++    return g_ar_pending[device];
++}
++void ggml_cuda_ar_flush_pending(int) {
++}
++void ggml_cuda_ar_flush_pending_except(int) {
++}
+ 
+ #endif // !defined(GGML_USE_MUSA)
+diff --git a/ggml/src/ggml-cuda/allreduce.cuh b/ggml/src/ggml-cuda/allreduce.cuh
+index 76205d3..ccbc051 100644
+--- a/ggml/src/ggml-cuda/allreduce.cuh
++++ b/ggml/src/ggml-cuda/allreduce.cuh
+@@ -27,3 +27,79 @@ bool ggml_cuda_ar_allreduce(
+     ggml_backend_t        * backends,
+     ggml_tensor           ** tensors);
+ 
++
++// Kepler: deferred AllReduce (KG_AR_DEFER, default on). Small F32 reductions are not launched by the comm call but
++// recorded per device and launched at the start of the device's next graph_compute: there they can be fused with the
++// first consumer (hc_post + rms_norm) and they become part of that graph's CUDA graph. The token and the staging slot
++// therefore live in device memory (ctr), not in host arguments, so a replayed graph stays correct.
++// Protocol shared by every kernel using these buffers: the data index in the host buffer is the linear element index,
++// a kernel signals all KG_AR_DT_FLAGS arrival flags (block b signals flags f with f % gridDim.x == b, after writing
++// its share) and waits on all of the peer's flags before reading, so the plain and the fused kernel can be mixed.
++#define KG_AR_DT_FLAGS      8
++#define KG_AR_DT_FLAG_INTS  16                                // 64 bytes per flag
++#define KG_AR_DT_SLOT_INTS  (KG_AR_DT_FLAGS*KG_AR_DT_FLAG_INTS)
++#define KG_AR_DT_MAX_ELEMS  (16*1024)                         // 64 KB of F32 per slot
++
++struct ggml_cuda_ar_dev_args {
++    int         * ctr;        // device memory: [0] last token, [1] blocks done
++    float       * host_mine;  // slot s at + s*KG_AR_DT_MAX_ELEMS (device pointer of mapped host memory)
++    const float * host_other;
++    int         * arr_mine;   // slot s at + s*KG_AR_DT_SLOT_INTS
++    const int   * arr_other;
++};
++
++struct ggml_cuda_ar_pending {
++    bool                  active = false;
++    const ggml_tensor   * t      = nullptr;
++    cudaStream_t          stream = nullptr; // the compute stream it belongs to
++    ggml_cuda_ar_dev_args a      = {};
++};
++
++// per CUDA device id
++ggml_cuda_ar_pending & ggml_cuda_ar_pending_get(int device);
++
++// launch the recorded AllReduce (plain kernel) on its stream if one is pending for device, then clear it
++void ggml_cuda_ar_flush_pending(int device);
++// the same for every device except device_except (-1: all). The current device is kept.
++// Any host-blocking call (sync, cudaFree in a pool, ...) while a peer's AR is still unlaunched deadlocks: this device's
++// AR spins on the peer's flags. So: flush all before blocking, and flush the peers whenever a device consumes its own
++// AR outside a pure CUDA graph replay (direct evaluation or capture can block the host).
++void ggml_cuda_ar_flush_pending_except(int device_except);
++
++#if !defined(GGML_USE_MUSA)
++static __device__ __forceinline__ int kg_ar_dt_token(const ggml_cuda_ar_dev_args & a) {
++    return *(const volatile int *) a.ctr + 1;
++}
++
++// after phase 1 of every block: signal my flags, wait for all of the peer's
++static __device__ __forceinline__ void kg_ar_dt_exchange(const ggml_cuda_ar_dev_args & a, const int token) {
++    const int slot = token & 1;
++    __threadfence_system();
++    __syncthreads();
++    const int tid = threadIdx.x;
++    if (tid < KG_AR_DT_FLAGS) {
++        if (tid % gridDim.x == blockIdx.x) {
++            *(volatile int *) (a.arr_mine + slot*KG_AR_DT_SLOT_INTS + tid*KG_AR_DT_FLAG_INTS) = token;
++        }
++        __threadfence_system();
++        const volatile int * f = (const volatile int *) (a.arr_other + slot*KG_AR_DT_SLOT_INTS + tid*KG_AR_DT_FLAG_INTS);
++        while (*f != token) {
++        }
++    }
++    __syncthreads();
++    __threadfence_system();
++}
++
++// last block to finish publishes the token for the next kernel on this stream
++static __device__ __forceinline__ void kg_ar_dt_finish(const ggml_cuda_ar_dev_args & a, const int token) {
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        __threadfence();
++        if (atomicAdd(a.ctr + 1, 1) == (int) gridDim.x - 1) {
++            a.ctr[1] = 0;
++            a.ctr[0] = token;
++            __threadfence();
++        }
++    }
++}
++#endif
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index 89d5c21..4f6805f 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -1,6 +1,7 @@
+ #include "common.cuh"
+ #include "convert.cuh"
+ #include "dsv4-hc.cuh"
++#include "allreduce.cuh"
+ 
+ 
+ static constexpr int DSV4_HC = 4;
+@@ -542,6 +543,98 @@ static __global__ void __launch_bounds__(BS) dsv4_hc_post_rms_norm_split_f32(
+     }
+ }
+ 
++// Kepler: the deferred AllReduce of x (allreduce.cuh) + the kernel above in one launch, one block per token.
++// Phase 1 stages this device's row of x, the exchange waits for the peer's whole tensor, then x = mine + peer (the same
++// add as the plain AR kernel) feeds the unchanged hc_post + norm math, so the result is bit-identical to AR -> hc_post.
++// x is written back (it is the AR result) unless the allocator let dst / xn reuse its memory (write_x = false).
++template <int BS, int HC, int V4>
++static __global__ void __launch_bounds__(BS) kg_ar_hc_post_rms_norm_f32(
++        float * x, const bool write_x, const float * residual, const float * post, const float * gamma,
++        float * dst, float * xn, const int n_embd,
++        const int64_t sr1, const int64_t sr2, const int64_t sp0, const int64_t sp1,
++        const int64_t sd1, const int64_t sd2, const int64_t sn1, const int64_t sn2, const int64_t sg1,
++        const float gate_in, const float gate_out, const float eps, const ggml_cuda_ar_dev_args a) {
++    const int t = blockIdx.x, tid = threadIdx.x;
++    const int token = kg_ar_dt_token(a);
++    const int slot  = token & 1;
++    float4       * xr = (float4 *) (x + (int64_t) t*n_embd);
++    float4       * hm = (float4 *) (a.host_mine  + (size_t) slot*KG_AR_DT_MAX_ELEMS + (size_t) t*n_embd);
++    const float4 * ho = (const float4 *) (a.host_other + (size_t) slot*KG_AR_DT_MAX_ELEMS + (size_t) t*n_embd);
++    float4 xs[V4];
++#pragma unroll
++    for (int k = 0; k < V4; ++k) {
++        xs[k] = xr[tid + k*BS];
++        hm[tid + k*BS] = xs[k];
++    }
++    kg_ar_dt_exchange(a, token);
++#pragma unroll
++    for (int k = 0; k < V4; ++k) {
++        const float4 o = ho[tid + k*BS];
++        xs[k] = make_float4(xs[k].x + o.x, xs[k].y + o.y, xs[k].z + o.z, xs[k].w + o.w);
++    }
++
++    float p[HC];
++#pragma unroll
++    for (int s = 0; s < HC; ++s) {
++        p[s] = gate_out * (1.0f / (1.0f + expf(-(gate_in * post[s*sp0 + t*sp1]))));
++    }
++    float4 v[HC][V4];
++    float ss[HC];
++#pragma unroll
++    for (int s = 0; s < HC; ++s) {
++        ss[s] = 0.0f;
++    }
++#pragma unroll
++    for (int k = 0; k < V4; ++k) {
++        const int i4 = tid + k*BS;
++        const float4 xv = xs[k];
++#pragma unroll
++        for (int s = 0; s < HC; ++s) {
++            const float4 r = ((const float4 *) (residual + s*sr1 + t*sr2))[i4];
++            float4 o;
++            o.x = fmaf(xv.x, p[s], r.x); o.y = fmaf(xv.y, p[s], r.y); o.z = fmaf(xv.z, p[s], r.z); o.w = fmaf(xv.w, p[s], r.w);
++            v[s][k] = o;
++            ss[s] = fmaf(o.x, o.x, fmaf(o.y, o.y, fmaf(o.z, o.z, fmaf(o.w, o.w, ss[s]))));
++        }
++    }
++    __shared__ float red[BS/32][HC];
++#pragma unroll
++    for (int s = 0; s < HC; ++s) {
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            ss[s] += __shfl_xor_sync(0xffffffff, ss[s], o);
++        }
++        if ((tid & 31) == 0) {
++            red[tid/32][s] = ss[s];
++        }
++    }
++    __syncthreads(); // all reads of x/residual/post are done past this point
++    if (write_x) {
++#pragma unroll
++        for (int k = 0; k < V4; ++k) {
++            xr[tid + k*BS] = xs[k];
++        }
++    }
++#pragma unroll
++    for (int s = 0; s < HC; ++s) {
++        float sum = 0.0f;
++#pragma unroll
++        for (int w = 0; w < BS/32; ++w) {
++            sum += red[w][s];
++        }
++        const float scale = rsqrtf(sum / n_embd + eps);
++#pragma unroll
++        for (int k = 0; k < V4; ++k) {
++            const int i4 = tid + k*BS;
++            const float4 g = ((const float4 *) (gamma + s*sg1))[i4];
++            const float4 o = v[s][k];
++            ((float4 *) (dst + s*sd1 + t*sd2))[i4] = o;
++            ((float4 *) (xn + s*sn1 + t*sn2))[i4] = make_float4(o.x*scale*g.x, o.y*scale*g.y, o.z*scale*g.z, o.w*scale*g.w);
++        }
++    }
++    kg_ar_dt_finish(a, token);
++}
++
+ static bool kg_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+     const char * a0 = (const char *) a->data, * a1 = a0 + ggml_nbytes(a);
+     const char * b0 = (const char *) b->data, * b1 = b0 + ggml_nbytes(b);
+@@ -550,7 +643,7 @@ static bool kg_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+ 
+ bool ggml_cuda_op_dsv4_hc_post_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+         const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out,
+-        const ggml_tensor * rms_norm, ggml_tensor * mul) {
++        const ggml_tensor * rms_norm, ggml_tensor * mul, const ggml_cuda_ar_dev_args * ar) {
+     constexpr int BS = 512, HC = 4;
+     const ggml_tensor * x        = dst->src[0];
+     const ggml_tensor * residual = dst->src[1];
+@@ -580,6 +673,22 @@ bool ggml_cuda_op_dsv4_hc_post_rms_norm(ggml_backend_cuda_context & ctx, ggml_te
+ 
+     const int64_t F = sizeof(float);
+ 
++    if (ar != nullptr) {
++        if (!ggml_is_contiguous(x) || n_tokens > KG_AR_DT_FLAGS || ggml_nelements(x) > KG_AR_DT_MAX_ELEMS ||
++                x->ne[2] != 1 || x->ne[3] != 1) {
++            return false;
++        }
++        const bool write_x = !kg_overlap(x, dst) && !kg_overlap(x, mul);
++        auto kf = n_embd == 4*BS ? kg_ar_hc_post_rms_norm_f32<BS, HC, 1> : kg_ar_hc_post_rms_norm_f32<BS, HC, 2>;
++        kf<<<n_tokens, BS, 0, ctx.stream()>>>(
++                (float *) x->data, write_x, (const float *) residual->data, (const float *) post->data,
++                (const float *) gamma->data, (float *) dst->data, (float *) mul->data, (int) n_embd,
++                residual->nb[1]/F, residual->nb[2]/F, post->nb[0]/F, post->nb[1]/F,
++                dst->nb[1]/F, dst->nb[2]/F, mul->nb[1]/F, mul->nb[2]/F, gamma->nb[1]/F,
++                gate_in, gate_out, eps, *ar);
++        return true;
++    }
++
+     // split path: x must not be overwritten by any stream's block; dst may be the residual itself (in place, same
+     // layout: each block reads its stream before writing it), xn must not touch x or the residual
+     static const bool split_env = !getenv("KG_HC_POST_SPLIT") || atoi(getenv("KG_HC_POST_SPLIT")) != 0;
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cuh b/ggml/src/ggml-cuda/dsv4-hc.cuh
+index 0b1d53a..8cc6e9c 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cuh
++++ b/ggml/src/ggml-cuda/dsv4-hc.cuh
+@@ -1,6 +1,8 @@
+ #include "common.cuh"
+ #include "ggml.h"
+ 
++struct ggml_cuda_ar_dev_args;
++
+ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ // weights_scale: the SCALE node of a fused MUL -> ADD -> SIGMOID -> SCALE chain feeding src[1]
+ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale = nullptr);
+@@ -14,4 +16,4 @@ void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_te
+ // Returns false (nothing launched) when the shapes/types are not supported.
+ bool ggml_cuda_op_dsv4_hc_post_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+         const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out,
+-        const ggml_tensor * rms_norm, ggml_tensor * mul);
++        const ggml_tensor * rms_norm, ggml_tensor * mul, const struct ggml_cuda_ar_dev_args * ar = nullptr);
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index ad5917f..0b06589 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1,6 +1,7 @@
+ #include <vector>
+ #include <cmath>
+ #include "fusion.cuh"
++#include "allreduce.cuh"
+ #include "graph.cuh"
+ #include "binbcast.cuh"
+ #include "dsv4-hc.cuh"
+@@ -2383,7 +2384,9 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
+ 
+ // Kepler: [SCALE ->] SIGMOID -> SCALE -> HC_POST -> RMS_NORM -> MUL(gamma) (qwen4exp hc_combine + the next hc_mix norm)
+ // as one kernel. KG_HC_FUSE=0 disables it.
+-static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++// with_ar: only fuse together with the AllReduce of HC_POST's x pending for this device (allreduce.cuh); launches
++// nothing and returns 0 otherwise
++static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, bool with_ar = false) {
+     static const bool enabled = [] { const char * e = getenv("KG_HC_FUSE"); return e == nullptr || atoi(e) != 0; }();
+     if (!enabled) {
+         return 0;
+@@ -2430,6 +2433,17 @@ static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx,
+     const ggml_tensor * scale_in  = n_gate == 3 ? cgraph->nodes[i] : nullptr;
+     const ggml_tensor * scale_out = cgraph->nodes[i_post - 1];
+     // KG_HC_FUSE_CHECK=1 (graphs off): compare against an fp64 host reference computed from the inputs as read before launch
++    if (with_ar) {
++        ggml_cuda_ar_pending & pd = ggml_cuda_ar_pending_get(cuda_ctx->device);
++        if (!pd.active || post->src[0]->data != pd.t->data || ggml_nbytes(post->src[0]) != ggml_nbytes(pd.t)) {
++            return 0;
++        }
++        if (!ggml_cuda_op_dsv4_hc_post_rms_norm(*cuda_ctx, post, scale_in, scale_out, norm, mul, &pd.a)) {
++            return 0;
++        }
++        pd.active = false;
++        return i_mul - i;
++    }
+     static const bool check = getenv("KG_HC_FUSE_CHECK") != nullptr;
+     std::vector<float> hx, hr, hp, hg;
+     const ggml_tensor * pin = scale_in != nullptr ? scale_in->src[0] : scale_out->src[0]->src[0];
+@@ -2528,6 +2542,12 @@ static int ggml_cuda_try_fuse_hc_up_pre(ggml_backend_cuda_context * cuda_ctx, gg
+ }
+ 
+ // try and fuse nodes and return the number of nodes to skip
++// Kepler: called for the first compute node of a graph while an AllReduce is pending (allreduce.cuh)
++int ggml_cuda_try_fuse_pending_ar(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    static const bool enabled = [] { const char * e = getenv("KG_AR_FUSE"); return e == nullptr || atoi(e) != 0; }();
++    return enabled ? ggml_cuda_try_fuse_hc_post_norm(cuda_ctx, cgraph, i, true) : 0;
++}
++
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+         return n;
+diff --git a/ggml/src/ggml-cuda/fusion.cuh b/ggml/src/ggml-cuda/fusion.cuh
+index f1ef676..56ccd1e 100644
+--- a/ggml/src/ggml-cuda/fusion.cuh
++++ b/ggml/src/ggml-cuda/fusion.cuh
+@@ -26,6 +26,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
+ 
+ // try and fuse nodes starting at node i and return the number of nodes to skip
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
++int ggml_cuda_try_fuse_pending_ar(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+ 
+ // add alloc deps for the fusions that need their inputs to stay alive (called from graph_optimize)
+ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 3412f11..6f7c9ea 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2346,8 +2346,15 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
+     delete backend;
+ }
+ 
++// Kepler deferred AllReduce (allreduce.cuh): launch all pending ones before other work or a host-blocking call
++static void ggml_cuda_ar_flush_ctx(ggml_backend_cuda_context * cuda_ctx) {
++    GGML_UNUSED(cuda_ctx);
++    ggml_cuda_ar_flush_pending_except(-1);
++}
++
+ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_ar_flush_ctx(cuda_ctx);
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+@@ -2357,6 +2364,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+ 
+ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_ar_flush_ctx(cuda_ctx);
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+@@ -2368,6 +2376,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data,
+         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_ar_flush_ctx(cuda_ctx);
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+@@ -2379,6 +2388,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,
+         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_ar_flush_ctx(cuda_ctx);
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+@@ -2394,6 +2404,8 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+     if (!ggml_backend_is_cuda(backend_src) || !ggml_backend_is_cuda(backend_dst)) {
+         return false;
+     }
++    ggml_cuda_ar_flush_ctx((ggml_backend_cuda_context *) backend_src->context);
++    ggml_cuda_ar_flush_ctx((ggml_backend_cuda_context *) backend_dst->context);
+ 
+     if (!ggml_backend_buffer_is_cuda(buf_src) || !ggml_backend_buffer_is_cuda(buf_dst)) {
+         return false;
+@@ -2457,6 +2469,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
+ 
++    ggml_cuda_ar_flush_ctx(cuda_ctx);
+     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+ 
+     GGML_UNUSED(backend);
+@@ -2815,6 +2828,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ 
+                 ggml_cuda_internal_async_join(*cuda_ctx, node);
+ 
++                // Kepler: a deferred AllReduce runs before the first compute node, fused with it when it is HC_POST(x)
++                if (ggml_cuda_ar_pending_get(cuda_ctx->device).active) {
++                    // direct evaluation / capture may block the host (pool cudaFree, syncs): peers' ARs go first
++                    ggml_cuda_ar_flush_pending_except(cuda_ctx->device);
++                    const int n_ar = ggml_cuda_fusion_disabled() || cuda_ctx->curr_stream_no != 0 ? 0 :
++                        ggml_cuda_try_fuse_pending_ar(cuda_ctx, cgraph, i);
++                    if (n_ar > 0) {
++                        i += n_ar;
++                        continue;
++                    }
++                    ggml_cuda_ar_flush_ctx(cuda_ctx);
++                }
++
+                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+ 
+                 // only the first node of a fused group can join
+@@ -2861,6 +2887,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+             }
+ 
+             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
++            ggml_cuda_ar_flush_ctx(cuda_ctx); // graph without a compute node
+         }
+ 
+ #ifdef USE_CUDA_GRAPH
+@@ -2962,6 +2989,19 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+             }
+         }
+     }
++    // Kepler deferred AllReduce: a graph captured with one pending runs it (first kernel) on every replay, so a replay
++    // is only valid when one is pending now as well, and vice versa
++    if (use_cuda_graph) {
++        ggml_cuda_ar_pending & pd = ggml_cuda_ar_pending_get(cuda_ctx->device);
++        if (!cuda_graph_update_required && graph->ar_prefix != pd.active) {
++            cuda_graph_update_required = true;
++        }
++        if (cuda_graph_update_required) {
++            graph->ar_prefix = pd.active;
++        } else {
++            pd.active = false;
++        }
++    }
+ #endif // USE_CUDA_GRAPH
+ 
+     if (use_cuda_graph && cuda_graph_update_required) {
+@@ -2985,6 +3025,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+ static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
+ 
++    ggml_cuda_ar_flush_ctx(cuda_ctx);
+     CUDA_CHECK(cudaEventRecord((cudaEvent_t)event->context, cuda_ctx->stream()));
+ }
+ 
+@@ -2992,6 +3033,7 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
+ 
+     if (ggml_backend_is_cuda(backend)) {
++        ggml_cuda_ar_flush_ctx(cuda_ctx);
+         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), (cudaEvent_t)event->context, 0));
+     } else {
+ #if 0
+diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
+index 61a2f91..c6dddd3 100644
+--- a/ggml/src/ggml-cuda/graph.cuh
++++ b/ggml/src/ggml-cuda/graph.cuh
+@@ -52,6 +52,7 @@ struct ggml_cuda_graph {
+     std::vector<cudaGraphNode_t> nodes;
+     bool disable_due_to_gpu_arch = false;
+     bool warmup_complete = false;
++    bool ar_prefix = false; // captured with a deferred AllReduce pending (Kepler, allreduce.cuh)
+     uint64_t uid = 0;
+     int64_t last_used_time = 0;
+     struct node_properties {
+-- 
+2.34.1
+
