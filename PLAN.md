@@ -50,10 +50,20 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
         trips after the fence. With 8-byte {value, token} words the peer polls the data itself (the token tells it is
         fresh): no separate flag write/fence, one round trip. Decode AR is 8 KB -> 16 KB on the wire, latency-bound
         anyway. Est. 2-4 us of ~18 us per AR x 80 = ~1 %. Fits the 0046 kernels (both use the same exchange helper).
-  - [ ] MTP head version (external web review, unverified): the Qwen4-35B-A3B card reportedly got an updated MTP module
-        on 2026-12-07 (main weights unchanged). Our GGUF has no provenance metadata (no date / source keys), so it is
-        unknown whether its `blk.N.nextn.*` predates that. Check upstream; if newer, graft only the nextn tensors
-        (same shapes) into our file and compare acceptance (now 82 % CLI, 75-89 % server). Free speed if it raises it.
+  - [ ] **First next session.** MTP head version (external web review): Unsloth's Qwen4 page reportedly says "Dec 8
+        update: new official Qwen MTP, 15-20 % faster", reference acceptance 0.89 at n-max 1 (base model), MTP head
+        Q5_K ~0.59 GB for IQ4/Q4 class quants. Ours: nextn tensors Q5_K, 82 % CLI / 75-89 % server; no provenance in
+        the GGUF (no date / source keys). Get the new nextn tensors (owner OK for the download), graft only
+        `blk.N.nextn.*` (same shapes) into a copy of our file, A/B acceptance and t/s. Caveat: the head is trained on
+        the base model, our target is abliterated - part of the gap may be that, not the head version.
+  - [ ] `--lazy-mode on` (exists in our build: "on-demand reading of certain tensors, e.g. per-layer embeddings"):
+        our n-gram table `per_layer_token_embd` is IQ4_NL 10.7 GiB inside the 33 GB file, RAM 3.8 GB. A/B tg and
+        major faults per token, server restart needed. Then a hit histogram on real chats: if a hot subset of ~2 GB
+        covers most lookups, pin it (mlock / VRAM rows) - same idea as the frequency-ranked lm_head subset.
+  - [ ] KV q8_0 / q4_0 for longer context: only the 10 attention layers (every 4th) have a growing KV; external
+        report: 1M context ~16 GiB q8 / ~8 GiB q4, q4_0 passed needle tests to ~940k. Check FA with quantized KV on
+        Kepler (speed), then -c 64k-128k on 0.5 GB free per card.
+  - [-] `--moe-cache-mib` (expert cache in VRAM for CPU-offloaded experts): all our experts are in VRAM already.
   - [ ] Long-context decode: server tg falls from 47-49 (short) to 41-42 by ~2-3k context, then stays flat up to 32k
         (sparse attention budget ~2048 tokens plausibly explains the plateau). All our benches run at depth 0:
         `llama-bench -d 2048/8192/16384` to see the attention / sparse-index cost per token, then optimise that path.
