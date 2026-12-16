@@ -650,4 +650,30 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Side number: the in-kernel loop is ~2 us per AR cheaper than arbench's graph of AR kernels (16.25 vs 18.3) -> the
   kernel boundary around each AR is worth ~0.15 ms/token; that is the persistent-segment-kernel idea (PLAN Stage 4).
 
+### SASS control words (PLAN Stage 4 entry, RESEARCH I/J; `bench/sass/`): tooling works, no end-to-end gain
+- **J, integer rates re-measured** (`opthr3.cu`, inline PTX so nothing folds, SASS checked): LOP / IADD / PRMT ~93 (K40m) /
+  ~97 (K40c) ops/clk/SM = ~3 warp-instructions per clock, FFMA ~153. The guide's 160 for LOP/IADD is not reached with
+  ptxas's code. The old opthr.cu numbers stand; its LOP figure was not a folding artefact.
+- **KeplerAs** (PPoPP'17 artifact, `/opt/llm/kepleras`, Perl): `-t` on our cubins fails mostly on Maxwell reuse-flag checks
+  (meaningless on Kepler); real encoding bugs fixed in the grammar (`kepleras-grammar.diff`): LOP32I bool bits (0x01/0x02
+  << 56, not 0x0020/0x0040 << 48), ISUB with a constant first operand. Then extract -> insert round-trips opthr3.cubin
+  byte-identically. On the production GEMV cubin it still mis-encodes IADD32I.CC, TEXDEPBAR, LDG.E.T/.128.T, predicated
+  EXIT, I2I - so for real kernels a ctrl-only patcher (`ctrlpatch.py`) edits the 7 control bytes per 64-byte bundle in
+  the ELF and never re-encodes instructions.
+- **Control-word meaning, empirically**: ptxas marks dual issue with 0x04 on the first slot of a pair, singles are
+  0x20 + stall. Same instructions, only ctrl rewritten (checksums identical in every variant):
+  all singles, no stall: LOP 93 -> 109 / 97 -> 120, but FFMA 153 -> 114.
+  **un-pair only int+int dual issues, keep the rest** (`ctrlpatch.py` rule): LOP 102 / 124, PRMT 102 / 124, FFMA 148,
+  2 LOP + 2 FFMA 116 -> **142**, 2 PRMT + 2 FFMA 116 -> **142**, 1 LOP + 3 FFMA 129 / 149 -> **165**.
+  So ptxas's int+int pairing costs up to ~25 % on unpack-like synthetic loops.
+- **Production**: the GEMV/mmid cubin (#38 of 171, 184 kernels) sits verbatim in libggml-cuda.so -> patched copy spliced
+  in (`splice.py`, same length), 15453 int+int pairs split. llama-bench alternating x2: tg128 43.64 / 43.68 vs **43.62 /
+  43.73**, pp512 252.8 / 252.7 vs 251.6 / 251.7 -> no change. `moe4k` microbench patched the same way: V3 DRAM
+  40.9 -> 39.7 us, V3 L2-resident 38.3 -> 36.8, but V2 / xreg variants +2-3 % slower; i.e. +-3 % per kernel.
+  The q45_K kernels do have ~1/3 of their dual pairs int+int (`ctrlstat.py`), but they are bound by load latency and the
+  IMAD / FADD / load mix, not by int+int issue. Same picture as the ptxas 10.2 A/B.
+- Status: the cheap SASS lever (scheduling bits) is spent. What is left is real SASS rewriting (instruction order,
+  register allocation, load batching) of one kernel by hand; given +-3 % from ctrl bits and a memory-bound decode, the
+  expected gain is below the PLAN's +2-4 %. Kept as tooling, not pursued further now.
+
 **Fastest config now (2026-12-16): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0043), K40m CPU x16 + K40c CPU x4: CLI MTP 49.3-49.5 t/s, llama-bench tg 43.65, pp512 249 (0044).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**

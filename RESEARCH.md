@@ -134,6 +134,7 @@ big GEMVs ~11, mirrored small ops ~5, per-kernel overhead ~2.8 (overlaps), AllRe
 - Install of a second toolkit on the rig = owner approval.
 
 ### J. Re-check the integer op rates - 30 minutes
+- **Done 2026-12-16**: ~93-97 ops/clk for LOP/IADD/PRMT, scheduling-limited in synthetic loops (+25 % with ctrl rewrite) but not in the real GEMVs (RESULTS.md, SASS control words).
 - Programming guide table, cc 3.5/3.7 (ops/clk/SM): FP32 FMA 192, int add 160, bitwise AND/OR/XOR 160, shift 64,
   compare/min/max 160, 8/16-bit -> 32-bit int conversion 128, other conversions (incl. int <-> float) 32,
   IMAD 32, popc 32, shuffle 32, vabsdiff4 160, other SIMD video 32. (Extracted from the 11.8 guide via a summary;

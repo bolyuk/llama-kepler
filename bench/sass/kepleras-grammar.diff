@@ -1,0 +1,23 @@
+diff --git a/KeplerAs/lib/KeplerAs/KeplerAsGrammar.pm b/KeplerAs/lib/KeplerAs/KeplerAsGrammar.pm
+index d372ea3..23e9d98 100644
+--- a/KeplerAs/lib/KeplerAs/KeplerAsGrammar.pm
++++ b/KeplerAs/lib/KeplerAs/KeplerAsGrammar.pm
+@@ -343,6 +343,7 @@ our %grammar =
+     { type => $x32T,   code => 0xe088000000000002, rule => qr"^$pred?ISUB$sat$X $r0cc, $r8, $cr20;"o,                         },
+     { type => $x32T,   code => 0xc088000000000001, rule => qr"^$pred?ISUB$sat$X $r0cc, $r8, $i20;"o,                         },
+     { type => $x32T,   code => 0xc090000000000001, rule => qr"^$pred?ISUB$sat$X $r0cc, $i20, $r8;"o,                         },
++    { type => $x32T,   code => 0xe090000000000002, rule => qr"^$pred?ISUB$sat$X $r0cc, $cr20, $r8;"o,                         },
+     ],
+ 
+ 
+@@ -643,8 +644,8 @@ LOP
+ 
+ LOP32I: bool
+ 0x0000000000000000 AND
+-0x0020000000000000 OR
+-0x0040000000000000 XOR
++0x0100000000000000 OR
++0x0200000000000000 XOR
+ 
+ PRMT: mode
+ 0x0008000000000000 F4E
