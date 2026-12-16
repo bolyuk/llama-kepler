@@ -568,4 +568,12 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - `-c 32768` (the owner server) keeps ~0.5 GB per card free. `llama_params_fit` is not implemented for tensor split,
   so there is no automatic fit: an oversized `-c` fails at runtime, not at load.
 
+### Verify-pass expert overlap (RESEARCH.md A; temporary `KG_DUMP_IDS` dump, device 0, graphs off, `bench/kgi_an.py`)
+- MTP n-max 1 verify passes carry 2 tokens -> 16 (expert, token) channels per MoE layer. Measured union of the two
+  tokens' top-8 over all 41 MoE layers (incl. the MTP layer 40), 256-token answers:
+  EN 12.65, RU 11.70, code 13.02 of 16 -> 3.0-4.3 experts shared (19-27 % of the expert weight decodes are repeats).
+  Per layer 9.6 (RU, layers 34-36) to 15.1 (layer 0). Uniform independent routing would share ~0.25.
+- So a channel per unique expert with both token columns (one unpack, two FMAs) saves ~20 % of the expert decode work
+  in every verify pass; the q6_K/q8r 2-column kernels show the unpack is the Kepler cost. Next: PLAN item.
+
 **Fastest config now (2026-12-16): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0042): server 47-49.6 t/s, llama-bench tg 41.8.** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**

@@ -45,6 +45,9 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
   SER threshold KLD (B), pp512 kernel profile (D), two-turn server prefix-cache check (E), opthr LOP variant (J).
 - [x] **Max context** (tensor 50/50 + MTP, f16 KV, RESULTS): 48k is the limit (56k loads but OOMs in a long prefill,
       64k fails at the first request). Open: -ctk/-ctv q8_0 for more (check FA on Kepler and tg cost).
+- [ ] **Verify-pass expert dedup** (RESEARCH A; measured: 2 tokens use 11.7-13.0 unique experts of 16, RESULTS):
+      MoE GEMV channel per unique expert with a per-token column mask, x of both tokens in registers. Gate: microbench
+      on real id traces vs the current per-(token, slot) channels; est. +1.5-2.5 % MTP, helps n-max 2 more.
 - [ ] MoE tail before the AR: moe_weighted_reduction + shexp gate + add in one kernel (seppia folds this plus the
       post-AR part into hc_post_combine). -40 kernels/token, +1-2 %.
 - [ ] PLE rows gathered in-kernel from mapped pinned host memory (UVA) instead of the CPU get_rows split.
