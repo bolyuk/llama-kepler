@@ -1,0 +1,70 @@
+From baa1105a83754e56bf1899594fe2996f7defb09f Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 16 Dec 2026 08:59:26 +0100
+Subject: [PATCH] ggml meta backend: graph_optimize delegates to the first
+ simple backend
+
+The meta backend had no graph_optimize, so under -sm tensor the CUDA backend never reordered the graph for its
+fusions (ssm_conv_state, GDN prologue, gated norm, ...). The per-device subgraphs keep the meta graph node order and
+all devices run the same ops, so the first simple backend can reorder it. No scratch is offered (add_scratch =
+nullptr; the meta buffer has no split state for non-node tensors), the CUDA convert-add scratch pass is skipped then.
+
+Qwen4-35B-A3B, K40m + K40c, -sm tensor -ts 50/50: 1465 -> 1255 kernels per token per device, tg128 40.7 -> 41.5 t/s,
+KLD vs layer split 0.0047.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-backend-meta.cpp  | 15 ++++++++++++++-
+ ggml/src/ggml-cuda/ggml-cuda.cu |  3 ++-
+ 2 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 09c2100..69ece50 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -2720,6 +2720,19 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+     return GGML_STATUS_SUCCESS;
+ }
+ 
++// The per-device subgraphs keep the node order of the meta graph, and every device runs the same ops: let the first
++// simple backend reorder the graph for its fusions. No scratch memory is offered (add_scratch = nullptr): the meta
++// buffer has no split state for tensors that are not nodes of the graph.
++static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params) {
++    ggml_backend_t simple = ggml_backend_meta_simple_backend(backend, 0);
++    if (simple->iface.graph_optimize == nullptr) {
++        return;
++    }
++    ggml_backend_graph_optimize_params p = *params;
++    p.add_scratch = nullptr;
++    simple->iface.graph_optimize(simple, cgraph, &p);
++}
++
+ static const ggml_backend_i ggml_backend_meta_i = {
+     /* .get_name                = */ ggml_backend_meta_get_name,
+     /* .free                    = */ ggml_backend_meta_free,
+@@ -2736,7 +2749,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
+     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
+     /* .event_record            = */ nullptr,
+     /* .event_wait              = */ nullptr,
+-    /* .graph_optimize          = */ nullptr,
++    /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
+ };
+ 
+ bool ggml_backend_is_meta(ggml_backend_t backend) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 3acb4c9..3412f11 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3021,7 +3021,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+         ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
+ 
+         // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
+-        if (!enable_graph_optimization) {
++        // (no scratch under the meta backend, add_scratch is nullptr there)
++        if (!enable_graph_optimization && params->add_scratch != nullptr) {
+             ggml_cuda_convert_add_scratch(cgraph, params);
+         }
+     }
+-- 
+2.34.1
+

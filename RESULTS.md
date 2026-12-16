@@ -408,4 +408,33 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 (per-call timer), `bench/kprof2.cpp` + `kpname2.py` (per-context kernel profile), `bench/ktl.cpp` + `ktl_an.py`
 (graph/kernel timeline).
 
-**Fastest config now: `-sm tensor -ts 50/50`, tg 40.7 t/s, pp 194 t/s (+16 % / +34 % over layer split).**
+### Tensor mode, round 2 (2026-12-16)
+- **Patch 0035: fusions under `-sm tensor`.** The meta backend had `graph_optimize = nullptr`, so the CUDA backend's node
+  reordering for its fusions (ssm_conv_state, GDN prologue, gated norm) never ran in tensor mode: 1465 kernels per token
+  per device vs 1255 now (concat + cpy + ssm_conv -> ssm_conv_state etc. in all 30 linear-attention layers). The meta
+  backend now hands the graph to the first simple backend's `graph_optimize` (same ops on every device, the device
+  subgraphs keep the meta node order); no scratch is offered there (the meta buffer cannot split non-node tensors), so
+  the CUDA convert-add scratch pass is skipped. **tg128 40.7 -> 41.5 t/s**, pp512 190-194 (noise), KLD 0.0047.
+- **AllReduce cost** (`bench/arbench.cu`, the in-kernel host-memory scheme, two graphs of 200 ARs): flags only 7.7 us,
+  2048 floats 21.3 us, ~1.3 us per extra KB -> the K40c's x4 PCH link (write + read of its half) is most of it. Vector width
+  8 vs 16 B and 8-16 blocks: no difference. In the model ~28 us/AR, 80 per token = ~2.2 ms/token per device.
+- Negative: **F16 wire** (opt-in experiment, `ar-f16-wire.diff` on the rig): KLD 0.025 / top-1 96.1 %, as bad as BF16
+  (0.026). The hc residual is sensitive to the rounding of the AR partial sums, F32 stays.
+- Negative: **router + top-k** (`bench/router.cu`): the f32 router GEMV [2048 x 256] is at the read floor in any layout
+  (12.3-12.8 us, block/row = warp/row), a 256-thread top-8 (12.1 us) is slower than the one-warp kernel (9.3 us, 8 dependent
+  rounds = latency-bound), router + top-k fused via last-block-done: 23.8 vs 22.9 us separate. Not integrated.
+- Negative: **uneven lm_head split** (`LLAMA_TP_OUTPUT_SPLIT`, `tp-output-split.diff` on the rig). The q6_K lm_head is 1.42x
+  slower on the K40m (`q6b-lmhead.cu`, full vocab 3.26 vs 2.30 ms), but giving the K40m 42-45 % of the rows: 40.7-40.9 vs
+  39.4-41.0 t/s default -> within noise (expected gain ~0.25 ms/token).
+- Profiling under tensor mode: nvprof (CUDA 11.8, driver 470) crashes the app with signal 139 in any mode; kprof events
+  include a per-kernel floor of ~5 us (K40m) / ~9 us (K40c) for an empty kernel. `bench/kprof3.cpp` + `kgate.cu` gate each
+  timed kernel behind a host-mapped counter so it runs straight from the queue: same numbers as kprof2, i.e. the floor is
+  event overhead, not launch lag. Subtract it for small kernels.
+- Per token per device now (kprof3, floor-corrected, ~24 ms total at 41.5 t/s): big GEMVs ~11 ms (at the Kepler limit),
+  mirrored small ops ~5 ms (hc_down 1.4, hc_pre 1.0, hc_post_rms_norm 0.75, router 0.75, top-k 0.6, shexp gate 0.4),
+  per-kernel overhead ~2.8 ms (1255 kernels, overlaps the above), AllReduce ~2.2 ms, host gap ~1.8 ms (CPU sampling on a
+  Celeron G1610).
+- Hardware note: the rig's CPU root port 00:06.0 (x4) is free; the K40c sits on the PCH x4 (00:1c.0). x8 for the K40c would
+  roughly halve the AR time (~+4-5 % tg in tensor mode).
+
+**Fastest config now: `-sm tensor -ts 50/50` (patches 0034+0035), tg 41.5 t/s, pp ~192 t/s (+18 % / +32 % over layer split).**
