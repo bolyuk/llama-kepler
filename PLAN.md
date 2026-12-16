@@ -1,0 +1,49 @@
+# Plan: everything the two K40s can give for Qwen4-35B-A3B
+
+Single-model project: anything that only helps this model is in scope (custom formats, hand-fused kernels, SASS).
+Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Current state and numbers: RESULTS.md.
+
+## Limits (per token, `-sm tensor -ts 50/50`)
+- Weights read: 3.0 GB/token (`bench/ggbytes.py`): dense q8_0 1.86 GB, experts 0.57 (8 of 256), lm_head q6_K 0.42,
+  f32 router 0.08, bf16 0.07. Per card ~1.7 GB (hc + router are mirrored).
+- Read ceiling 260 GB/s per card (`bench/bw.cu`, ECC off) -> **~6.6 ms/token, ~150 t/s: physical bound**, unreachable.
+- Kepler bound for 4-bit weights is the integer unpack, not DRAM: below ~6 bits time scales with the number of
+  weights, not bytes. q8r runs at 190-215 GB/s, q4_K/iq4_xs MoE GEMV at 100-130 GB/s (~65 % of what the op mix allows).
+- Realistic floor with the current structure: ~18 ms/token -> ~55 t/s plain, ~60-63 with MTP n-max 1.
+  Past that only with the "approach change" stages below (~13-14 ms -> ~70 plain / ~80 MTP).
+
+## Stage 1 - hardware (pending the Xeon E3-1220)
+- [ ] Xeon swap, PCIe 3.0 if it is a v2 (K40 is gen3-capable); redo runtime settings, re-measure host part + MTP.
+- [ ] K40c from the PCH x4 (00:1c.0) to CPU lanes (free CPU port 00:06.0 x4, or x8/x8 bifurcation if the board
+      enumerates 00:01.1). AllReduce ~28 us -> ~12-15 us. Check K40c/K40m temperatures in the new slot.
+- Expected: +5-8 %.
+
+## Stage 2 - software, current structure (each +1-4 %)
+- [ ] 3-4 token verify: dense q8r GEMV with 3-4 columns 2.5x slower than 2 columns (228 vs 91 us, attn_qkv_gate).
+      Cause: every 2-row block re-reads x (NC x 8 KB) -> L2-bound; fewer blocks with more rows (`KG_Q8R_MC_CFG`).
+      Then MTP n-max 2 with confidence-gated second draft.
+- [ ] Draft lm_head on a frequency-ranked vocab subset (mirrored small tensor + id map, no concat under the meta
+      backend). Rank from real EN/RU/code generations, keep Cyrillic.
+- [ ] AllReduce epilogue fusion: AR + hc_post_rms_norm in one kernel (80 boundaries per token).
+- [ ] Router `ffn_gate_inp` f32 -> f16 (84 -> 42 MB/token, mirrored), KLD check.
+- [ ] Prefill: server `-ub 1024/2048` (grouped MoE GEMM amortizes better; +20-25 % pp on the 8-layer slice), VRAM check.
+
+## Stage 3 - approach change: formats
+- [ ] Dense q8_0 -> own linear 6-bit format (4 weights in 3 bytes, one fp16 scale per group, no K-quant scale
+      hierarchy), repacked at load or offline. -0.47 GB/token, ~+3-4 %, +0.45 GB VRAM per card for context.
+      Gate: KLD vs q8_0 (expect ~0.001-0.003) and microbench >= +10 % over q8r on attn_qkv_gate.
+- [ ] Experts: lossless repack of q4_K / iq4_xs into a layout with fewer integer ops per weight (same size: VRAM has
+      no room for larger experts). ~+1-3 %; earlier kernel-level attempts gave nothing (RESULTS: moe4k V3-V6).
+
+## Stage 4 - approach change: kernels below CUDA C
+- [ ] Hand-fused layer glue: everything between two big GEMVs (hc_post + rms_norm + hc_pre + router + top-k +
+      shexp gate) in as few kernels as possible; 1255 kernels/token x ~2.2 us + mirrored small ops ~5 ms are the target.
+- [ ] SASS for the hottest kernels (MoE GEMV q4_K + iq4_xs, maybe q8r): the remaining ~35 % issue loss is ptxas
+      scheduling / dual-issue / register banks / control words, not reachable from CUDA C or inline PTX.
+      Tool: KeplerAs (Zhang et al., PPoPP 2017, GK110 / sm_35 SGEMM near peak). First: check it builds and
+      round-trips our cubins on sm_35 AND sm_37 (K40c), else this stage is dead. Expected +2-4 %, weeks of work.
+
+## Ruled out (details in RESULTS.md)
+- K80 as a 3rd/4th tensor-split device: down_exps K=512 = 2 q4 blocks (no 4-way split), 770 W on cards vs 700 W PSU,
+  no fast slot. Better used for auxiliary models elsewhere.
+- Experts in 8 bit (no VRAM, no gain); fewer active experts (quality); F16/BF16 AllReduce wire (accuracy).
