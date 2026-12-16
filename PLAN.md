@@ -43,6 +43,9 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
       native on sm_35. ~-1 ms per MTP round per card, ~+2-3 %. Replaces the KG_MTP_VOCAB idea.
 - Next, from RESEARCH.md section 4 (measurements with existing tools first): verify-pass expert union (A),
   SER threshold KLD (B), pp512 kernel profile (D), two-turn server prefix-cache check (E), opthr LOP variant (J).
+- [ ] **Max context** (server runs -c 32768, ~490 MiB free per card). Estimate ~16-22 KB/token/card (11 attention
+      layers incl. MTP; the 30 GDN layers are fixed size) -> ~55-60k. Measure: -c sweep 64k/56k/48k until it loads and
+      survives a full-context request; then -ctk/-ctv q8_0 (~2x, est. 90-100k) - check FA works on Kepler and tg cost.
 - [ ] MoE tail before the AR: moe_weighted_reduction + shexp gate + add in one kernel (seppia folds this plus the
       post-AR part into hc_post_combine). -40 kernels/token, +1-2 %.
 - [ ] PLE rows gathered in-kernel from mapped pinned host memory (UVA) instead of the CPU get_rows split.
