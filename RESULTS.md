@@ -601,4 +601,15 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - P2P: still CNS (driver: chipset not supported); IOMMU is already off (no VT-d on the G1610, 0 iommu groups), so
   iommu=pt / ACS settings cannot change it.
 
+### Negative: verify-pass expert dedup (RESEARCH A; `bench/moe-dedup.diff`, env `KG_MOE_DEDUP=1`)
+- Channel mapping on the device (`kg_channel_dd`): a token-0 channel whose expert token 1 also uses computes both
+  columns, token 1's duplicate channel exits. q4_K/q5_K (G = 4 and G = 1, GLU) and iq4_xs (GLU and plain) kernels got a
+  2-column body (generic lambda, `if constexpr`); output byte-identical to the 1-column path.
+- v1, 2 columns over the warp's R rows: the DD instantiations spill 8-416 B/thread under the existing launch bounds
+  (cfg 7 on the K40m: 96 regs) -> CLI MTP 47.4-47.6 vs 49.3-49.5 t/s.
+- v2, 2 columns in two passes of R/2 rows (no spills except q5_K cfg 7, 104 B): 47.7-47.9 vs 49.2-49.4 t/s (-3 %).
+  Each pass loads x for both columns, so x traffic through the texture path doubles per pass; the same wall as the
+  earlier multi-column q4_K/q5_K GEMV negative. The saving (~20 % of the expert weight decodes in verify passes only)
+  does not cover it. Would need x in shared memory per channel (KM-style staging) - not pursued.
+
 **Fastest config now (2026-12-16): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0043), K40m CPU x16 + K40c CPU x4: CLI MTP 49.3-49.5 t/s, llama-bench tg 43.65, pp512 195.** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**

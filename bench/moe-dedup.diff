@@ -1,0 +1,484 @@
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 7e38a7f..ce46308 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -35,6 +35,7 @@ struct kg_args {
+     float * y_silu;
+     int     n_silu;
+     int64_t s_silu_tok; // floats between the y_silu columns (NC > 1)
++    bool    dd;         // MUL_MAT_ID with 2 tokens: experts shared by both tokens are decoded once (kg_channel_dd)
+ };
+ 
+ static __device__ __forceinline__ void kg_store(const kg_args & a, float * y, const int i, float v, const int c = 0) {
+@@ -62,6 +63,45 @@ static __device__ __forceinline__ bool kg_channel(const kg_args & a, const char
+     return expert >= 0;
+ }
+ 
++// MUL_MAT_ID with 2 tokens (speculative verification): a channel of token 0 whose expert token 1 also uses computes
++// both columns (x1 -> y1 for token 1's slot), the duplicate channel of token 1 returns 2 (skip, nothing to write).
++// 0: skipped expert (negative id, zero rows), 1: active
++static __device__ __forceinline__ int kg_channel_dd(const kg_args & a, const char * & W, const float * & x, float * & y,
++        const char ** W2, const float * & x1, float * & y1) {
++    const int c = blockIdx.y;
++    const int e = c % a.n_used, t = c / a.n_used;
++    const int32_t * id0 = a.ids;
++    const int32_t * id1 = a.ids + a.ids_s1;
++    const int expert = (t == 0 ? id0 : id1)[e*a.ids_s0];
++    x1 = nullptr;
++    y1 = nullptr;
++    int jo = -1;
++    if (expert >= 0) {
++        const int32_t * other = t == 0 ? id1 : id0;
++        for (int k = 0; k < a.n_used; ++k) {
++            if (other[k*a.ids_s0] == expert) {
++                jo = k;
++            }
++        }
++    }
++    if (t == 1 && jo >= 0) {
++        return 2;
++    }
++    W = a.W + expert*a.s_expert;
++    if (W2) {
++        *W2 = a.W2 + expert*a.s_expert;
++    }
++    x = a.x + (e % a.ne11)*a.s_x_slot + t*a.s_x_tok;
++    y = a.y + e*a.s_y_slot + t*a.s_y_tok;
++    if (jo >= 0) {
++        x1 = a.x + (jo % a.ne11)*a.s_x_slot + a.s_x_tok;
++        y1 = a.y + jo*a.s_y_slot + a.s_y_tok;
++    }
++    return expert >= 0 ? 1 : 0;
++}
++
++template <int N> struct kg_nc { static constexpr int value = N; };
++
+ // GLU (gate/up/SWIGLU fusion, one token): a warp's R rows are R/2 rows of up (W) and the same R/2 rows of gate (W2);
+ // x is loaded once for both and y = silu(gate) * up is written. Saves the second GEMV launch and the GLU kernel.
+ template <bool GLU, int R>
+@@ -81,13 +121,23 @@ static __device__ __forceinline__ float kg_swiglu(const float g, const float u)
+ // G = 4: the 4 eight-lane groups of a warp take blocks ib = sub, sub+4, ... of the same R rows (wide rows).
+ // G = 1: each eight-lane group takes all blocks of its own R rows, a warp covers 4*R rows (narrow rows: K = 256..1024,
+ //        e.g. MoE down projections with K = 512 would leave half of a G = 4 warp idle).
+-template <bool Q5, int R, int NW, int MINB, int G = 4, bool GLU = false>
++template <bool Q5, int R, int NW, int MINB, int G = 4, bool GLU = false, bool DD = false>
+ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q45_K(
+         const kg_args a) {
+     static_assert(!GLU || G == 4, "GLU: wide rows only");
+     constexpr int RH = GLU ? R/2 : R; // output rows per warp (G = 4)
+     const char * W; const float * x; float * y; const char * W2 = nullptr;
+-    const bool active = kg_channel(a, W, x, y, GLU ? &W2 : nullptr);
++    const float * x1 = nullptr; float * y1 = nullptr;
++    bool active;
++    if constexpr (DD && R >= 4) {
++        const int st = kg_channel_dd(a, W, x, y, GLU ? &W2 : nullptr, x1, y1);
++        if (st == 2) {
++            return;
++        }
++        active = st == 1;
++    } else {
++        active = kg_channel(a, W, x, y, GLU ? &W2 : nullptr);
++    }
+     const int nrows = a.nrows, nb = a.nb;
+     const int64_t row_stride = a.row_stride;
+     const int lane = threadIdx.x & 31;
+@@ -103,16 +153,23 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q45_K(
+         }
+         return;
+     }
++    auto body = [&](auto ncv, const int hoff) {
++    constexpr int NC = decltype(ncv)::value;
++    constexpr int RP  = NC == 2 ? R/2 : R; // rows per pass: the 2-column pass runs twice on half the rows
++    constexpr int RHP = GLU ? RP/2 : RP;
+     const int  s       = lane & 7;    // 16-byte segment of qs
+     const int  j       = s >> 1;      // 64-weight chunk: sub-blocks 2j (lo nibbles), 2j+1 (hi nibbles)
+     const int  l0      = (s & 1) * 16;
+     const int  hs      = (j & 1) * 16;
+     const bool hi_pair = j >= 2;
+ 
+-    float acc[R];
++    float acc[RP], acc1[NC == 2 ? RP : 1];
+ #pragma unroll
+-    for (int r = 0; r < R; ++r) {
++    for (int r = 0; r < RP; ++r) {
+         acc[r] = 0.0f;
++        if constexpr (NC == 2) {
++            acc1[r] = 0.0f;
++        }
+     }
+ 
+     for (int ib = G == 4 ? sub : 0; ib < nb; ib += G) {
+@@ -130,13 +187,29 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q45_K(
+             sxh += (xv[4+i].x + xv[4+i].y) + (xv[4+i].z + xv[4+i].w);
+         }
+         const float hsxl = 0.5f*sxl, hsxh = 0.5f*sxh;
++        float4 xw[NC == 2 ? 8 : 1];
++        float sxl1 = 0.0f, sxh1 = 0.0f;
++        if constexpr (NC == 2) {
++            const float4 * xl1 = (const float4 *) (x1 + ib*QK_K + 64*j + l0);
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                xw[i]   = __ldg(xl1 + i);
++                xw[4+i] = __ldg(xl1 + 8 + i);
++            }
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                sxl1 += (xw[i].x   + xw[i].y)   + (xw[i].z   + xw[i].w);
++                sxh1 += (xw[4+i].x + xw[4+i].y) + (xw[4+i].z + xw[4+i].w);
++            }
++        }
++        const float hsxl1 = 0.5f*sxl1, hsxh1 = 0.5f*sxh1;
+ 
+-        uint4 q[R], qhv[R];
+-        uint32_t dm[R], s0[R], s1[R], s2[R];
++        uint4 q[RP], qhv[RP];
++        uint32_t dm[RP], s0[RP], s1[RP], s2[RP];
+ #pragma unroll
+-        for (int r = 0; r < R; ++r) {
+-            const int row = min(row0 + kg_rsel<GLU, R>(r), nrows - 1);
+-            const char * b = kg_wsel<GLU, R>(W, W2, r) + row*row_stride + (int64_t) ib*(Q5 ? sizeof(block_q5_K) : sizeof(block_q4_K));
++        for (int r = 0; r < RP; ++r) {
++            const int row = min(row0 + hoff + kg_rsel<GLU, RP>(r), nrows - 1);
++            const char * b = kg_wsel<GLU, RP>(W, W2, r) + row*row_stride + (int64_t) ib*(Q5 ? sizeof(block_q5_K) : sizeof(block_q4_K));
+             q[r]  = __ldg((const uint4 *) (b + (Q5 ? 48 : 16)) + s);
+             if (Q5) {
+                 qhv[r] = __ldg((const uint4 *) (b + 16) + (s & 1)); // qh bytes l0..l0+15
+@@ -147,10 +220,10 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q45_K(
+             dm[r] = h.x; s0[r] = h.y; s1[r] = h.z; s2[r] = h.w;
+         }
+ #pragma unroll
+-        for (int r = 0; r < R; ++r) {
++        for (int r = 0; r < RP; ++r) {
+             const uint32_t qq[4] = {q[r].x, q[r].y, q[r].z, q[r].w};
+             const uint32_t hh[4] = {qhv[r].x, qhv[r].y, qhv[r].z, qhv[r].w};
+-            float al = 0.0f, ah = 0.0f;
++            float al = 0.0f, ah = 0.0f, al1 = 0.0f, ah1 = 0.0f;
+ #pragma unroll
+             for (int w = 0; w < 4; ++w) {
+                 uint32_t tl = qq[w] & 0x0F0F0F0Fu;
+@@ -164,6 +237,13 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q45_K(
+                 al = fmaf(KG_NIB2F(tl, 2), a.z, al); al = fmaf(KG_NIB2F(tl, 3), a.w, al);
+                 ah = fmaf(KG_NIB2F(th, 0), c.x, ah); ah = fmaf(KG_NIB2F(th, 1), c.y, ah);
+                 ah = fmaf(KG_NIB2F(th, 2), c.z, ah); ah = fmaf(KG_NIB2F(th, 3), c.w, ah);
++                if constexpr (NC == 2) {
++                    const float4 a1 = xw[w], c1 = xw[4+w];
++                    al1 = fmaf(KG_NIB2F(tl, 0), a1.x, al1); al1 = fmaf(KG_NIB2F(tl, 1), a1.y, al1);
++                    al1 = fmaf(KG_NIB2F(tl, 2), a1.z, al1); al1 = fmaf(KG_NIB2F(tl, 3), a1.w, al1);
++                    ah1 = fmaf(KG_NIB2F(th, 0), c1.x, ah1); ah1 = fmaf(KG_NIB2F(th, 1), c1.y, ah1);
++                    ah1 = fmaf(KG_NIB2F(th, 2), c1.z, ah1); ah1 = fmaf(KG_NIB2F(th, 3), c1.w, ah1);
++                }
+             }
+             // 6-bit scales/mins of sub-blocks 2j, 2j+1 (same uint16 trick as vec_dot_q4_K_q8_1, branch-free)
+             const uint32_t A = s0[r] >> hs, B = s1[r] >> hs, C = s2[r] >> hs;
+@@ -174,21 +254,31 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q45_K(
+             const float d    = __half2float(__ushort_as_half((unsigned short) (dm[r] & 0xFFFF)));
+             const float dmin = __half2float(__ushort_as_half((unsigned short) (dm[r] >> 16)));
+             acc[r] = fmaf(d*256.0f, fmaf(scl, al - hsxl, sch*(ah - hsxh)), fmaf(-dmin, fmaf(ml, sxl, mh*sxh), acc[r]));
++            if constexpr (NC == 2) {
++                acc1[r] = fmaf(d*256.0f, fmaf(scl, al1 - hsxl1, sch*(ah1 - hsxh1)), fmaf(-dmin, fmaf(ml, sxl1, mh*sxh1), acc1[r]));
++            }
+         }
+     }
+     if (GLU) {
+ #pragma unroll
+-        for (int r = 0; r < RH; ++r) {
++        for (int r = 0; r < RHP; ++r) {
+             const float u = warp_reduce_sum(acc[r]);
+-            const float g = warp_reduce_sum(acc[RH + r]);
+-            if (lane == 0 && row0 + r < nrows) {
+-                y[row0 + r] = kg_swiglu(g, u);
++            const float g = warp_reduce_sum(acc[RHP + r]);
++            if (lane == 0 && row0 + hoff + r < nrows) {
++                y[row0 + hoff + r] = kg_swiglu(g, u);
++            }
++            if constexpr (NC == 2) {
++                const float u1 = warp_reduce_sum(acc1[r]);
++                const float g1 = warp_reduce_sum(acc1[RHP + r]);
++                if (lane == 0 && row0 + hoff + r < nrows) {
++                    y1[row0 + hoff + r] = kg_swiglu(g1, u1);
++                }
+             }
+         }
+         return;
+     }
+ #pragma unroll
+-    for (int r = 0; r < R; ++r) {
++    for (int r = 0; r < RP; ++r) {
+         float v = acc[r];
+         if (G == 4) {
+             v = warp_reduce_sum(v);
+@@ -198,10 +288,36 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q45_K(
+                 v += __shfl_xor_sync(0xFFFFFFFFu, v, off, 32);
+             }
+         }
+-        if ((lane & (G == 4 ? 31 : 7)) == 0 && row0 + r < nrows) {
+-            y[row0 + r] = v;
++        if ((lane & (G == 4 ? 31 : 7)) == 0 && row0 + hoff + r < nrows) {
++            y[row0 + hoff + r] = v;
++        }
++        if constexpr (NC == 2) {
++            float v1 = acc1[r];
++            if (G == 4) {
++                v1 = warp_reduce_sum(v1);
++            } else {
++#pragma unroll
++                for (int off = 4; off > 0; off >>= 1) {
++                    v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, off, 32);
++                }
++            }
++            if ((lane & (G == 4 ? 31 : 7)) == 0 && row0 + hoff + r < nrows) {
++                y1[row0 + hoff + r] = v1;
++            }
+         }
+     }
++    };
++    if constexpr (DD && R >= 4) {
++        if (x1 != nullptr) {
++            constexpr int H2 = GLU ? R/4 : R/2; // output rows of the first half
++            body(kg_nc<2>{}, 0);
++            body(kg_nc<2>{}, H2);
++        } else {
++            body(kg_nc<1>{}, 0);
++        }
++    } else {
++        body(kg_nc<1>{}, 0);
++    }
+ }
+ 
+ #define KG_B2F(t, k) __int_as_float(__byte_perm((t), 0x3F000000u, 0x7044u | ((k) << 8)))  // 0.5 + byte/256
+@@ -1082,11 +1198,21 @@ static __device__ __forceinline__ void kg_iq4nl_lookup_il(const uint32_t q, uint
+ // converts 32 values per clock per SMX, PRMT runs at 64): sum(v*x) = 65536*sum(f*x) - 32896*sum(x).
+ // Still compute-heavy (lookup + conversion ~1.75 PRMT per weight): MoE [2048 x 512] x 8 experts 52.5 -> 51.2 us,
+ // with the arithmetic removed it would take 27 us. Issuing two K steps' loads at once (short MoE rows) gave nothing.
+-template <int R, int NW, int MINB, bool GLU = false>
++template <int R, int NW, int MINB, bool GLU = false, bool DD = false>
+ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_iq4_xs(const kg_args a) {
+     constexpr int RH = GLU ? R/2 : R; // output rows per warp
+     const char * W; const float * x; float * y; const char * W2 = nullptr;
+-    const bool active = kg_channel(a, W, x, y, GLU ? &W2 : nullptr);
++    const float * x1 = nullptr; float * y1 = nullptr;
++    bool active;
++    if constexpr (DD && R >= 4) {
++        const int st = kg_channel_dd(a, W, x, y, GLU ? &W2 : nullptr, x1, y1);
++        if (st == 2) {
++            return;
++        }
++        active = st == 1;
++    } else {
++        active = kg_channel(a, W, x, y, GLU ? &W2 : nullptr);
++    }
+     const int nrows = a.nrows, nb = a.nb;
+     const int64_t row_stride = a.row_stride;
+     const int lane = threadIdx.x & 31;
+@@ -1100,20 +1226,27 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_iq4_xs(const k
+         }
+         return;
+     }
++    auto body = [&](auto ncv, const int hoff) {
++    constexpr int NC = decltype(ncv)::value;
++    constexpr int RP  = NC == 2 ? R/2 : R; // rows per pass: the 2-column pass runs twice on half the rows
++    constexpr int RHP = GLU ? RP/2 : RP;
+     const int sub = lane >> 3; // block within the warp step
+     const int s   = lane & 7;  // sub-block
+ 
+-    float acc[R];
++    float acc[RP], acc1[NC == 2 ? RP : 1];
+ #pragma unroll
+-    for (int r = 0; r < R; ++r) {
++    for (int r = 0; r < RP; ++r) {
+         acc[r] = 0.0f;
++        if constexpr (NC == 2) {
++            acc1[r] = 0.0f;
++        }
+     }
+     for (int ib = sub; ib < nb; ib += 4) {
+-        uint2 hd[R], q0[R], q1[R];
++        uint2 hd[RP], q0[RP], q1[RP];
+ #pragma unroll
+-        for (int r = 0; r < R; ++r) {
+-            const int row = min(row0 + kg_rsel<GLU, R>(r), nrows - 1);
+-            const uint2 * b = (const uint2 *) (kg_wsel<GLU, R>(W, W2, r) + row*row_stride + (int64_t) ib*136);
++        for (int r = 0; r < RP; ++r) {
++            const int row = min(row0 + hoff + kg_rsel<GLU, RP>(r), nrows - 1);
++            const uint2 * b = (const uint2 *) (kg_wsel<GLU, RP>(W, W2, r) + row*row_stride + (int64_t) ib*136);
+             hd[r] = __ldcg(b);
+             q0[r] = __ldg(b + 1 + 2*s);
+             q1[r] = __ldg(b + 2 + 2*s);
+@@ -1127,10 +1260,21 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_iq4_xs(const k
+             sxb += (xv[i].x + xv[i].y) + (xv[i].z + xv[i].w);
+         }
+         sxb *= 32896.0f;
++        float4 xw[NC == 2 ? 8 : 1];
++        float sxb1 = 0.0f;
++        if constexpr (NC == 2) {
++            const float4 * xp1 = (const float4 *) (x1 + ib*QK_K + 32*s);
+ #pragma unroll
+-        for (int r = 0; r < R; ++r) {
++            for (int i = 0; i < 8; ++i) {
++                xw[i] = __ldg(xp1 + i);
++                sxb1 += (xw[i].x + xw[i].y) + (xw[i].z + xw[i].w);
++            }
++            sxb1 *= 32896.0f;
++        }
++#pragma unroll
++        for (int r = 0; r < RP; ++r) {
+             const uint32_t qq[4] = {q0[r].x, q0[r].y, q1[r].x, q1[r].y};
+-            float sum = 0.0f;
++            float sum = 0.0f, sum1 = 0.0f;
+ #pragma unroll
+             for (int w = 0; w < 4; ++w) {
+                 uint32_t t0, t1;
+@@ -1140,32 +1284,67 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_iq4_xs(const k
+                 sum = fmaf(KG_B2F16(t0, 2), a.y, sum); sum = fmaf(KG_B2F16(t0, 3), c.y, sum);
+                 sum = fmaf(KG_B2F16(t1, 0), a.z, sum); sum = fmaf(KG_B2F16(t1, 1), c.z, sum);
+                 sum = fmaf(KG_B2F16(t1, 2), a.w, sum); sum = fmaf(KG_B2F16(t1, 3), c.w, sum);
++                if constexpr (NC == 2) {
++                    const float4 a1 = xw[w], c1 = xw[4 + w];
++                    sum1 = fmaf(KG_B2F16(t0, 0), a1.x, sum1); sum1 = fmaf(KG_B2F16(t0, 1), c1.x, sum1);
++                    sum1 = fmaf(KG_B2F16(t0, 2), a1.y, sum1); sum1 = fmaf(KG_B2F16(t0, 3), c1.y, sum1);
++                    sum1 = fmaf(KG_B2F16(t1, 0), a1.z, sum1); sum1 = fmaf(KG_B2F16(t1, 1), c1.z, sum1);
++                    sum1 = fmaf(KG_B2F16(t1, 2), a1.w, sum1); sum1 = fmaf(KG_B2F16(t1, 3), c1.w, sum1);
++                }
+             }
+             sum = fmaf(65536.0f, sum, -sxb);
+             // hd.x = d | scales_h << 16, hd.y = scales_l[0..3]
+             const int ls = ((hd[r].y >> (4*s)) & 0xF) | (((hd[r].x >> (16 + 2*s)) & 3) << 4);
+             const float d = __half2float(__ushort_as_half((unsigned short) (hd[r].x & 0xFFFF)));
+             acc[r] = fmaf(d * (float) (ls - 32), sum, acc[r]);
++            if constexpr (NC == 2) {
++                acc1[r] = fmaf(d * (float) (ls - 32), fmaf(65536.0f, sum1, -sxb1), acc1[r]);
++            }
+         }
+     }
+     if (GLU) {
+ #pragma unroll
+-        for (int r = 0; r < RH; ++r) {
++        for (int r = 0; r < RHP; ++r) {
+             const float u = warp_reduce_sum(acc[r]);
+-            const float g = warp_reduce_sum(acc[RH + r]);
+-            if (lane == 0 && row0 + r < nrows) {
+-                y[row0 + r] = kg_swiglu(g, u);
++            const float g = warp_reduce_sum(acc[RHP + r]);
++            if (lane == 0 && row0 + hoff + r < nrows) {
++                y[row0 + hoff + r] = kg_swiglu(g, u);
++            }
++            if constexpr (NC == 2) {
++                const float u1 = warp_reduce_sum(acc1[r]);
++                const float g1 = warp_reduce_sum(acc1[RHP + r]);
++                if (lane == 0 && row0 + hoff + r < nrows) {
++                    y1[row0 + hoff + r] = kg_swiglu(g1, u1);
++                }
+             }
+         }
+         return;
+     }
+ #pragma unroll
+-    for (int r = 0; r < R; ++r) {
++    for (int r = 0; r < RP; ++r) {
+         const float v = warp_reduce_sum(acc[r]);
+-        if (lane == 0 && row0 + r < nrows) {
+-            y[row0 + r] = v;
++        if (lane == 0 && row0 + hoff + r < nrows) {
++            y[row0 + hoff + r] = v;
++        }
++        if constexpr (NC == 2) {
++            const float v1 = warp_reduce_sum(acc1[r]);
++            if (lane == 0 && row0 + hoff + r < nrows) {
++                y1[row0 + hoff + r] = v1;
++            }
+         }
+     }
++    };
++    if constexpr (DD && R >= 4) {
++        if (x1 != nullptr) {
++            constexpr int H2 = GLU ? R/4 : R/2; // output rows of the first half
++            body(kg_nc<2>{}, 0);
++            body(kg_nc<2>{}, H2);
++        } else {
++            body(kg_nc<1>{}, 0);
++        }
++    } else {
++        body(kg_nc<1>{}, 0);
++    }
+ }
+ 
+ // rows with fewer q4_K/q5_K blocks than this use the narrow (G = 1) kernel; KG_NARROW_NB overrides (tuning)
+@@ -1189,11 +1368,19 @@ template <bool Q5, int R, int NW, int MINB>
+ static void kg_launch_q45(const kg_args & a, const int channels, cudaStream_t stream) {
+     if (a.nb < kg_narrow_nb()) {
+         const dim3 grid(((a.nrows + 4*R - 1)/(4*R) + NW - 1) / NW, channels);
+-        kepler_gemv_q45_K<Q5, R, NW, MINB, 1><<<grid, NW*32, 0, stream>>>(a);
++        if (a.dd) {
++            kepler_gemv_q45_K<Q5, R, NW, MINB, 1, false, true><<<grid, NW*32, 0, stream>>>(a);
++        } else {
++            kepler_gemv_q45_K<Q5, R, NW, MINB, 1><<<grid, NW*32, 0, stream>>>(a);
++        }
+         return;
+     }
+     const dim3 grid(((a.nrows + R - 1)/R + NW - 1) / NW, channels);
+-    kepler_gemv_q45_K<Q5, R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
++    if (a.dd) {
++        kepler_gemv_q45_K<Q5, R, NW, MINB, 4, false, true><<<grid, NW*32, 0, stream>>>(a);
++    } else {
++        kepler_gemv_q45_K<Q5, R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
++    }
+ }
+ 
+ template <bool Q5>
+@@ -1213,7 +1400,11 @@ static void kg_launch_q45_cfg(const kg_args & a, const int channels, cudaStream_
+ template <int R, int NW, int MINB>
+ static void kg_launch_q4_glu(const kg_args & a, const int channels, cudaStream_t stream) {
+     const dim3 grid(((a.nrows + R/2 - 1)/(R/2) + NW - 1) / NW, channels);
+-    kepler_gemv_q45_K<false, R, NW, MINB, 4, true><<<grid, NW*32, 0, stream>>>(a);
++    if (a.dd) {
++        kepler_gemv_q45_K<false, R, NW, MINB, 4, true, true><<<grid, NW*32, 0, stream>>>(a);
++    } else {
++        kepler_gemv_q45_K<false, R, NW, MINB, 4, true><<<grid, NW*32, 0, stream>>>(a);
++    }
+ }
+ 
+ static bool kepler_gemv_enabled() {
+@@ -2212,6 +2403,8 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         a.n_used   = (int) ids->ne[0];
+         a.ne11     = (int) src1->ne[1];
+         channels   = (int) (ids->ne[0] * src1->ne[2]);
++        static const bool dd_env = getenv("KG_MOE_DEDUP") && atoi(getenv("KG_MOE_DEDUP")) != 0;
++        a.dd = dd_env && ids->ne[1] == 2 && src1->ne[2] == 2;
+     }
+     if (src0->type == GGML_TYPE_Q8_0 && dst->op == GGML_OP_MUL_MAT && ggml_cuda_kepler_q8r_prepare(ctx.device, src0)) {
+         a.s_x_tok = (int64_t) (src1->nb[1] / sizeof(float));
+@@ -2288,7 +2481,11 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         case GGML_TYPE_IQ4_XS: { // K40c: 4-warp blocks, 4 per SMX (MoE 8 x [2048 x 768] 70.1 -> 67.3 us vs 8 warps x 2)
+             constexpr int R = 4, NW = 4, MINB = 4;
+             const dim3 grid(((a.nrows + R - 1)/R + NW - 1) / NW, channels);
+-            kepler_gemv_iq4_xs<R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
++            if (a.dd) {
++                kepler_gemv_iq4_xs<R, NW, MINB, false, true><<<grid, NW*32, 0, stream>>>(a);
++            } else {
++                kepler_gemv_iq4_xs<R, NW, MINB><<<grid, NW*32, 0, stream>>>(a);
++            }
+         } break;
+         case GGML_TYPE_Q8_0: {
+             // R rows (chunks) per warp: fewer for small matrices, so that ~2 waves of warps still fill the SMs
+@@ -2522,6 +2719,8 @@ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tenso
+         a.n_used   = (int) ids->ne[0];
+         a.ne11     = (int) src1->ne[1];
+         channels   = (int) (ids->ne[0] * src1->ne[2]);
++        static const bool dd_env = getenv("KG_MOE_DEDUP") && atoi(getenv("KG_MOE_DEDUP")) != 0;
++        a.dd = dd_env && ids->ne[1] == 2 && src1->ne[2] == 2;
+     }
+     if (src0->type == GGML_TYPE_Q8_0 && up->op == GGML_OP_MUL_MAT) {
+         const bool r_up = ggml_cuda_kepler_q8r_prepare(ctx.device, src0);
+@@ -2544,7 +2743,11 @@ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tenso
+         case GGML_TYPE_IQ4_XS: { // 2 up + 2 gate rows per warp: the register footprint of the R = 4 kernel
+             constexpr int R = 4, NW = 4, MINB = 4; // K40c, Qwen4 MoE gate/up: 72.0 -> 68.5 us vs 8 warps x 2
+             const dim3 grid(((a.nrows + R/2 - 1)/(R/2) + NW - 1) / NW, channels);
+-            kepler_gemv_iq4_xs<R, NW, MINB, true><<<grid, NW*32, 0, stream>>>(a);
++            if (a.dd) {
++                kepler_gemv_iq4_xs<R, NW, MINB, true, true><<<grid, NW*32, 0, stream>>>(a);
++            } else {
++                kepler_gemv_iq4_xs<R, NW, MINB, true><<<grid, NW*32, 0, stream>>>(a);
++            }
+         } break;
+         case GGML_TYPE_Q4_K: {
+             switch (kg_q45_cfg(ggml_cuda_info().devices[ctx.device].cc)) {
