@@ -483,4 +483,24 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   GGML_ASSERT(concat_axis != src_ss[0].axis)`: the -inf padding is concatenated along the split vocab axis). Not fixed:
   in layer mode it cost ~5 points of EN acceptance and broke RU, ceiling ~2 %.
 
+- **Patch 0039: q8r launch config by shape for 3-4 columns.** Forward pass of 1/2/3/4 tokens (tensor 50/50,
+  llama-bench pp1..4) was 27.6 / 31.4 / **46.2 / 63.7** ms: the 3rd token cost 4x the 2nd. kprof3 diff 2 vs 3 tokens:
+  dense q8r GEMV 8.7 -> 18.5 ms per pass per card (attn_qkv_gate half 91 -> 228 us). Not the I2F: converting each
+  weight once for all columns (as the 2-column path does) changed nothing (228 -> 234 us), with old configs 4 columns got
+  worse (63.7 -> 73), reverted. Cause: every block re-reads x for all columns (NC x 8 KB at K = 2048); with 2-row blocks
+  that is ~6x the weight bytes at NC = 3, L2-bound. Per shape and config (us, K40m / K40c, NC = 3):
+
+  | rows (K) | 2-row blk | 4-row blk | 8-row blk |
+  |---|---|---|---|
+  | 6144 (2048) | 235 / 242 | 175 / 172 | **146 / 109** |
+  | 4096 | 159 / 165 | 120 / 119 | **108 / 86** |
+  | 2048 | 80 / 85 | **63** / 64 | 64 / **56** |
+  | 260 (8192, hc_down) | 54 / 55 | **45 / 47** | 55 / 57 |
+  | 32 | **11 / 16** | 13 / 17 | 19 / 24 |
+
+  Default for NC > 2 now: >= 1024 rows 8-row blocks, >= 128 rows 4-row, else 2-row. **Passes 3 / 4 tokens 46.2 -> 42.7,
+  63.7 -> 55.8 ms**, 1-2 tokens unchanged. MTP n-max 2: 34.7 -> 36.8 t/s (acceptance 61 %), still below n-max 1 (46.4):
+  a step costs ~60 ms (verify 42.7 + two chained draft decodes ~15 ms with graph rebuilds + host) for 2.2 tokens.
+  n-max 2 would need verify ~35 ms AND draft ~9 ms. Helps multi-slot decoding (2-4 requests in parallel) as is.
+
 **Fastest config now: `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
