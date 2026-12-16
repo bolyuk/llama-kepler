@@ -1,0 +1,270 @@
+From fe415a72c0dd938d55b194c7b578d09a39e85ff3 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 16 Dec 2026 21:56:29 +0100
+Subject: [PATCH] kepler: fold moe_weighted_reduction into the shared-expert
+ gate kernel
+
+At the MoE weighted-reduction node, defer the launch when the shared-expert
+gate chain (MUL_MAT 1-row -> SIGMOID -> MUL -> ADD) that consumes the MoE
+output follows within 64 nodes; launch one kernel there that does the
+expert sum and the gated shexp add. Same summation order as the separate
+kernels, so output is bit-identical. Alloc deps keep the expert outputs
+alive until the ADD. KG_MOE_TAIL=0 disables it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fusion.cu | 210 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 210 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index b6e6b54..ad5917f 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2010,6 +2010,107 @@ static __global__ void k_shexp_gate(const float * __restrict__ w, const float *
+     }
+ }
+ 
++// MoE tail (Qwen3Next / Qwen4): out = sum_e (experts[e] * scale[e]) * weights[e] + shexp * sigmoid(w . x), per token.
++// moe_weighted_reduction and k_shexp_gate in one launch; the graph optimizer moves the reduction nodes right before the
++// gate chain (KG_MOE_TAIL=0 disables). n/256 blocks per token, each recomputes the 256-thread gate dot exactly like
++// k_shexp_gate and sums the experts in the order of moe_weighted_reduction, so the result is bit-identical.
++static __global__ void k_moe_shexp_tail(const float * __restrict__ experts, const float * __restrict__ escale,
++        const float * __restrict__ weights, const int ne, const float * __restrict__ w, const float * __restrict__ x,
++        const float * __restrict__ shexp, float * dst, const int n, const int64_t sx, const int64_t ss, const int64_t sd) {
++    const int64_t t   = blockIdx.y;
++    const int     col = blockIdx.x*blockDim.x + threadIdx.x;
++    x += t*sx; shexp += t*ss; dst += t*sd;
++    const uint64_t r0 = (uint64_t) t*ne;
++    float sum = 0.0f, sv = 0.0f;
++    if (col < n) {
++        sv = shexp[col];
++        const float s0 = escale != nullptr ? escale[r0] : 1.0f;
++        sum = (experts[r0*n + col] * s0) * weights[r0];
++        for (int e = 1; e < ne; ++e) {
++            const uint64_t r  = r0 + e;
++            const float    sc = escale != nullptr ? escale[r] : 1.0f;
++            sum += (experts[r*n + col] * sc) * weights[r];
++        }
++    }
++    float s = 0.0f;
++    for (int i = threadIdx.x; i < n; i += blockDim.x) {
++        s = fmaf(w[i], x[i], s);
++    }
++    __shared__ float red[32];
++    s = warp_reduce_sum(s);
++    if ((threadIdx.x & 31) == 0) {
++        red[threadIdx.x / 32] = s;
++    }
++    __syncthreads();
++    if (threadIdx.x < 32) {
++        s = threadIdx.x < blockDim.x / 32 ? red[threadIdx.x] : 0.0f;
++        s = warp_reduce_sum(s);
++        if (threadIdx.x == 0) {
++            red[0] = s;
++        }
++    }
++    __syncthreads();
++    const float g = 1.0f / (1.0f + expf(-red[0]));
++    if (col < n) {
++        dst[col] = sum + sv * g;
++    }
++}
++
++struct ggml_cuda_shexp_gate_match {
++    const ggml_tensor * w = nullptr, * x = nullptr, * shexp = nullptr, * moe = nullptr;
++    ggml_tensor * add = nullptr;
++    int idx_add = -1;
++};
++
++// MUL_MAT(w one F32 row, x) -> SIGMOID -> MUL(shexp) -> ADD(moe) starting at node i (views skipped); shapes only,
++// aliasing is checked by the callers
++static bool ggml_cuda_match_shexp_gate(const ggml_cgraph * cgraph, int i, ggml_cuda_shexp_gate_match & m) {
++    const ggml_op ops[4] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
++    int idxs[4];
++    int j = i;
++    for (int k = 0; k < 4; ++k, ++j) {
++        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
++            ++j;
++        }
++        if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != ops[k]) {
++            return false;
++        }
++        idxs[k] = j;
++    }
++    const ggml_tensor * mm  = cgraph->nodes[idxs[0]];
++    const ggml_tensor * sig = cgraph->nodes[idxs[1]];
++    const ggml_tensor * mul = cgraph->nodes[idxs[2]];
++    ggml_tensor *       add = cgraph->nodes[idxs[3]];
++    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != mm || ggml_get_src_scale(mm, 0) != nullptr) {
++        return false;
++    }
++    const ggml_tensor * shexp = mul->src[1] == sig ? mul->src[0] : mul->src[0] == sig ? mul->src[1] : nullptr;
++    const ggml_tensor * moe   = add->src[1] == mul ? add->src[0] : add->src[0] == mul ? add->src[1] : nullptr;
++    if (shexp == nullptr || moe == nullptr) {
++        return false;
++    }
++    const ggml_tensor * w = mm->src[0];
++    const ggml_tensor * x = mm->src[1];
++    const int64_t n = w->ne[0], nt = x->ne[1];
++    if (w->type != GGML_TYPE_F32 || ggml_nelements(w) != n || !ggml_is_contiguous(w) || n > INT_MAX ||
++            mm->ne[0] != 1 || mm->ne[1] != nt || sig->type != GGML_TYPE_F32) {
++        return false;
++    }
++    for (const ggml_tensor * t : { x, shexp, moe, (const ggml_tensor *) add }) {
++        if (t->type != GGML_TYPE_F32 || t->ne[0] != n || t->ne[1] != nt || t->ne[2] != 1 || t->ne[3] != 1 ||
++                t->nb[0] != sizeof(float)) {
++            return false;
++        }
++    }
++    m.w = w; m.x = x; m.shexp = shexp; m.moe = moe; m.add = add; m.idx_add = idxs[3];
++    return true;
++}
++
++static bool ggml_cuda_moe_tail_enabled() {
++    static const bool enabled = !getenv("KG_MOE_TAIL") || atoi(getenv("KG_MOE_TAIL")) != 0;
++    return enabled;
++}
++
+ // Kepler q8_0 GEMV + SCALE + SILU of a leading view of the scaled result (Qwen4 hc_*_down_inject: the first rows go
+ // through silu into hc_up, the last ones are read later): one launch instead of three
+ static int ggml_cuda_try_fuse_kepler_mm_scale_silu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+@@ -2063,6 +2164,99 @@ static int ggml_cuda_try_fuse_kepler_mm_scale_silu(ggml_backend_cuda_context * c
+     return idxs[2] - i;
+ }
+ 
++// moe_weighted_reduction at node i whose only consumer is the ADD of a later shared-expert gate chain in the same graph:
++// returns the chain (sg) or false. Nothing between may read the reduction result, which is never written when fused.
++static bool ggml_cuda_find_moe_shexp_tail(const ggml_cgraph * cgraph, int i, const ggml_cuda_moe_weighted_reduction_match & match,
++        ggml_cuda_shexp_gate_match & sg, const bool check_overlap) {
++    if (!ggml_cuda_moe_tail_enabled() || match.experts->type != GGML_TYPE_F32 || match.dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    int found = -1;
++    for (int j = i + match.node_count; j < cgraph->n_nodes; ++j) {
++        const ggml_tensor * nj = cgraph->nodes[j];
++        if (found < 0) {
++            if (nj->op == GGML_OP_MUL_MAT_ID) {
++                return false;
++            }
++            if (nj->op == GGML_OP_MUL_MAT && ggml_cuda_match_shexp_gate(cgraph, j, sg) && sg.moe == match.dst) {
++                found = j;
++                continue;
++            }
++        }
++        if (nj == sg.add && found >= 0) {
++            continue;
++        }
++        for (int k = 0; k < GGML_MAX_SRC; ++k) {
++            if (nj->src[k] && (nj->src[k] == match.dst || nj->src[k]->view_src == match.dst)) {
++                return false;
++            }
++        }
++        if (found < 0 && j > i + match.node_count + 64) {
++            return false;
++        }
++    }
++    if (found < 0) {
++        return false;
++    }
++    const int64_t n = sg.w->ne[0], nt = sg.x->ne[1];
++    if (match.experts->ne[0] != n || match.experts->ne[2]*match.experts->ne[3] != nt) {
++        return false;
++    }
++    // (not before allocation: the graph-optimize pass has no buffers yet)
++    for (const ggml_tensor * t : { sg.x, sg.shexp, sg.w, match.experts, match.weights, match.expert_scale }) {
++        if (check_overlap && t != nullptr && ggml_cuda_tensors_overlap(t, sg.add)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++struct ggml_cuda_moe_tail_pending {
++    ggml_cuda_moe_weighted_reduction_match match;
++    ggml_cuda_shexp_gate_match sg;
++    bool active = false;
++};
++static ggml_cuda_moe_tail_pending g_moe_tail_pending[GGML_CUDA_MAX_DEVICES];
++
++// at the reduction: defer it when the gate chain follows in this graph (it is launched there, fused)
++static int ggml_cuda_try_defer_moe_reduction(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
++        const ggml_cuda_moe_weighted_reduction_match & match) {
++    if (!cuda_ctx->stream_context().concurrent_events.empty()) {
++        return 0;
++    }
++    ggml_cuda_shexp_gate_match sg;
++    if (!ggml_cuda_find_moe_shexp_tail(cgraph, i, match, sg, true)) {
++        return 0;
++    }
++    auto & pd = g_moe_tail_pending[cuda_ctx->device];
++    GGML_ASSERT(!pd.active);
++    pd.match = match; pd.sg = sg; pd.active = true;
++    return match.node_count - 1;
++}
++
++// at the gate chain: launch the deferred reduction fused with the gate
++static int ggml_cuda_try_launch_moe_tail(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    auto & pd = g_moe_tail_pending[cuda_ctx->device];
++    if (!pd.active) {
++        return 0;
++    }
++    ggml_cuda_shexp_gate_match sg;
++    if (!ggml_cuda_match_shexp_gate(cgraph, i, sg) || sg.add != pd.sg.add) {
++        return 0; // another MUL_MAT between the reduction and its gate chain (the shared-expert GEMVs)
++    }
++    pd.active = false;
++    const auto & match = pd.match;
++    const int64_t n = sg.w->ne[0], nt = sg.x->ne[1];
++    const dim3 grid((unsigned) ((n + 255) / 256), (unsigned) nt);
++    k_moe_shexp_tail<<<grid, 256, 0, cuda_ctx->stream()>>>((const float *) match.experts->data,
++        match.expert_scale ? (const float *) match.expert_scale->data : nullptr, (const float *) match.weights->data,
++        (int) match.experts->ne[1], (const float *) sg.w->data, (const float *) sg.x->data, (const float *) sg.shexp->data,
++        (float *) sg.add->data, (int) n, sg.x->nb[1] / sizeof(float), sg.shexp->nb[1] / sizeof(float),
++        sg.add->nb[1] / sizeof(float));
++    CUDA_CHECK(cudaGetLastError());
++    return sg.idx_add - i;
++}
++
+ static int ggml_cuda_try_fuse_shexp_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     static const bool enabled = !getenv("GGML_CUDA_FUSE_SHEXP_GATE") || atoi(getenv("GGML_CUDA_FUSE_SHEXP_GATE")) != 0;
+     if (!enabled || !cuda_ctx->stream_context().concurrent_events.empty()) {
+@@ -2383,6 +2577,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     }
+ 
+     if (node->op == GGML_OP_MUL_MAT && !scaled_mm) {
++        if (int n = ggml_cuda_try_launch_moe_tail(cuda_ctx, cgraph, i)) {
++            return n;
++        }
+         if (int n = ggml_cuda_try_fuse_shexp_gate(cuda_ctx, cgraph, i)) {
+             return n;
+         }
+@@ -2396,6 +2593,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+             const int output_idx = i + match.node_count - 1;
+             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
++                if (int n = ggml_cuda_try_defer_moe_reduction(cuda_ctx, cgraph, i, match)) {
++                    return n;
++                }
+                 ggml_cuda_op_moe_weighted_reduction(
+                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
+                 return match.node_count - 1;
+@@ -2984,6 +3184,16 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
+             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
++            {
++                ggml_cuda_shexp_gate_match sg;
++                if (ggml_cuda_find_moe_shexp_tail(cgraph, i, match, sg, false)) {
++                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), sg.add);
++                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), sg.add);
++                    if (match.expert_scale != nullptr) {
++                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.expert_scale), sg.add);
++                    }
++                }
++            }
+             if (match.expert_scale != nullptr) {
+                 params->add_alloc_dep(
+                     params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
+-- 
+2.34.1
+

@@ -676,4 +676,16 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   register allocation, load batching) of one kernel by hand; given +-3 % from ctrl bits and a memory-bound decode, the
   expected gain is below the PLAN's +2-4 %. Kept as tooling, not pursued further now.
 
-**Fastest config now (2026-12-16): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0043), K40m CPU x16 + K40c CPU x4: CLI MTP 49.3-49.5 t/s, llama-bench tg 43.65, pp512 249 (0044).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
+### Patch 0045: MoE tail folded into the shared-expert gate kernel (2026-12-16)
+- What: `moe_weighted_reduction` (sum of 8 scaled expert rows) used to run as its own kernel, then the shexp gate
+  (1-row GEMV -> sigmoid -> mul -> add) as `k_shexp_gate`. Now the reduction node is deferred at eval time and
+  `k_moe_shexp_tail` does both at the gate MUL_MAT. Same summation order -> bit-identical output.
+- First try reordered the graph (moved the reduction next to the gate): broke the meta backend's delayed-AllReduce
+  placement (it expects the moe chain right after the down GEMV; the AR landed before the tail). Reworked to no
+  reordering: defer at eval, extra alloc deps (`add_alloc_dep(experts|weights|scale, add)`) keep the inputs alive.
+  `graph_optimize` runs before allocation, so the overlap check there must not touch buffers (segfault otherwise).
+- kprof3: 22120 -> 21400 launches per 18 tokens = -40 kernels per token per device.
+- A/B (`KG_MOE_TAIL=0/1`, alternating, 2x each): MTP 49.51 -> 49.71 t/s (output byte-identical, accept 82.27 % both),
+  llama-bench tg128 43.64 -> 44.00 (+0.8 %), pp512 252.7 -> 250.8 (within the +-4 noise).
+
+**Fastest config now (2026-12-16, 0045): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0045), K40m CPU x16 + K40c CPU x4: CLI MTP 49.7 t/s, llama-bench tg 44.0, pp512 ~251 (0045).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**

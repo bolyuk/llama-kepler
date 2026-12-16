@@ -50,8 +50,8 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
 - [-] **Verify-pass expert dedup** (negative, -3 %: x traffic of the 2-column body, RESULTS) (RESEARCH A; measured: 2 tokens use 11.7-13.0 unique experts of 16, RESULTS):
       MoE GEMV channel per unique expert with a per-token column mask, x of both tokens in registers. Gate: microbench
       on real id traces vs the current per-(token, slot) channels; est. +1.5-2.5 % MTP, helps n-max 2 more.
-- [ ] MoE tail before the AR: moe_weighted_reduction + shexp gate + add in one kernel (seppia folds this plus the
-      post-AR part into hc_post_combine). -40 kernels/token, +1-2 %.
+- [x] MoE tail before the AR: moe_weighted_reduction + shexp gate + add in one kernel (seppia folds this plus the
+      post-AR part into hc_post_combine). -40 kernels/token, +1-2 %. Done: patch 0045, tg +0.8 %, MTP +0.4 %.
 - [ ] PLE rows gathered in-kernel from mapped pinned host memory (UVA) instead of the CPU get_rows split.
       Measure the cost of the CPU split first.
 - Wide-draft speculative (DFlash2 / ngram-mod; no DSpark exists for Qwen4) is blocked by the verify cost on Kepler
