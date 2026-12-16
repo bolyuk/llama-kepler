@@ -576,4 +576,16 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - So a channel per unique expert with both token columns (one unpack, two FMAs) saves ~20 % of the expert decode work
   in every verify pass; the q6_K/q8r 2-column kernels show the unpack is the Kepler cost. Next: PLAN item.
 
+### 0043 MoE GEMV up to 256 tokens (`KG_ID_GEMV_MAX`, default 256; was a fixed 8)
+- Found via the prefix-cache check (RESEARCH E): the server reuses a 5.8k-token prefix across turns under tensor + MTP
+  (cache_n 5820, only ~40 new tokens processed), but those 40 tokens took 2.0 s. llama-bench: pp8 76 t/s, pp16 27,
+  pp40 44, pp128 99, pp512 195 -> ~0.55 s fixed per ubatch once a batch has > 8 tokens.
+- kprof3 pp16: `kepler_mmid_gemm` 3.4-3.7 ms per call on the K40m (1.2-1.5 ms on the K40c), ~410 ms per ubatch;
+  the K40c waits in the AllReduce. Each used expert (~100 of 256 at 16 tokens) is dequantised into a 64-column tile
+  that holds 1-2 tokens. The decode GEMV (channel per token and slot) streams the same experts ~10x cheaper there.
+- pp (t/s) threshold 8 -> 256: pp16 27 -> 70, pp40 45 -> 111, pp64 67 -> 140, pp128 98 -> 157, pp256 140 -> 184,
+  pp512 196 -> 193 (mmid kept above 256). PPL -c 256 x4 chunks: 4.606 (mmid) vs 4.574 (GEMV), within +/-0.68.
+- Side finding: the K40c reports compute capability **3.7** (GK210: 2x registers, 112 KB smem per SM), the K40m 3.5 -
+  the likely cause of the 1.2-2.5x per-kernel gap between the cards on register/smem-heavy kernels.
+
 **Fastest config now (2026-12-16): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0042): server 47-49.6 t/s, llama-bench tg 41.8.** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**

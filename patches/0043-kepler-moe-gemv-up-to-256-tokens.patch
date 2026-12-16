@@ -1,0 +1,31 @@
+From efd62b50b620912b3c49b8f08eafdc6113d36832 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 16 Dec 2026 18:34:03 +0100
+Subject: [PATCH] kepler: MoE GEMV up to 256 tokens (KG_ID_GEMV_MAX), mmid only
+ above
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 0e80315..7e38a7f 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -1904,7 +1904,11 @@ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor
+     if (is_id) {
+         const ggml_tensor * ids = dst->src[2];
+         // decode-sized batches only (one token, or a few for speculative verification); src0: [K, N, n_expert]
+-        if (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || src1->ne[2] > 8 || src1->ne[3] != 1 ||
++        // up to KG_ID_GEMV_MAX tokens (default 256): the channel-per-(token, slot) GEMV beats kepler_mmid_gemm up to
++        // ~256 tokens (each used expert is a 64-column tile there, mostly empty at small batches; Qwen4 35B-A3B tensor
++        // split pp16 27 -> 70, pp40 45 -> 111, pp128 98 -> 157, pp256 140 -> 184 t/s, pp512 equal)
++        static const int64_t id_max = getenv("KG_ID_GEMV_MAX") ? atoi(getenv("KG_ID_GEMV_MAX")) : 256;
++        if (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || src1->ne[2] > id_max || src1->ne[3] != 1 ||
+                 src0->ne[3] != 1 || dst->nb[0] != sizeof(float) || dst->ne[1] != ids->ne[0] || dst->ne[2] != src1->ne[2]) {
+             return false;
+         }
+-- 
+2.34.1
+
