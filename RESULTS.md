@@ -548,7 +548,7 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   Server (srvtest): EN 44.9-47.1, RU 46.8-47.8, code 48.5-49.7 t/s (before EN 44.9-46.6, RU 45.7-46.5, code 47.6-48.7).
 - Side finding: the verify pass lm_head with 2 columns (q6_K_st2) costs 2.8 ms on the K40m and 1.95 ms on the K40c.
 
-### 0042 gated ssm_norm folded into the GDN kernel ( disables)
+### 0042 gated ssm_norm folded into the GDN kernel (`KG_GDN_TAIL=0` disables)
 - Decode graph after each GDN: RMS_NORM -> MUL(ssm_norm) and SIGMOID(z) -> MUL, two kernels per linear-attention layer
   (rms_norm+mul, unary_mul fused upstream). The GDN grid is 16 heads x 8 CTAs (16 columns each), so the norm over a
   head row needs all 8: each CTA bumps a per-head counter after its stores (threadfence), the last one norms the
@@ -561,11 +561,11 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - AllReduce, re-read before this: arbench says the flag round trip is 7.7 us and the rest of ~28 us is the K40c reading
   over its x4 PCH link; no software lever left before the slot move (RESEARCH.md C for after it).
 
-### Max context (server, tensor 50/50, MTP n-max 1, f16 KV, c=  OK tg 34.4 mem: 12158 MiB 12158 MiB )
-- : loads, first request dies with CUBLAS_STATUS_ALLOC_FAILED. : loads (12166 of 12206 MiB per card),
-  short request fine, a 40k-token prompt OOMs in prefill. **: 40323-token prompt OK** (12153 MiB per card),
+### Max context (server, tensor 50/50, MTP n-max 1, f16 KV, `bench/ctxtry.sh`)
+- `-c 65536`: loads, first request dies with CUBLAS_STATUS_ALLOC_FAILED. `-c 57344`: loads (12166 of 12206 MiB per card),
+  short request fine, a 40k-token prompt OOMs in prefill. **`-c 49152`: 40323-token prompt OK** (12153 MiB per card),
   pp 134.6 t/s at that length (~5 min to the first token), tg 39.8 t/s at 40k depth, answer correct.
--  (the owner server) keeps ~0.5 GB per card free.  is not implemented for tensor split,
-  so there is no automatic fit: an oversized -c fails at runtime, not at load.
+- `-c 32768` (the owner server) keeps ~0.5 GB per card free. `llama_params_fit` is not implemented for tensor split,
+  so there is no automatic fit: an oversized `-c` fails at runtime, not at load.
 
-**Fastest config now (2026-12-16): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0041): server 47-49.6 t/s.** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
+**Fastest config now (2026-12-16): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0042): server 47-49.6 t/s, llama-bench tg 41.8.** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
