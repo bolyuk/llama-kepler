@@ -42,6 +42,7 @@ big GEMVs ~11, mirrored small ops ~5, per-kernel overhead ~2.8 (overlaps), AllRe
   one perplexity run to close it.
 
 ### C. AllReduce without reading over PCIe - est. +4-5 %, overlaps with the slot move
+- **Done 2026-12-16: negative** (no IO-memory registration of GPU BARs on driver 470; CPU relay 17.8 vs 16.3 us, RESULTS.md).
 - RESULTS (arbench): flags only 7.7 us, 2048 floats 21.3 us -> most of an AR is the peer GPU *reading* host memory
   (non-posted PCIe reads, latency-bound; more blocks / wider vectors did not help). Writes are posted and cheap.
 - After the Stage 1 slot move (both cards on CPU root ports): check `nvidia-smi topo -p2p r` / `cudaDeviceCanAccessPeer`.

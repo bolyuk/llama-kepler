@@ -633,4 +633,21 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - llama-bench tensor 50/50, alternating x2: tg128 43.65 / 43.63 (11.8) vs **43.12 / 43.14 (10.2, -1.2 %)**, pp512 253.4 / 252.6
   vs 251.7 / 250.5 (noise). The "CUDA 11 is slower on Kepler" reports do not hold for these kernels; 11.8 stays.
 
+### Negative: AllReduce without PCIe reads (RESEARCH C; `bench/regtest.cu`, `bench/arrelay.cu`)
+- After layout 2, `arbench`: 2048 floats **18.3 us** (21.3 before), flags only 6.0 us (7.7). The K40c's reads no longer cross
+  the DMI; the rest is still its x4 link.
+- GDRCopy 2.7 (built in `/opt/llm/gdrcopy`, `gdrdrv` loaded by hand with insmod, unloaded after) works with driver 470 on
+  both K40s: CPU writes into GPU memory through BAR1 at 4.7 GB/s, reads ~100 MB/s.
+- GPU -> peer GPU writes around the P2P whitelist (map the peer's BAR1, `cudaHostRegister(..., IoMemory)`, let kernels store
+  into it): refused. As a user "operation not permitted", as root "invalid argument", for the gdrdrv mapping and for the
+  sysfs `resource1` / `resource1_wc` mappings of either GPU. Driver 470 does not register NVIDIA BARs as IO memory, so
+  there is no P2P path without a patched driver.
+- CPU relay (GPU writes partial + flag to pinned host memory, one spinning host thread copies it with WC stores into the
+  peer's memory via gdrdrv, the peer polls local memory), same in-kernel loop for both schemes, us per AR:
+  n=0 3.09 -> 2.18, 512 7.17 -> 5.82, **2048 16.25 -> 17.79**, 4096 28.31 -> 26.51. At our size the relay loses: the same
+  8 KB still cross the K40c's x4 link (now as CPU writes), and one thread serialises both directions. Two relay threads
+  might win a few us, but the Celeron G1610 has 2 cores and no HT, so there is no core to spin on in production. Dropped.
+- Side number: the in-kernel loop is ~2 us per AR cheaper than arbench's graph of AR kernels (16.25 vs 18.3) -> the
+  kernel boundary around each AR is worth ~0.15 ms/token; that is the persistent-segment-kernel idea (PLAN Stage 4).
+
 **Fastest config now (2026-12-16): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0043), K40m CPU x16 + K40c CPU x4: CLI MTP 49.3-49.5 t/s, llama-bench tg 43.65, pp512 249 (0044).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
