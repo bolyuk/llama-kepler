@@ -34,13 +34,15 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
 - [ ] Prefill: server `-ub 1024/2048` (grouped MoE GEMM amortizes better; +20-25 % pp on the 8-layer slice), VRAM check.
 
 ## Stage 2b - ideas from seppia (single-model Qwen4-35B-A3B engine for sm_86+; BUSL-1.1: ideas only, no code)
-- [ ] GDN decode tail: the prologue (q/k norm, gates, beta) and conv+state are already fused upstream (fresh kprof:
+- [x] **GDN decode tail** (patch 0042: +1.0 % plain, +0.3 % MTP): the prologue (q/k norm, gates, beta) and conv+state are already fused upstream (fresh kprof:
       ssm_conv_state, gdn<prologue>, rms_norm+mul, unary_gated per layer). Left: fold rms_norm + sigmoid(z) gate into
       the GDN kernel (per-head counter, last block normalizes). -60 kernels/token, ~+1-1.5 %.
 - [x] **Sketch lm_head for the MTP draft** (patch 0041, +2 %) (exact variant ruled out, RESULTS): 1-bit sign sketch of the mean-centred
       lm_head rows (31 MB per card instead of 208 MB q6_K), top-16..64 rows by sketch score, exact q6_K rescore of
       those. Draft argmax was inside the sketch top-16 for 48/48 real inputs; a miss only costs acceptance. popc is
       native on sm_35. ~-1 ms per MTP round per card, ~+2-3 %. Replaces the KG_MTP_VOCAB idea.
+- Next, from RESEARCH.md section 4 (measurements with existing tools first): verify-pass expert union (A),
+  SER threshold KLD (B), pp512 kernel profile (D), two-turn server prefix-cache check (E), opthr LOP variant (J).
 - [ ] MoE tail before the AR: moe_weighted_reduction + shexp gate + add in one kernel (seppia folds this plus the
       post-AR part into hc_post_combine). -40 kernels/token, +1-2 %.
 - [ ] PLE rows gathered in-kernel from mapped pinned host memory (UVA) instead of the CPU get_rows split.

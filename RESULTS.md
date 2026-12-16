@@ -548,4 +548,17 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   Server (srvtest): EN 44.9-47.1, RU 46.8-47.8, code 48.5-49.7 t/s (before EN 44.9-46.6, RU 45.7-46.5, code 47.6-48.7).
 - Side finding: the verify pass lm_head with 2 columns (q6_K_st2) costs 2.8 ms on the K40m and 1.95 ms on the K40c.
 
+### 0042 gated ssm_norm folded into the GDN kernel ( disables)
+- Decode graph after each GDN: RMS_NORM -> MUL(ssm_norm) and SIGMOID(z) -> MUL, two kernels per linear-attention layer
+  (rms_norm+mul, unary_mul fused upstream). The GDN grid is 16 heads x 8 CTAs (16 columns each), so the norm over a
+  head row needs all 8: each CTA bumps a per-head counter after its stores (threadfence), the last one norms the
+  head rows (one warp per token, float4 per lane, same sum order as rms_norm) and resets the counter. Only on the
+  prologue path (decode / verify, S_v 128). -60 kernels per token.
+- The allocator puts the MUL output in place on the GDN output, so an exact in-place alias is allowed (each row is read
+  and written by the same lanes); the z views stay outside the fused group (their source is not in it).
+- llama-bench tg128 tensor 50/50: 41.27 / 41.47 -> 41.71 / 41.83 t/s (+1.0 %). CLI MTP: 47.82-47.95 -> 47.90-48.10
+  (+0.3 %, verify passes are 2 tokens, the tail CTA is serial). Output byte-identical (MTP run, 258 tokens).
+- AllReduce, re-read before this: arbench says the flag round trip is 7.7 us and the rest of ~28 us is the K40c reading
+  over its x4 PCH link; no software lever left before the slot move (RESEARCH.md C for after it).
+
 **Fastest config now (2026-12-16): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0041): server 47-49.6 t/s.** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
