@@ -1,0 +1,351 @@
+From 188e4bc470f765c5ee4c0b9c41a46cad170a4050 Mon Sep 17 00:00:00 2001
+From: Gemini <gemini@bolyuk.org>
+Date: Thu, 17 Dec 2026 21:13:15 +0100
+Subject: [PATCH] cuda (kepler): fused F16 MoE router + late-softmax top-8
+ (KG_ROUTER_F16)
+
+---
+ ggml/src/ggml-cuda/fusion.cu       |  36 ++++
+ ggml/src/ggml-cuda/ggml-cuda.cu    |   1 +
+ ggml/src/ggml-cuda/kepler-gemv.cu  | 255 +++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/kepler-gemv.cuh |   5 +
+ 4 files changed, 297 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index f07e9b6..58d4521 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2721,6 +2721,42 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         }
+     }
+ 
++    // Kepler: fused F16 MoE router MUL_MAT [2048 x 256] + softmax + top-8 + renorm in one launch
++    if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes &&
++            cgraph->nodes[i + 1]->op == GGML_OP_SOFT_MAX && cgraph->nodes[i + 1]->src[0] == node &&
++            node->src[0]->type == GGML_TYPE_F32 && node->src[0]->ne[0] == 2048 && node->src[0]->ne[1] == 256 &&
++            node->src[1]->type == GGML_TYPE_F32 && node->src[1]->ne[1] >= 1 && node->src[1]->ne[1] <= 4) {
++        ggml_cuda_topk_moe_args args;
++        if (ggml_cuda_topk_moe_fusion(cgraph, i + 1, args) &&
++                args.softmax && args.norm && !args.norm_bias && !args.prob_bias && !args.delayed_softmax && args.n_groups == 0) {
++            std::vector<ggml_op> ops;
++            ops.reserve(14);
++            ops.push_back(GGML_OP_MUL_MAT);
++            ops.push_back(GGML_OP_SOFT_MAX);
++            ops.push_back(GGML_OP_RESHAPE);
++            ops.insert(ops.end(), { GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS });
++            int out_nodes[2];
++            out_nodes[0] = i + (int) ops.size() - 2;
++            ggml_tensor * ids = cgraph->nodes[out_nodes[0]];
++            ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE });
++            const ggml_tensor * scale = nullptr;
++            if (args.scale) {
++                ops.push_back(GGML_OP_SCALE);
++                scale = cgraph->nodes[i + ops.size() - 1];
++            }
++            out_nodes[1] = i + (int) ops.size() - 1;
++            ggml_tensor * weights = cgraph->nodes[out_nodes[1]];
++            if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
++                    ggml_cuda_should_use_topk_moe(cgraph->nodes[i + 1], weights, node, ids) &&
++                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, nullptr)) {
++                const float scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
++                if (ggml_cuda_kepler_router_f16_topk8(*cuda_ctx, node->src[0], node->src[1], weights, ids, scale_val)) {
++                    return (int) ops.size() - 1;
++                }
++            }
++        }
++    }
++
+     //topk-moe
+     if (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
+             cgraph->nodes[i]->op == GGML_OP_ARGSORT) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 3c97589..e3e0b60 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1146,6 +1146,7 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     ggml_cuda_kepler_q8r_forget(ctx->dev_ptr, buffer->size);
+     ggml_cuda_kepler_sketch_forget(ctx->device, ctx->dev_ptr, buffer->size);
+     ggml_cuda_kepler_logits_forget(ctx->device, ctx->dev_ptr, buffer->size);
++    ggml_cuda_kepler_router_forget(ctx->device, ctx->dev_ptr, buffer->size);
+     delete ctx;
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 25674d4..610eeab 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -4122,3 +4122,258 @@ void ggml_cuda_kepler_mmid(ggml_backend_cuda_context & ctx, const ggml_tensor *
+ #undef KM_ARGS
+     CUDA_CHECK(cudaGetLastError());
+ }
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Fused F16 MoE router [2048 x 256] + late-softmax top-8 (NC = 1..4) on Kepler (KG_ROUTER_F16, default on).
++// Caches an F16 copy of each F32 router weight matrix on first use (1.05 MB/layer -> 42 MB/card for 40 layers, freed
++// in ggml_backend_cuda_buffer_free_buffer). Uses the exact softmax-after-top8 identity (for unbiased softmax+renorm,
++// the full-vocab denominator cancels out -> skips 248 expf calls) in parallel warps of the last-finishing CTA.
++
++static __global__ void kgr_f32_to_f16_kernel(const float4 * __restrict__ src, uint2 * __restrict__ dst, const int n4) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n4) {
++        return;
++    }
++    const float4 v = src[i];
++    dst[i] = make_uint2(
++        (uint32_t) __half_as_ushort(__float2half(v.x)) | ((uint32_t) __half_as_ushort(__float2half(v.y)) << 16),
++        (uint32_t) __half_as_ushort(__float2half(v.z)) | ((uint32_t) __half_as_ushort(__float2half(v.w)) << 16));
++}
++
++static __device__ __forceinline__ float kgr_wsum(float v) {
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++        v += __shfl_xor_sync(0xffffffff, v, o);
++    }
++    return v;
++}
++
++static __device__ __forceinline__ float kgr_h2f(uint16_t h) {
++    return __half2float(__ushort_as_half(h));
++}
++
++template <int NC, int NW, int RW>
++static __global__ void __launch_bounds__(NW * 32) kepler_router_f16_topk8_kernel(
++        const uint4 * __restrict__ W16,
++        const float4 * __restrict__ x4,
++        const int64_t sx4,
++        float * __restrict__ y_tmp,
++        float * __restrict__ wout,
++        int32_t * __restrict__ ids,
++        const float scale_val,
++        unsigned * __restrict__ cnt) {
++    constexpr int K = 2048;
++    constexpr int E = 256;
++    constexpr int TOPK = 8;
++
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int row0 = (blockIdx.x * NW + warp) * RW;
++
++    float s[NC][RW];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++#pragma unroll
++        for (int r = 0; r < RW; ++r) {
++            s[c][r] = 0.0f;
++        }
++    }
++
++    for (int i = lane; i < K / 8; i += 32) {
++        float4 x0[NC], x1[NC];
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            x0[c] = __ldg(x4 + c * sx4 + 2 * i);
++            x1[c] = __ldg(x4 + c * sx4 + 2 * i + 1);
++        }
++#pragma unroll
++        for (int r = 0; r < RW; ++r) {
++            const uint4 q = __ldg(W16 + (size_t) (row0 + r) * (K / 8) + i);
++            const float w0 = kgr_h2f((uint16_t) (q.x & 0xFFFFu));
++            const float w1 = kgr_h2f((uint16_t) (q.x >> 16));
++            const float w2 = kgr_h2f((uint16_t) (q.y & 0xFFFFu));
++            const float w3 = kgr_h2f((uint16_t) (q.y >> 16));
++            const float w4 = kgr_h2f((uint16_t) (q.z & 0xFFFFu));
++            const float w5 = kgr_h2f((uint16_t) (q.z >> 16));
++            const float w6 = kgr_h2f((uint16_t) (q.w & 0xFFFFu));
++            const float w7 = kgr_h2f((uint16_t) (q.w >> 16));
++#pragma unroll
++            for (int c = 0; c < NC; ++c) {
++                s[c][r] = fmaf(w0, x0[c].x, fmaf(w1, x0[c].y, fmaf(w2, x0[c].z, fmaf(w3, x0[c].w, s[c][r]))));
++                s[c][r] = fmaf(w4, x1[c].x, fmaf(w5, x1[c].y, fmaf(w6, x1[c].z, fmaf(w7, x1[c].w, s[c][r]))));
++            }
++        }
++    }
++
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++#pragma unroll
++        for (int r = 0; r < RW; ++r) {
++            const float v = kgr_wsum(s[c][r]);
++            if (lane == 0) {
++                y_tmp[c * E + row0 + r] = v;
++            }
++        }
++    }
++
++    __threadfence();
++    __syncthreads();
++    __shared__ bool is_last;
++    if (threadIdx.x == 0) {
++        is_last = (atomicAdd(cnt, 1u) == (unsigned) gridDim.x - 1u);
++    }
++    __syncthreads();
++    if (!is_last) {
++        return;
++    }
++    __threadfence();
++    if (threadIdx.x == 0) {
++        *cnt = 0u;
++    }
++
++    // parallel warps 0..NC-1 select top-8 directly on raw logits and apply softmax only to the 8 winners
++    if (warp < NC) {
++        const float * lg = y_tmp + warp * E;
++        float * wo = wout + warp * TOPK;
++        int32_t * id = ids + warp * E;
++        float v[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            float val = lg[lane + 32 * i];
++            v[i] = __isnanf(val) ? -FLT_MAX : val;
++        }
++        float zsel = 0.0f;
++        float zmax = 0.0f;
++        for (int k = 0; k < TOPK; ++k) {
++            float bv = v[0];
++            int   be = lane;
++#pragma unroll
++            for (int i = 1; i < 8; ++i) {
++                if (v[i] > bv) {
++                    bv = v[i];
++                    be = lane + 32 * i;
++                }
++            }
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) {
++                const float ov = __shfl_xor_sync(0xffffffff, bv, o);
++                const int   oe = __shfl_xor_sync(0xffffffff, be, o);
++                if (ov > bv || (ov == bv && oe < be)) {
++                    bv = ov;
++                    be = oe;
++                }
++            }
++            if (k == 0) {
++                zmax = bv;
++            }
++            if ((be & 31) == lane) {
++                v[be >> 5] = -INFINITY;
++            }
++            if (lane == k) {
++                zsel = bv;
++                id[k] = be;
++            }
++        }
++        const float ex = (lane < TOPK) ? expf(zsel - zmax) : 0.0f;
++        float esum = ex;
++        esum += __shfl_xor_sync(0xffffffff, esum, 4);
++        esum += __shfl_xor_sync(0xffffffff, esum, 2);
++        esum += __shfl_xor_sync(0xffffffff, esum, 1);
++        if (lane < TOPK) {
++            wo[lane] = scale_val * (ex / esum);
++        }
++    }
++}
++
++struct kgr_dev_scratch {
++    float    * y_tmp = nullptr; // 4 * 256 floats
++    unsigned * cnt   = nullptr; // 1 unsigned int (zeroed)
++};
++static std::mutex kgr_mtx;
++static std::map<std::pair<int, const void *>, uint4 *> kgr_cache;
++static kgr_dev_scratch kgr_scratch[GGML_CUDA_MAX_DEVICES];
++
++void ggml_cuda_kepler_router_forget(int device, const void * base, size_t size) {
++    std::lock_guard<std::mutex> lk(kgr_mtx);
++    const uintptr_t b = (uintptr_t) base;
++    int prev = -1;
++    for (auto it = kgr_cache.begin(); it != kgr_cache.end();) {
++        const uintptr_t p = (uintptr_t) it->first.second;
++        if (it->first.first == device && p >= b && p < b + size) {
++            if (prev < 0) {
++                CUDA_CHECK(cudaGetDevice(&prev));
++                ggml_cuda_set_device(device);
++            }
++            CUDA_CHECK(cudaFree(it->second));
++            it = kgr_cache.erase(it);
++        } else {
++            ++it;
++        }
++    }
++    if (prev >= 0) {
++        ggml_cuda_set_device(prev);
++    }
++}
++
++bool ggml_cuda_kepler_router_f16_topk8(ggml_backend_cuda_context & ctx, const ggml_tensor * W, const ggml_tensor * x,
++        ggml_tensor * weights, ggml_tensor * ids, const float scale_val) {
++    static const bool enabled = !getenv("KG_ROUTER_F16") || atoi(getenv("KG_ROUTER_F16")) != 0;
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    if (!enabled || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= 500) {
++        return false;
++    }
++    if (W->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) {
++        return false;
++    }
++    if (W->ne[0] != 2048 || W->ne[1] != 256 || W->ne[2] != 1 || W->ne[3] != 1 ||
++            x->ne[0] != 2048 || x->ne[1] < 1 || x->ne[1] > 4 || x->ne[2] != 1 || x->ne[3] != 1 ||
++            weights->ne[1] != 8 || ids->nb[1] != 256 * sizeof(int32_t) ||
++            !ggml_is_contiguous(W) || !ggml_is_contiguous(weights) ||
++            x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 ||
++            (uintptr_t) W->data % 16 != 0 || (uintptr_t) x->data % 16 != 0) {
++        return false;
++    }
++
++    uint4 * W16 = nullptr;
++    kgr_dev_scratch sc;
++    {
++        std::lock_guard<std::mutex> lk(kgr_mtx);
++        sc = kgr_scratch[ctx.device];
++        auto it = kgr_cache.find({ctx.device, W->data});
++        if (sc.y_tmp == nullptr || it == kgr_cache.end()) {
++            ggml_cuda_set_device(ctx.device);
++            cudaStream_t st = cudaStreamPerThread;
++            if (sc.y_tmp == nullptr) {
++                CUDA_CHECK(cudaMalloc(&sc.y_tmp, 4 * 256 * sizeof(float)));
++                CUDA_CHECK(cudaMalloc(&sc.cnt, sizeof(unsigned)));
++                CUDA_CHECK(cudaMemsetAsync(sc.cnt, 0, sizeof(unsigned), st));
++                kgr_scratch[ctx.device] = sc;
++            }
++            if (it == kgr_cache.end()) {
++                constexpr int n4 = (256 * 2048) / 4;
++                CUDA_CHECK(cudaMalloc(&W16, (size_t) 256 * 2048 * sizeof(uint16_t)));
++                kgr_f32_to_f16_kernel<<<(n4 + 255) / 256, 256, 0, st>>>((const float4 *) W->data, (uint2 *) W16, n4);
++                CUDA_CHECK(cudaGetLastError());
++                kgr_cache[{ctx.device, W->data}] = W16;
++            } else {
++                W16 = it->second;
++            }
++            CUDA_CHECK(cudaStreamSynchronize(st));
++        } else {
++            W16 = it->second;
++        }
++    }
++
++    const int nc = (int) x->ne[1];
++    const int64_t sx4 = (int64_t) (x->nb[1] / sizeof(float4));
++    cudaStream_t stream = ctx.stream();
++    switch (nc) {
++        case 1: kepler_router_f16_topk8_kernel<1, 8, 1><<<32, 256, 0, stream>>>(W16, (const float4 *) x->data, sx4, sc.y_tmp, (float *) weights->data, (int32_t *) ids->data, scale_val, sc.cnt); break;
++        case 2: kepler_router_f16_topk8_kernel<2, 8, 1><<<32, 256, 0, stream>>>(W16, (const float4 *) x->data, sx4, sc.y_tmp, (float *) weights->data, (int32_t *) ids->data, scale_val, sc.cnt); break;
++        case 3: kepler_router_f16_topk8_kernel<3, 8, 1><<<32, 256, 0, stream>>>(W16, (const float4 *) x->data, sx4, sc.y_tmp, (float *) weights->data, (int32_t *) ids->data, scale_val, sc.cnt); break;
++        case 4: kepler_router_f16_topk8_kernel<4, 4, 2><<<32, 128, 0, stream>>>(W16, (const float4 *) x->data, sx4, sc.y_tmp, (float *) weights->data, (int32_t *) ids->data, scale_val, sc.cnt); break;
++        default: return false;
++    }
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cuh b/ggml/src/ggml-cuda/kepler-gemv.cuh
+index 6794242..e1fbb33 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cuh
++++ b/ggml/src/ggml-cuda/kepler-gemv.cuh
+@@ -72,3 +72,8 @@ kg_moe_tail_req & ggml_cuda_kepler_moe_tail_req(int device);
+ // q8r hc_up MUL_MAT fused with the gated DSV4_HC_PRE reading it; false = not handled, nothing launched
+ bool ggml_cuda_kepler_q8r_hc_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+         const ggml_tensor * xn, ggml_tensor * dst, float scale);
++
++// Fused F16 MoE router [2048 x 256] + late-softmax top-8 (NC = 1..4) on Kepler (KG_ROUTER_F16, default on)
++bool ggml_cuda_kepler_router_f16_topk8(ggml_backend_cuda_context & ctx, const ggml_tensor * W, const ggml_tensor * x,
++        ggml_tensor * weights, ggml_tensor * ids, float scale_val);
++void ggml_cuda_kepler_router_forget(int device, const void * base, size_t size);
+-- 
+2.34.1
+

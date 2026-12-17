@@ -1061,4 +1061,26 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   - `K40c` (us): `NC=1` 24.62 -> **17.67**, `NC=2` 26.32 -> **21.33**, `NC=3` 32.15 -> **24.22**, `NC=4` 37.08 -> **29.50**.
 - Rank-counting top-8 refuted on Kepler; `topk8_warp_late` with parallel warps per token wins cleanly at all `NC=1..4`.
 
-**Fastest config now (2026-12-17, patches up to 0060):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **CLI MTP 53.71 t/s** (6-prompt raw mean; byte-identical p2 **58.29**, peak **58.42 t/s**, p5 **56.23**), **llama-server MTP 54.94 t/s** (warm 3x3 mean, 53.3-57.4, peak `tg_3s` **60.86 t/s**), **llama-server plain 46.37 t/s**, `pp2/pp3/pp4` 29.6 / 37.8 / 45.6 ms, llama-bench tg128 @ d0 44.0-44.8, @ d8192 42.85, pp512 ~250. Earlier: 0058 server MTP 54.43; 0056 CLI MTP 52.02; 0046 CLI MTP 50.0-50.1; 0034-0037 MTP 46.0-46.6; layer split started at 35.1.
+### Patch 0061: fused F16 MoE router + late-softmax top-8 (`KG_ROUTER_F16`, 2026-12-17)
+- Integrated `bench/router_f16.cu` into `fusion.cu` (`ggml_cuda_try_fuse_moe_router_topk`) + `kepler-gemv.{cuh,cu}` +
+  `ggml-cuda.cu` (`buffer_free_buffer` cleanup hook). Default ON (`KG_ROUTER_F16=0` disables).
+- Converts each mirrored `ffn_gate_inp` `[2048 x 256]` F32 weight (2.10 MB/layer = 84 MB/tok) lazily once to F16
+  (1.05 MB/layer = 42 MB/card) and fuses `MUL_MAT + SOFT_MAX + TOP_K + GET_ROWS + SUM_ROWS + DIV + SCALE` into 1
+  kernel (`kepler_router_f16_topk8_kernel<NC,NW,RW>`, `NC=1..4`) using the exact softmax-after-top8 identity (for
+  unbiased `SOFTMAX + RENORM`, the full-vocab denominator cancels out -> skips 248 `expf` calls per token).
+- Spill check (`cuobjdump --dump-resource-usage`): all 4 kernels `NC=1..4` **`STACK:0 LOCAL:0`** (`REG:46/60/75/76`).
+- Quality / KLD (`llama-perplexity -f README.md -c 128 --chunks 2 -ub 1` and `-ub 2`, `KG_ROUTER_F16=1` vs `0` base):
+  - `ub=1`: `Mean PPL(Q) = 1.621030` vs `base 1.625512`, `Cor = 99.77 %`, `Mean ln(PPL(Q)/PPL(base)) = -0.002761`, **`Same top-1 = 100.000 ± 0.000 %`**.
+  - `ub=2`: identical (`Mean PPL(Q) = 1.621030`, `Cor = 99.77 %`, **`Same top-1 = 100.000 ± 0.000 %`**).
+- End-to-end A/B (`KG_ROUTER_F16=0` vs `1`, tensor 50/50, `KG_XR=0`):
+  - **`llama-server` MTP `n-max 1` (`srvhash.sh` 3x3 warm r2+r3 mean):** `54.94 ->` **`56.82 t/s` (`+3.42 %`)**!
+    Per-prompt warm r2/r3: p1 `55.50 / 56.00`, p2 `55.73 / 55.62`, p3 **`58.99 / 59.07 t/s`**!
+  - **`llama-bench` (2 alternating rounds):**
+    - `tg128`: `43.98 ->` **`44.92 t/s` (`+2.14 %`)**
+    - `pp2`: `67.15 -> 67.32 t/s`
+    - `pp3`: `79.93 ->` **`81.72 t/s` (`+2.24 %`, `37.53 -> 36.71 ms`)**
+    - `pp4`: `85.94 ->` **`93.31 t/s` (`+8.58 %`, `46.54 -> 42.87 ms`)**
+  - **CLI MTP `p1`:** `52.47 ->` **`55.77 t/s`** (`-1.10 ms/step`).
+- Open follow-up: fold 257th `shexp` gate row into the same fused router kernel to unblock `0047` MoE-tail epilogue for MTP.
+
+**Fastest config now (2026-12-17, patches up to 0061):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **`llama-server` MTP 56.82 t/s** (warm 3x3 mean, `55.5-59.1`, **+3.42 %** over 0060; peak `tg_3s` > 61), **CLI MTP `p1` 55.77 t/s** (0057 6-prompt raw mean 53.71, peak 58.42), **llama-server plain 46.37 t/s** (0060), `llama-bench tg128 @ d0` **44.92**, `pp2/pp3/pp4` 29.7 / **36.7** / **42.9** ms, `@ d8192` 42.85, pp512 ~250. Earlier: 0060 server MTP 54.94; 0058 server MTP 54.43; 0056 CLI MTP 52.02; 0046 CLI MTP 50.0-50.1; 0034-0037 MTP 46.0-46.6; layer split started at 35.1.

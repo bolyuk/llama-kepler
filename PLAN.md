@@ -4,13 +4,13 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-17, patches up to 0060)
+## Status (2026-12-17, patches up to 0061)
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
   original MTP head (the unsloth Dec-7 head does not help n-max 1). K40m CPU x16, K40c CPU 00:06.0 x4, Celeron G1610.
-- llama-bench tg128 44.0-44.8 (d0, 0059 fixes 0058 regression), 42.85 (d8192, 0048-0050); pp512 ~245-250; pp2/pp3/pp4 29.6 / 37.8 / 45.6 ms (0057).
+- llama-bench tg128 **44.92** (d0, 0061 +2.14 %), 42.85 (d8192, 0048-0050); pp512 ~245-250; pp2/pp3/pp4 29.6 / **36.7** / **42.9** ms (0061: `pp3` 81.72, `pp4` **93.31 t/s** [+8.58 %]).
   `llama-server` plain decode warm mean **46.37 t/s** (0060).
-  CLI MTP **53.71** raw 6-prompt mean after 0057 (+2.31 % step-time reduction; byte-identical p2 56.85->58.29, p5 54.98->56.23; peak **58.42 t/s**).
-  llama-server MTP (`srvhash` 3x3 warm r2+r3 mean after 0059-0060): **54.94 t/s** (`53.3-57.4`, +0.94 % over 0058 with identical draft/accept; peak `tg_3s` **60.86 t/s**);
+  CLI MTP **53.71** raw 6-prompt mean after 0057 (peak **58.42 t/s**); `p1` 52.47 -> **55.77 t/s** after 0061 (-1.10 ms/step).
+  llama-server MTP (`srvhash` 3x3 warm r2+r3 mean after 0061): **56.82 t/s** (`55.5-59.1`, **+3.42 %** over 0060, `Same top-1 = 100.000 %` on `ub=1,2`);
   variable-length `p_min`-gated n-max 2 recovered from 19.55 -> **45.55 t/s** (2.33x, 0058+0059).
 - Stock unsloth UD-IQ4_XS for comparison: tg 27.5 (its IQ4_XS gate/up miss our Kepler GEMV paths).
 
@@ -57,16 +57,16 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        softmax in `ex2.approx`, sigmoid gate fused into the split merge, iterates selected blocks + tail directly (no
        row list). basalt (MIT) `qsa_dec_attn_body_chunk.inc`: 64 selected rows per CTA, all GQA heads' partial sums
        reduce-scattered in one shuffle tree; `qsa_dec_fused_body.inc`: norm + partial M-RoPE + KV append in one kernel.
-6. [ ] **Fused F16 router + late-softmax top-8 + 257th shexp gate row** (merges items 6 & 10; `bench/router_f16.cu`
-       measured on K40m / K40c, all `STACK:0 LOCAL:0`, `ids=OK`, `max_w_err=2.9e-5`):
-       - `F_f16(8,1) fused warp` (1 launch, skips 248 `expf` via exact softmax-after-top8 identity, includes 257th shexp
-         gate row): **NC=1 28.21 -> 17.47 us K40m** (-10.74 us x 40 = -0.43 ms/tok), **NC=2 28.71 -> 21.31 us**,
-         **NC=3 33.11 -> 24.13 us**, **NC=4 38.39 -> 29.53 us**.
-       - Rank-counting top-8 refuted on Kepler (`20.56` vs `17.47 us` NC=1, `34.41` vs `21.31 us` NC=2): `topk8_warp_late`
-         with parallel warps per token beats it cleanly.
-       - Also explore **Split-Router hidden behind `shexp`** (128/128 rows, publish 64B + flag -> run `shexp_gate_up` ->
-         1-warp merge 8+8) if it saves another ~4-5 us/layer cleanly.
-       - Unblocks 0047 MoE-tail epilogue for MTP (-0.4 ms/tok). Needs KLD check for F32->F16 router weights.
+6. [x] (0061: **DONE** for fused F16 router + late-softmax top-8 [`KG_ROUTER_F16=1`, default ON, `0` disables]: caches
+       42 MB/card F16 copy of `ffn_gate_inp` [freed in `buffer_free_buffer`], fuses GEMV + exact softmax-after-top8
+       selection skipping 248 `expf`s into 1 launch for `NC=1..4`, all 4 kernels `STACK:0 LOCAL:0`. KLD clean:
+       `Mean PPL 1.6210 vs 1.6255`, `Cor 99.77 %`, **`Same top-1 = 100.000 %`** on both `ub=1` and `ub=2`.
+       End-to-end: `llama-server` MTP warm mean `54.94 ->` **`56.82 t/s` (+3.42 %, p3 `59.07`)**; `llama-bench` `tg128`
+       `43.98 ->` **`44.92` (+2.14 %)**, `pp3` `79.93 ->` **`81.72` (+2.24 %)**, `pp4` `85.94 ->` **`93.31` (+8.58 %)**;
+       CLI MTP `p1` `52.47 ->` **`55.77 t/s`** [-1.10 ms/step].
+       **Follow-up left open:** fold 257th `shexp` gate row to unblock 0047 MoE-tail epilogue for MTP [-0.4 ms/tok], and
+       optionally test Split-Router [128/128 rows] hidden behind `shexp_gate_up`.)
+       **Fused F16 router + late-softmax top-8**.
 7. [ ] **L2 prefetch during the AR spin**: issue `prefetch.global.L2` for the next big MUL_MAT's first ~1 MB while
        the fused AR kernel waits (~10 us per AR), large weights only (not hc_*, router, narrow q8r).
 8. [x] (2026-12-17, **REFUTED / CLOSED** — `KG_MTP_DEV` tested `CUDA1` K40c and `CUDA0` K40m vs `Meta` 2-card;
@@ -86,7 +86,7 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        (b) **DONE (0056)**: `kepler_gemv_q6_K_kq<NC,RPW,RB,MINB>` splits K=2048 across 4 warps (20 regs/col for x):
        lm_head NC=2 2868/1915 -> 1880/1859 us (K40m/K40c), NC=3 3602/2479 -> 2502/2446 us; CLI MTP 50.65 -> 52.02 t/s.
        Expert dedup across 3 tokens: only via staging active x columns in smem, <= ~1 ms, later.
-10. [~] **Merged into item 6** (`bench/router_f16.cu` verified in-VRAM F16 conversion of `ffn_gate_inp`, 84 -> 42 MB/token mirrored).
+10. [x] **Done via 0061 (item 6)** (`ffn_gate_inp` F32 -> F16 cached in VRAM, 84 -> 42 MB/token mirrored).
 11. [ ] **Shape autotuner**: every real GEMV shape x config per device (sm_35 vs sm_37) at load, cached to a file;
        replaces hand-written row-count heuristics (configs differ up to 2.2x). Fold in the per-device mmid threshold:
        `kepler_mmid_gemm` is 2.5x slower on the K40m than on the K40c in prefill - GEMV for all batch sizes on the K40m.
@@ -158,12 +158,15 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
          2nd indexer/top-k and load K/V once across verify queries (KLD gate).
        - **GDN state in FP16** (accumulate in FP32 regs, ~-0.25 ms/token, KLD test on long prompts).
        - **Hybrid unpack pipe balancing** (`PRMT` + `I2F` + normalized `tex1Dfetch<float4>` in `bench/moeprod.cu`).
-       - **BC4 (Signed RGTC1) hardware TMU 4-bit expert decompression** (`TLD4`, 0 integer unpack ops; run CPU KLD
-         simulation first before any CUDA kernel).
+       - **BC4 (Signed RGTC1) hardware TMU 4-bit expert decompression** (`TLD4`, 16 TMU/SMX -> ~105 GB/s peak / 80-95 real,
+         `cudaTextureType2DLayered` with `layer=expert_id` avoids 65536-row limit, 2 rows packed in Y for `RPW=2`, 0 ALU
+         unpack; 3-bit linear interpolation over 16 weights is ~3.5-bit SNR -> run CPU KLD simulation first, drop if KLD > 0.02).
        - **OS/driver/HW (owner-only, not touched without explicit OK):** `/proc/cmdline` currently lacks `mitigations=off`
-         (easy free Ivy Bridge host win); check `lspci -vv` MPS/MRRS/ASPM as root; both K40s verified at full `875/3004 MHz`
-         under load (not stuck at 745 MHz); driver 470 P2P patch after Xeon E3-1220 v2 swap (`AR 18 -> 4-6 us`);
-         VBIOS OC (respecting K40m `cc 3.5` vs K40c `cc 3.7`).
+         (easy free Ivy Bridge host win); after Xeon E3-1220 v2 swap check `lspci -vv` `LnkSta` (Gen3 8GT/s), `DevCtl`
+         MPS=256B (C206 BIOS often sets 128B), `LnkCtl` ASPM=off; both K40s verified at full `875/3004 MHz` under load;
+         driver 470.256.02 P2P (`CNS` is `clInitPcie`/`chipsetInfos[]` whitelist in `nv-kernel.o_binary` — LGA1155 PEG
+         ports `00:01.0`/`00:06.0` have no HW ACS so P2P posted writes work safely with `intel_iommu=off`, avoid P2P
+         non-posted reads; `AR 18 -> 4-6 us`); VBIOS OC (respecting K40m `cc 3.5` vs K40c `cc 3.7`).
 - Research list (RESEARCH.md section 4, measurements with existing tools): SER threshold KLD (B), pp512 kernel profile
   (D), two-turn server prefix-cache check (E), opthr LOP variant (J).
 - Wide-draft speculative (DFlash2 / ngram-mod) is blocked by the verify cost on Kepler (4 tokens = 2x one). Measured:
@@ -184,6 +187,7 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 
 
 ## Done / closed (details in RESULTS.md)
+- 2026-12-17: **0061** fused F16 MoE router `[2048 x 256]` + late-softmax top-8 (`KG_ROUTER_F16=1`, default ON; 42 MB/card F16 cache, all 4 kernels `NC=1..4` `STACK:0 LOCAL:0`, KLD `Same top-1 = 100.000 %` on `ub=1,2`): `llama-server` MTP warm mean `54.94 ->` **`56.82 t/s` (+3.42 %, p3 `59.07`)**; `llama-bench` `tg128` `43.98 ->` **`44.92` (+2.14 %)**, `pp3` **`81.72` (+2.24 %)**, `pp4` **`93.31` (+8.58 %)**; CLI MTP `p1` `52.47 ->` **`55.77 t/s`**.
 - 2026-12-17: **0060** deferred AllReduce `ld.cv` acquire (drops 3rd system fence) + 4 flags + opt-in `KG_AR_FMT=1/2` (LL-64 negative on K40c x4; FP16/BF16 half-wire +0.3-0.5 % end-to-end so default exact F32): `llama-server` MTP warm mean 54.43 -> **54.94 t/s (+0.94 %)**, plain server **46.37 t/s**; all 9 `kg_ar_*` kernels `STACK:0 LOCAL:0`.
 - 2026-12-17: **0059** `0058` follow-up (`n_stc_slots = 2` on private compute buffers + `seen_multi_tok` guard): restores `llama-bench tg128` (`42.78 -> 44.02 t/s` vs `43.95` with `gc=0`) while keeping variable-length MTP 2.33x speedup (`45.55 t/s`, byte-identical).
 - 2026-12-17: **0058** per-`n_tokens` decode graph cache (`llama_context` + `ggml-backend-meta`): fixes variable draft-length collapse (`p1 n-max 2 p_min=0.70` 19.55 -> **45.57 t/s**, 2.33x, byte-identical); `llama-server` MTP n-max 1 warm mean 52.92 -> **54.43 t/s (+2.85 %)**, peak `tg_3s` **60.86 t/s**.
@@ -226,9 +230,13 @@ Gains are in t/s (24 -> 18.5 ms = +30 % t/s, -23 % latency) and overlap (launch 
 q8r and experts share the GEMV budget): they do not add up.
 
 ## Stage 3 - approach change: formats
-- [ ] Dense q8_0 -> own linear 6-bit format (4 weights in 3 bytes, one fp16 scale per group, no K-quant scale
-      hierarchy), repacked at load or offline. -0.47 GB/token, ~+3-4 %, +0.45 GB VRAM per card for context.
-      Gate: KLD vs q8_0 (expect ~0.001-0.003) and microbench >= +10 % over q8r on attn_qkv_gate.
+- [ ] Dense `q8_0 ->` own linear 6-bit format (`q6r`, **split `ql` 4-bit `LDG.128` + `qh` 2-bit pre-shifted in bits `[4..5]` `LDG.64`**,
+      NOT 4-weights-in-3-bytes which crosses 32-bit word boundaries and pays `SHR+AND` per weight): symmetric `[-32..31]`
+      with one `fp16` scale per 32/64/128 weights (6.5 / 6.25 / 6.12 bpw), unpack via `LOP.AND 0x0F0F0F0F` + `LOP.OR` +
+      `4x PRMT` (`0.5 + u/128`, offset folded via `sum(x)` -> ~2 int ops/weight, **zero `I2F`**!). Can be **quantized
+      directly from `q8_0` on-the-fly at load time** (no BF16 needed: `q8_0` variance is 1/16 of 6-bit -> only +3 % RMSE,
+      expected KLD vs `q8_0` 0.0015-0.0025). -0.47 GB/token, ~+3-4 %, +0.45 GB VRAM/card for context.
+      Gate: KLD vs q8_0 and microbench >= +10 % over q8r on `attn_qkv_gate`.
 - [ ] Experts iq4_xs -> q4_K for the 24 iq4_xs gate/up layers: q4_K GLU is 21 % faster per call (41.8 vs 52.9 us
       K40m, bench/moeprod.cu) despite +6 % bytes; ~-0.27 ms/token on the K40m (~1 %), +~190 MB VRAM per card (less
       context). Needs the BF16 source (re-quantising iq4_xs -> q4_K compounds the error), then KLD vs the current Mix.
@@ -249,11 +257,12 @@ q8r and experts share the GEMV budget): they do not add up.
       Island list (research v2, estimates to verify; total 1255 -> ~450-575 launches, -3.1..-4.0 ms d0 / -4.1..-5.0
       d8192 -> ~54-57 t/s plain):
       1. AR bridge x80: AR + hc_post + rms_norm + hc_down_inject (+scale+silu) + hc_up + hc_pre as one kernel of 30
-         CTAs x 256 threads (2 per SM = guaranteed co-resident on both cards -> global-counter barriers between phases
-         are safe without cooperative launch); producer of the AR input (wo / ssm_out / moe tail) writes the
-         staging / LL words itself; during the 10-18 us spin CTA 0 loads residual + gamma, CTAs 1..29 prefetch ~1.1 MB of
-         hc_down_inject weights into L2. -160 launches, -1.2..-1.6 ms. Note 2026-12-17: loads placed before the flag
-         publish made the fused AR kernel 0.3-0.5 % slower - publish first, then load, then wait.
+         CTAs x 256 threads (`__launch_bounds__(256, 2)`, target <= 112 regs/thread and <= 24 KB smem/block, `STACK:0`,
+         guaranteed co-resident on both cards; monotonic `work_idx` + `phase_done[]` + device-memory `g_epoch` for
+         `cudaGraphExec` safety without cooperative launch); producer of the AR input (wo / ssm_out / moe tail) writes the
+         staging / LL words itself; strict order: **publish flags -> prefetch 768-960 KB (128B L2-line stride, leaving
+         room in 1.5 MB L2 for AR staging/residual/gamma) by CTAs 1..29 -> spin/wait (`ld.global.cv` on 4 flags) by CTA 0**.
+         -160 launches, -1.2..-1.6 ms.
       2. Router x40: ffn_gate_inp (F16, queue 10) + softmax + top-8 + renorm + shexp gate row (queue 6) in one
          launch, last-CTA-done selection. -240..-280 launches, -1.1..-1.4 ms; unblocks 0047 for MTP.
       3. QSA x10: `build_qsa_sel` runs a per-kpool loop of ggml_add launches on a 512-byte vector (12-25 micro launches
