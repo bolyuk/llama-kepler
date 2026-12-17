@@ -896,22 +896,30 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   remains - next step via llama's sampled-candidates path (`llama_get_sampled_candidates_ith`, used by
   `common_sampler::set_logits`), which also suits the verify top-K (PLAN 18b).
 
-### Patch 0053: compact {id, logit} draft candidates + 18c WIP (2026-12-17)
+### Patches 0053 + 0054: compact draft candidates, top-M verify logits (2026-12-17)
 - 0053: `kgs_sparse_out` (0052) also writes the ~480 sketch candidates (2 cards x 15 SMs x 16) as a compact
   {id, logit} list into pinned memory; llama's sampled-candidates accessors return it for a one-row decode, so the
   draft sampler (top-10) no longer scans 248K logits. Full row stays valid. `KG_SKETCH_CANDS=0` turns it off.
-- Gotcha found on the way: a CUDA graph replay runs the captured kernels without the host code, so state set in
-  `kgs_run` (host) is not refreshed on replay. With a new "fresh" flag the path first worked for only 7 of 140 draft
-  steps (the ones before capture). Fix: the graph keeps the sketch record of its capture and replays it on launch
-  (`ggml_cuda_graph::kgs_rec`). After the fix 140 / 140 steps took the compact path.
-- CLI MTP, 6 prompts x 2 runs: 49.82 -> 50.04 t/s mean (+0.44 %; p1 +0.9 %, p3 +-0), output byte-identical,
-  acceptance unchanged. Expected size: ~0.18 ms of a ~36 ms cycle.
-- 18c (verify top-M, WIP, `patches/wip-18c-verify-logits-topm.diff`, not applied): kernels exact and fast in
-  `bench/ktm.cu` (see PLAN 18c). First version of the selection: bitonic sort of 1024 maxima in shared memory,
-  110 us per call - the 55 barrier stages dominate; radix select over 16 key bits with one barrier per bit: 40 us
-  (2 rows). End-to-end so far wrong: output differs (md5, acceptance 83.6 -> 80.4 %) and every top-M query returned
-  -1. One cause found and fixed (one record per device shared by the target and the draft context: the draft's read
-  replaced the target's pending rows -> now 4 records per device, LRU, evicted pending rows are copied first, llama
-  drops its own records at the next decode) - not the whole story, still being debugged.
+  CLI MTP 6 prompts x 2: 49.82 -> 50.04 t/s (+0.44 %), byte-identical, acceptance unchanged.
+- Gotcha (0053): a CUDA graph replay runs the captured kernels without the host code, so state set in `kgs_run`
+  (host) is not refreshed on replay. With a new "fresh" flag the path first worked for only 7 of 140 draft steps
+  (the ones before capture). Fix: the graph keeps the sketch record of its capture and replays it on launch
+  (`ggml_cuda_graph::kgs_rec`); then 140 / 140.
+- 0054 (verify): per-card top-M on the GPU instead of the row copy, rows fetched lazily (PLAN 18c). Kernels
+  (`bench/ktm.cu`): 0 misses in 200 random rows, 64-81 candidates for M = 64. Selection first as a bitonic sort of
+  the 1024 maxima in shared memory: 110 us per call (55 barrier stages dominate); radix select over 16 key bits,
+  one barrier per bit: 33 / 40 / 49 us for 1 / 2 / 3 rows (vs 296 / 587 / 878 us pinned copy on the K40c).
+- Two bugs on the way, both visible as different output (acceptance 83.6 -> 80.4 %) and every top-M query
+  returning -1: (1) one record per device was shared by the target and the draft context - the draft's read
+  replaced the target's pending rows (now 4 per device, LRU, evicted pending rows copied first, llama drops its
+  own at the next decode); (2) the overlap check used the span [first row, last row] of a 2D read, but the two
+  cards' slices of the same rows interleave in host memory, so card 1's read dropped card 0's pending rows, which
+  were then never copied. Fix: slice-by-slice overlap.
+- Results: CLI MTP 6 prompts x 2: 50.08 -> 50.56 t/s (+0.96 %), byte-identical; row 0 140 / 140 and row 1
+  117 / 117 verify rows took the path, 0 fetches. temp 0.8 top-k 40 and top-k 20 + penalties (prefilter_k 40 /
+  36 <= M): byte-identical, no fetch; penalties last_n 64 (prefilter_k 104 > M): fallback via lazy fetch,
+  byte-identical, but 2 % slower than plain copies (synchronous fetch) -> 64-decode backoff after a fetch.
+  llama-server 3 x 3: identical draft / accept counts, tg 48.81 -> 49.27 (+0.9 %).
+- Smaller than the estimated 2-2.5 %: the K40c copy partly overlapped with the K40m half and the CPU work already.
 
 **Fastest config now (2026-12-17, 0046 + 0048-0052: llama-bench tg128 @ d0 44.8, @ d8192 42.85; original MTP head stays): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0046), K40m CPU x16 + K40c CPU x4: CLI MTP 50.0-50.1 t/s, llama-bench tg 44.3-44.5, pp512 ~250 (0046).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
