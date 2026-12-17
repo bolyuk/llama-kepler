@@ -4,7 +4,7 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-17, patches up to 0050)
+## Status (2026-12-17, patches up to 0051)
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
   original MTP head (the unsloth Dec-7 head does not help n-max 1). K40m CPU x16, K40c CPU 00:06.0 x4, Celeron G1610.
 - llama-bench tg128 44.8 (d0), 42.85 (d8192, 0048-0050); pp512 ~245-250. CLI MTP 50.0-50.1.
@@ -27,12 +27,12 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        and K40c. Gap > ~15 % -> dependency graph LDG -> unpack -> FFMA and a hand-reordered SASS of one kernel (needs
        KeplerAs grammar for LDG.E.T/.128.T, IADD32I.CC, TEXDEPBAR or an ELF instruction reorderer); then Q4_K vs Q6_K
        load scheduling, register allocation, a GK110-specific GEMV layout. Small gap -> close with numbers.
-2. [ ] **MTP sketch scorer (0041 `kgs_score`)**: ~365 us vs ~122 us DRAM floor (31.8 MB per card). The 40 KB nibble
+2. [x] (0051: bit planes B=5, 208 vs 354 us, acceptance unchanged; cache freed in buffer_free) **MTP sketch scorer (0041 `kgs_score`)**: ~365 us vs ~122 us DRAM floor (31.8 MB per card). The 40 KB nibble
        LUT T[K/4][16] = 1 block/SM on the K40m + bank conflicts on 512 lookups per row. Quantise x into 4-5 bit planes
        (~1.25 KB smem, warp broadcast), score = sum_b 2^b * popc(w & xplane[b]) with precomputed popc(w): DRAM-bound
        ~130-160 us, ~-0.2 ms per draft on both cards (~+1 % MTP). Ranking changes -> acceptance A/B.
        Same patch: fix the `kgs_cache` leak (raw cudaMalloc ~32 MB/card, no forget hook in buffer_free_buffer, unlike q8r).
-3. [ ] **0046 follow-ups** (code review, confirmed): (a) while warp 0 spins on the PCIe flags (~10-18 us) the other
+3. [x] (0051: (c) done; (a) negative twice, (b) kept the system fence - RESULTS) **0046 follow-ups** (code review, confirmed): (a) while warp 0 spins on the PCIe flags (~10-18 us) the other
        warps of `kg_ar_hc_post_rms_norm_f32` idle - compute post/expf and load residual (32 KB) + gamma (32 KB) in the
        wait; (b) drop the third `__threadfence_system()` after the spin (allreduce.cuh:90), `ld.cg` / `__threadfence()`
        before reading the peer data is enough; (c) correctness: `graph->ar_prefix` is a bool - check the pending AR's
@@ -62,6 +62,18 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        2-row block re-reads x (NC x 8 KB) -> L2-bound; fewer blocks with more rows (`KG_Q8R_MC_CFG`). Gate for MTP
        n-max 2 (the Dec-7 head makes n-max 2/3 accept 60-64 % / 50-54 %; needs per-token verify cost down ~20 %)
        and for wide drafts (DFlash2, below).
+       Breakdown + designs (Gemini research v2, 2026-12-17; numbers to re-measure): verify(3) - verify(2) = +11.3 ms =
+       dense q8r +6.3 (NC=3 kernel: q[8][2] + xv + acc ~150-170 regs, int8->float unpacked once per column, x re-read
+       from L2 ~18 MB per attn_qkv_gate) + lm_head +1.8-2.2 (`kepler_gemv_q6_K_st2` only for ncols == 2,
+       kepler-gemv.cu:2499 - NC=3 falls back to the old q6_K mc kernel; st2 itself reported at 246 regs -> 8 warps/SM on
+       the K40m, check with cuobjdump) + experts +3.7 + rest +0.7.
+       (a) `kepler_gemv_q8r_mc`: 4 threads per q8_0 block (8 weights = one LDG.64 each), x for all NC columns in
+       registers for the whole kernel (NC=3: 24 regs), 32-64 rows per CTA in batches of 4 rows per barrier, each weight
+       unpacked once for all columns; target ~54-60 regs (32 warps/SM on the K40m), attn_qkv_gate NC=3 ~75-85 us vs
+       146 / 109 (K40m / K40c), also speeds NC=2. (b) `kepler_gemv_q6_K_st_mc<NC>`: x + sx in shared memory once per
+       CTA (NC=3 in two K halves: 18.4 KB), ~75-85 regs: lm_head NC=2 2.8 -> ~1.9 ms on the K40m (helps n-max 1 now),
+       NC=3 ~4.5 -> ~2.2 ms. Claimed together: verify(3) ~34.5-36 ms, verify(2) ~29-29.5. Expert dedup across 3 tokens:
+       only via staging active x columns in smem, <= ~1 ms, later.
 10. [ ] **Router `ffn_gate_inp` f32 -> f16** (84 -> 42 MB/token, mirrored), KLD check.
 11. [ ] **Shape autotuner**: every real GEMV shape x config per device (sm_35 vs sm_37) at load, cached to a file;
        replaces hand-written row-count heuristics (configs differ up to 2.2x). Fold in the per-device mmid threshold:
@@ -85,9 +97,17 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        MTP drafter already stops at `--spec-draft-p-min` per step (default 0 - all earlier n-max 2/3 runs were
        ungated); first measure p_min 0.6-0.9 at n-max 2/3 and p_min on the first draft at n-max 1 (skips the 2-token
        verify for unconfident drafts), then a cumulative variant if per-step looks promising.
-       **Measured 2026-12-17 (RESULTS): gated n-max 2/3 collapses to 18-25 t/s** (variable verify batch 1/2/3 ->
-       suspected graph / meta-split rebuild per shape change on the Celeron). First: GGML_CUDA_GRAPH_DEBUG run, keep
-       graphs per batch size. Economics even then: a 2nd draft costs ~11 ms verify + ~4.5 ms draft now (~55 t/s
+       **Measured 2026-12-17 (RESULTS): gated n-max 2/3 collapses to 18-25 t/s.** Cause chain (research v2, matches
+       the code): `llama_context::gf_res_prev` has 2 slots and every verify size shares slot [1]; a different
+       n_tokens fails `can_reuse` -> build_graph 3.6 ms + `ggml_backend_sched_alloc_graph` 49 ms (6741 nodes, tensor
+       mode, RESULTS 0037) -> new gf uid -> ggml-backend-meta.cpp:2216 keeps ONE uid and flips `stc_compute[0/1]`,
+       re-splitting 81 subgraphs x 2 GPUs -> new nodes[0]/uid per subgraph -> CUDA graph warm-up reset (eager 1255
+       launches, then re-instantiation). Sum ~95-105 ms per ~2 tokens = the measured 18-22 t/s.
+       Fix (prerequisite): cache per small n_tokens in both places - llama_context: `decode_cache[k]` for
+       n_tokens <= 4 && n_outputs > 0, each with its own `llm_graph_result` AND its own `ggml_backend_sched` reserved
+       for k tokens (one sched keeps only the last plan; ~10-25 MB compute buffer per card each); meta backend: a small
+       uid-keyed cache (uid, subgraphs, stc slot) with N stc_compute slots instead of one uid + 2 slots. ggml-cuda's
+       `cuda_graphs` map (key nodes[0]) then holds 81 x 3 graphs. Also removes the draft context's 1 vs 2..3 rebuilds. Economics even then: a 2nd draft costs ~11 ms verify + ~4.5 ms draft now (~55 t/s
        marginal vs ~50 average, so +1-3 % at best); it pays only after items 8 and 9 (~7-8 ms -> +10-15 %).
 17. [ ] **dense_i8: one f32 scale per row** for q8r dense weights (basalt measured int8-row vs Q8_0 on this model:
        dense KLD +0.0035, lm_head +0.0001): -6 % bytes of the q8r weights and no per-32 f16 scale convert in the inner
@@ -113,6 +133,7 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 
 
 ## Done / closed (details in RESULTS.md)
+- 2026-12-17: **0051** bit-plane MTP sketch scorer (+1 % MTP t/s), top-k k>=ncols path, deferred-AR graph checks.
 - 2026-12-17: **0050** top-k early exit when the prefix bin holds exactly k: tg d0 +1.5 %, d8192 +0.7 %.
 - 2026-12-17: **0049** FA tile ncols-8 config 32x64 K tile (sparse kernel smem 42.5 -> 17.9 KB, 2 blocks/SM on the
   K40m): tg128 @ d8192 +1.1 %. **0048** one-block radix-16 top-k: tg @ d8192 +6.6 %, server long prompts +3.3 %.
@@ -166,6 +187,21 @@ q8r and experts share the GEMV budget): they do not add up.
       of ggml is the option past ~70 t/s plain - owner's decision, not before stage 3/4 results.
 - [ ] **Main architectural lever.** Hand-fused layer glue: everything between two big GEMVs (hc_post + rms_norm + hc_pre + router + top-k +
       shexp gate) in as few kernels as possible; 1255 kernels/token x ~2.2 us + mirrored small ops ~5 ms are the target.
+      Island list (research v2, estimates to verify; total 1255 -> ~450-575 launches, -3.1..-4.0 ms d0 / -4.1..-5.0
+      d8192 -> ~54-57 t/s plain):
+      1. AR bridge x80: AR + hc_post + rms_norm + hc_down_inject (+scale+silu) + hc_up + hc_pre as one kernel of 30
+         CTAs x 256 threads (2 per SM = guaranteed co-resident on both cards -> global-counter barriers between phases
+         are safe without cooperative launch); producer of the AR input (wo / ssm_out / moe tail) writes the
+         staging / LL words itself; during the 10-18 us spin CTA 0 loads residual + gamma, CTAs 1..29 prefetch ~1.1 MB of
+         hc_down_inject weights into L2. -160 launches, -1.2..-1.6 ms. Note 2026-12-17: loads placed before the flag
+         publish made the fused AR kernel 0.3-0.5 % slower - publish first, then load, then wait.
+      2. Router x40: ffn_gate_inp (F16, queue 10) + softmax + top-8 + renorm + shexp gate row (queue 6) in one
+         launch, last-CTA-done selection. -240..-280 launches, -1.1..-1.4 ms; unblocks 0047 for MTP.
+      3. QSA x10: `build_qsa_sel` runs a per-kpool loop of ggml_add launches on a 512-byte vector (12-25 micro launches
+         per layer) -> one kernel; Q/K norm + M-RoPE + cpy_k / cpy_v + gate in one kernel (basalt qsa_dec_fused idea);
+         with queue 5. -230..-350 launches, -0.5 (d0) / -1.5 ms (d8192).
+      4. GDN wqkv_z + ssm_beta_alpha_cat (same input) in one launch; PLE glue (~23 micro launches per PLE layer) in
+         1-2 kernels. -50..-100 launches, -0.3..-0.5 ms.
       Kepler has no cooperative launch / grid barrier; safe pattern for a persistent glue kernel (basalt
       `hc_fused_kernel.cuh`, MIT, verified): one monotonic work queue in dependency order (down items, up slices,
       router rows, top-k), CTAs claim items with atomicAdd and wait only on items with lower numbers - those are

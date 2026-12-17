@@ -869,4 +869,19 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   before gating can be judged; the marginal economics of a 2nd draft only pay after queue items 8/9 anyway (2nd token ~55 t/s marginal
   now vs ~50 average).
 
-**Fastest config now (2026-12-17, 0046 + 0048-0050: llama-bench tg128 @ d0 44.8, @ d8192 42.85; original MTP head stays): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0046), K40m CPU x16 + K40c CPU x4: CLI MTP 50.0-50.1 t/s, llama-bench tg 44.3-44.5, pp512 ~250 (0046).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
+### Patch 0051 + 0046 follow-ups (2026-12-17)
+- 0051 = bit-plane scorer (above) + sketch cache free + top-k `k >= ncols` fast path (no src read, no barriers) +
+  deferred-AR graph checks: a replay with a pending AR prefix also compares the AR's buffer / element count / pipeline
+  counter (was a bool); `ggml_cuda_ar_pipeline_free` launches and waits for pending ARs first; host helpers restore
+  the current device. TOP_K 534/534 both cards, MTP output byte-identical.
+- Negative (a): loading residual + gamma (and the gate expf) of `kg_ar_hc_post_rms_norm_f32` before the flag exchange,
+  to overlap the 10-18 us spin. tg128 d0 / d8192 over 2 rounds: 44.71 / 44.73, 42.74 / 42.70 without vs 44.44 / 44.50,
+  42.64 / 42.57 with (-0.3..-0.5 %). The loads sat before the flag publish and delayed the peer (review). Variant a2
+  with publish -> loads -> wait (exchange split into `kg_ar_dt_publish` / `kg_ar_dt_wait`): tg d0 3 rounds 43.41 /
+  43.29 / 43.47 vs 43.38 / 43.82 / 43.89 - not better either. Closed: the loads are L2-cheap and the spin is the peer.
+- Neutral (b): `__threadfence()` instead of the system fence after the spin: 44.85 / 44.49, 42.82 / 42.70 vs the (a)
+  build - noise, and the PTX memory model wants a system-scope acquire for the peer's mapped host data (2-slot
+  buffer, the same address every 2nd AR). Kept the system fence; a cheaper safe variant would read the peer data
+  with `ld.global.cv` (`__ldcv`) - only together with the LL-AR rewrite (queue 4).
+
+**Fastest config now (2026-12-17, 0046 + 0048-0051: llama-bench tg128 @ d0 44.8, @ d8192 42.85; original MTP head stays): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0046), K40m CPU x16 + K40c CPU x4: CLI MTP 50.0-50.1 t/s, llama-bench tg 44.3-44.5, pp512 ~250 (0046).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
