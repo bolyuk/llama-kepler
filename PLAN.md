@@ -37,6 +37,31 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
          one kernel (needs KeplerAs grammar for LDG.E.T/.128.T, IADD32I.CC, TEXDEPBAR or an ELF instruction
          reorderer); then Q4_K vs Q6_K load scheduling, register allocation, a GK110-specific GEMV layout.
          Small gap -> close with numbers.
+- **External code review of 2768536 (Gemini, 2026-12-17), checked against the code:**
+  - [ ] 0041 `kgs_score` (MTP sketch): ~365 us vs ~122 us DRAM floor (31.8 MB per card). The 40 KB nibble LUT
+        T[K/4][16] allows 1 block/SM on the K40m and bank-conflicts on its 512 lookups per row. Idea: quantise x into
+        4-5 bit planes (~1.25 KB smem, warp broadcast, no conflicts), score = sum_b 2^b * popc(w & xplane[b]) with
+        precomputed popc(w); POPC is 32 weights per instruction -> compute ~80-95 us, DRAM-bound ~130-160 us:
+        ~-0.2 ms per draft on both cards. Accuracy: plane quantisation of x changes the sketch ranking -> acceptance A/B.
+  - [ ] 0041 bug (confirmed): `kgs_cache` cudaMallocs ~32 MB per card with no forget hook in buffer_free_buffer
+        (q8r has `ggml_cuda_kepler_q8r_forget`) -> stale entries / leak on model reload in one process (server reload).
+  - [ ] 0046: while warp 0 spins on the PCIe flags (~10-18 us), the other warps of `kg_ar_hc_post_rms_norm_f32` idle;
+        post/expf, the residual (32 KB) and gamma (32 KB) do not depend on the peer -> compute / load them in the wait.
+  - [ ] 0046 (confirmed, allreduce.cuh:90): third `__threadfence_system()` after the spin loop in all threads; nothing
+        was written to sysmem after the flag -> a `ld.cg` / `__threadfence()` before reading the peer data suffices.
+  - [ ] 0046 edge cases (confirmed): `graph->ar_prefix` is a bool - replay does not check that the pending AR is the
+        same tensor / ctr (pd.t->data, pd.a.ctr) as at capture; `ggml_cuda_ar_pipeline_free` does not clear
+        `g_ar_pending[dev]` (stale pending after a pipeline re-init).
+  - [ ] 0018: the QSA sparse FA path requires type_K == type_V == F16 (fattn-tile.cuh) -> the quantized-KV item
+        (-ctk/-ctv q8_0) loses the sparse instance; check which path runs before measuring.
+  - [ ] 0048: early exit when the chosen digit's count == remaining rank (then every key with the prefix is taken;
+        compaction must compare the masked prefix); above ~44.8k context (ncols*4 + 4096 > 48 KB smem) it falls back
+        to the 10-launch radix select silently - a two-level variant (keys in registers / global) if long context matters.
+  - [x] Repo drift: tools/gpu-watchdog.sh was the 1-GPU version (on 2 cards `cut -f2` gives 2 lines and the `-ge`
+        test errors -> no kill). The service on the rig runs /usr/local/sbin/gpu-watchdog.sh = the 2-GPU version
+        (hottest card), so the rig was protected; repo copy synced 2026-12-17.
+  - [ ] Repo drift: build.sh lacks `-DGGML_AVX=OFF` (Celeron G1610 has no AVX; the rig build itself is fine);
+        Gitea branch `master` is a stale 26-commit-behind leftover of `main` - delete only with the owner's OK.
 - **External ideas (Gemini, 2026-12-16), checked against RESULTS:**
   - [ ] Per-device `KG_ID_GEMV_MAX` / mmid config: `kepler_mmid_gemm` is 2.5x slower on the K40m (cc 3.5) than on the
         K40c (cc 3.7), the K40c waits in the AR. Try GEMV for all batch sizes on the K40m, mmid above 256 only on the
