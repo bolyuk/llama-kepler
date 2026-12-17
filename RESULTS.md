@@ -726,4 +726,31 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   compute g in the router GEMV (same x, F32 weights, 256 rows already) as a 257th row - needs a different reduction
   order, so no byte-identity, KLD check instead.
 
+### MTP head: unsloth Dec-7 head grafted in, and the stock reference (2026-12-17) - negative for n-max 1
+- What: the unsloth repo's standalone `MTP/mtp-Qwen4-35B-A3B-Q5_K.gguf` (Dec-7 "updated official MTP") has the same 30
+  `blk.40.*` tensors as our Mix (names, Q5_K/F32/BF16 types, shapes); all 30 differ byte-wise from ours (even the F32
+  norms), so our file has the earlier head. `bench/graft40.py put` overwrote them in place in a copy
+  (`Qwen4-35B-A3B-abliterated-Mix-33G-mtp1207.gguf`, `graft40.py cmp` = 0 differ). The stock UD-IQ4_XS shard 1's
+  built-in head is byte-identical to the standalone Q5_K head. unsloth's own claim (B200, 3 drafts): draft acceptance
+  0.87/0.49/0.16 -> 0.85/0.68/0.54, i.e. the gain is in drafts 2-3.
+- A/B (`llama-server`, `bench/srvtest.sh`, 3 prompts EN / RU / code x 3 rounds, 256 tokens, greedy, `KG_MTP_SKETCH=1`,
+  two passes in alternating order, pass b reproduced pass a token for token). Accepted / drafted, tg rounds 2-3:
+
+  | n-max | old head (ours) | Dec-7 head |
+  |---|---|---|
+  | 1 | 107/148, 111/143, 112/143 (72-78 %); 47.8 / 48.5 / 49.3 | 107/148, 110/144, 109/146 (72-76 %); 47.9 / 48.1 / 48.5 |
+  | 2 | 138/232, 137/235, 137/235 (58-59 %); 39.0 / 38.7 / 38.7 | 143/223, 138/232, 142/225 (59-64 %); 40.6 / 39.1 / 40.2 |
+  | 3 | 145/326, 142/334, 149/318 (43-47 %); 30.8 / 30.3 / 32.6 | 158/290, 152/304, 156/297 (50-54 %); 34.8 / 32.8 / 34.8 |
+
+- The new head helps deeper drafts (n-max 3 +13 %, n-max 2 +3-4 %), but n-max 1 - our mode, because a verify of n+1
+  tokens touches the union of their experts - gets nothing (EN equal, RU/code -1 to -3 accepted, tg -0..-1.6 %).
+  n-max 2 with the new head is still ~1.2x slower per token than n-max 1 (40 vs 48). **Default stays the original
+  head.** The grafted file is kept for the wide-verify work.
+- Stock reference, same head (`Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`, not abliterated): n-max 1 112/143,
+  104/150, 111/143 (69-78 %), n-max 2 148/212, 136/237, 142/223 (57-70 %) - same range as our Mix, so the
+  abliteration does not cost acceptance; our draft-1 acceptance on these prompts is simply ~0.75, not 0.85-0.89.
+  Speed: llama-bench tg128 **27.5** (Mix 44.5-44.7), pp512 **266** (Mix 252); server plain 27.8, MTP n-max 1 30.3-32.3.
+  Its experts are IQ4_XS (gate/up) + Q4_K (down), which miss the Kepler GEMV fast paths our Mix was requantised for;
+  pp is 5 % higher than ours (the IQ4_XS gate/up mmq path, worth a look for prefill).
+
 **Fastest config now (2026-12-16, 0046): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0046), K40m CPU x16 + K40c CPU x4: CLI MTP 50.0-50.1 t/s, llama-bench tg 44.3-44.5, pp512 ~250 (0046).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**

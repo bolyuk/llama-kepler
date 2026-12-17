@@ -50,7 +50,8 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
         trips after the fence. With 8-byte {value, token} words the peer polls the data itself (the token tells it is
         fresh): no separate flag write/fence, one round trip. Decode AR is 8 KB -> 16 KB on the wire, latency-bound
         anyway. Est. 2-4 us of ~18 us per AR x 80 = ~1 %. Fits the 0046 kernels (both use the same exchange helper).
-  - [ ] **First next session.** MTP head version (external web review): Unsloth's Qwen4 page reportedly says "Dec 8
+  - [x] (2026-12-17, negative for n-max 1: acceptance unchanged, n-max 2/3 +4/+13 % but still far below n-max 1;
+        stock base model accepts the same, so abliteration is not the cause; RESULTS "MTP head") MTP head version (external web review): Unsloth's Qwen4 page reportedly says "Dec 8
         update: new official Qwen MTP, 15-20 % faster", reference acceptance 0.89 at n-max 1 (base model), MTP head
         Q5_K ~0.59 GB for IQ4/Q4 class quants. Ours: nextn tensors Q5_K, 82 % CLI / 75-89 % server; no provenance in
         the GGUF (no date / source keys). Get the new nextn tensors (owner OK for the download), graft only
