@@ -944,4 +944,38 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   - **6-prompt mean: 50.65 -> 52.02 t/s (+2.70 %)**, all 6/6 outputs byte-identical (md5 match).
 - `llama-bench tg128` (`KG_XR=0`, 4 alternating runs): `kq0` 43.78 / 43.73 (43.76) -> `kq1` 43.92 / 43.83 (**43.88**, +0.3 %).
 
-**Fastest config now (2026-12-17, patches up to 0056):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **CLI MTP 52.02 t/s** (6-prompt mean, 46.7-56.7; peak 57.0 on code), llama-server MTP ~49.3+ (before 0056), llama-bench tg128 @ d0 44.8, @ d8192 42.85, pp512 ~250. Earlier: 0046 CLI MTP 50.0-50.1; 0034-0037 MTP 46.0-46.6; layer split started at 35.1.
+### Patch 0057: K-split q8r_t2 and narrow_t2 multi-column GEMV (2026-12-17)
+- PLAN item 9a: `kepler_gemv_q8r_t2<NW,RPW,RB,MINB,NC,PF,GLU,FUSED>` uses 2 threads per `q8_0` block (16 weights = one
+  `LDG.128` per lane), keeps `x` permanently in registers (`16*NC` floats/lane, eliminating L2 `x` re-reads), unpacks
+  each `int8 -> float` (`I2F` exact) once across all `NC` columns, and reduces via a 5-shuffle butterfly tree into
+  double-buffered shared memory. Also handles `hc_down_inject` (`FUSED=true`: `SCALE + SILU`) and `shexp` SwiGLU +
+  MoE-tail gate (`GLU=true`).
+- Hidden bottleneck found via `cuobjdump`: `kepler_gemv_q8r_narrow` (`K=256/512`) had `MINB=8` (64-reg cap) while
+  holding `float4 xv[NC][8]`, spilling **104 / 136 / 328-344 B/thread** to local memory at `NC = 2 / 3 / 4`; `q8r` GLU
+  at `NC = 4` also spilled 192 B/thread. Added `kepler_gemv_q8r_narrow_t2` (2 lanes/block, `16*NC` floats/lane, 1x I2F,
+  `STACK:0 LOCAL:0`).
+- Negative on `NC = 1`: `t2` beat `base` on standalone `attn_qkv_gate` (75.1 -> 62.5 us K40m, 70.3 -> 63.5 us K40c),
+  but end-to-end `tg128` was flat (44.14 -> 44.08 t/s, -0.14 %) so `t2` is restricted to **`NC >= 2`** (leaving `tg128`
+  untouched and byte-identical). Also negative: `PRMT` (`KG_B2F16`) gave `maxdiff = 3.77e-3` (16-bit mantissa loss) vs
+  `1.14e-5` for exact `I2F` -> kept exact `I2F`.
+- `bench/q8rmc.cu` (K40m / K40c us, all `STACK:0 LOCAL:0`):
+  - `attn_qkv_gate [6144x2048]`: NC=2 83.6 -> **73.1** K40m (kept `base` 66.2 on K40c); NC=3 137.0/96.1 -> **84.5/83.8** (1.62x/1.15x); NC=4 184.0/141.6 -> **91.9/92.4** (2.00x/1.53x)
+  - `wo [2048x4096]`: NC=2 74.6/67.0 -> **49.6/50.2** (1.50x/1.33x); NC=3 92.0/76.4 -> **60.3/60.3** (1.53x/1.27x); NC=4 125.8/108.0 -> **63.8/63.7** (1.97x/1.70x)
+  - `hc_down_inject [260x8192]`: NC=2 23.8/22.4 -> **21.7/21.6**; NC=3 36.0/36.2 -> **22.3/22.3** (1.62x); NC=4 57.9/58.3 -> **29.4/29.6** (1.97x)
+  - `shexp GLU [256x2048]`: NC=2 12.8 -> **10.8**; NC=3 17.2/16.8 -> **14.3/14.3**; NC=4 32.8/31.3 -> **15.1/15.3** (2.17x)
+  - `narrow hc_up [8192x256]`: NC=2 22.8 -> **17.3** K40m; NC=3 26.2/23.7 -> **21.0/18.2**; NC=4 49.2/69.0 -> **26.9/21.2** (1.83x/3.25x)
+- Verification: `test-backend-ops -o MUL_MAT -p type_a=q8_0` (`GGML_CUDA_KEPLER_Q8R=2`): **128/128 pass** on both CUDA0 and
+  CUDA1. KLD (`llama-perplexity -f README.md -c 128 --chunks 2 -ub 1..4` vs `KG_Q8R_T2=0`): PPL 1.6255 vs 1.6261 base
+  (ub=1..3; 1.6225 at ub=4), `Cor = 99.63%`, `Same top-1 = 98.41%` (within FP reduction-order noise floor, cf. 0029
+  `KG_Q8R_CFG=3` at 98.0%). `KG_Q8R_T2=0` disables.
+- `llama-bench` (`-sm tensor -ts 50/50 -p 1,2,3,4 -n 0 -r 10`, alternating `0/1/0/1`, `KG_XR=0`):
+  - `pp2`: 66.10 -> **67.60 t/s** (`30.26 -> 29.59 ms`, **+2.26 %**)
+  - `pp3`: 70.90 -> **79.46 t/s** (`42.31 -> 37.75 ms`, **+12.07 %, -4.56 ms**)
+  - `pp4`: 68.42 -> **87.79 t/s** (`58.46 -> 45.56 ms`, **+28.31 %, -12.90 ms**)
+- Full CLI MTP A/B (`/opt/llm/tmp/q8t2_ab.log`, `KG_Q8R_T2=0/1`, tensor 50/50, n-max 1, 6 prompts x 2 runs; deterministic
+  across r1/r2 on all 6 prompts; FP reduction-order tie flips branch on p1/p3/p4/p6):
+  - Byte-identical prompts: **p2 (Python INI)** `56.85 -> 58.29 t/s` (+2.53 %, peak **58.42 t/s**); **p5 (bash rsync)** `54.98 -> 56.23 t/s` (+2.28 %).
+  - Per-step time across all 6 prompts (acceptance-independent): `34.96 -> 34.17 ms/step` (**-0.79 ms/step, +2.31 %**).
+  - Raw 6-prompt CLI MTP mean: `52.02 -> 53.71 t/s` (+3.25 %: p1 52.58->52.56, p2 56.85->58.29, p3 46.91->51.14, p4 49.18->51.17, p5 54.98->56.23, p6 51.62->52.95).
+
+**Fastest config now (2026-12-17, patches up to 0057):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **CLI MTP 53.71 t/s** (6-prompt raw mean; byte-identical p2 **58.29**, peak **58.42 t/s**, p5 **56.23**; step time -2.31 % over 0056), `pp2/pp3/pp4` 29.6 / 37.8 / 45.6 ms, llama-bench tg128 @ d0 44.8, @ d8192 42.85, pp512 ~250. Earlier: 0056 CLI MTP 52.02; 0046 CLI MTP 50.0-50.1; 0034-0037 MTP 46.0-46.6; layer split started at 35.1.

@@ -1,0 +1,450 @@
+From 02876ced094affdb5340831b909f457429ba3405 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 17 Dec 2026 17:24:52 +0100
+Subject: [PATCH] kepler: K-split q8r_t2 and narrow_t2 multi-column GEMV
+ (NC=2..4)
+
+Add kepler_gemv_q8r_t2 (2 threads per q8_0 block = 16 weights = LDG.128,
+x permanently in registers across persistent row groups, 1x exact I2F
+unpack shared across NC columns, butterfly warp reduction, double-buffered
+smem, supporting plain/FUSED SCALE+SILU and SwiGLU + MoE-tail gate) and
+kepler_gemv_q8r_narrow_t2 (eliminates 104-344 B/thread stack spills in
+q8r_narrow at NC=2..4). Dispatched for NC=2..4 (K=256/512/2048/4096/8192
+and shexp GLU; K=2048 NC=2 on cc 3.5 only). All new kernels compile with
+STACK:0 LOCAL:0; KG_Q8R_T2=0 reverts to the previous path.
+
+Results (2x K40, tensor 50/50, Qwen4-35B-A3B):
+- llama-bench pp2/pp3/pp4: 30.26->29.59 ms (+2.3%), 42.31->37.75 ms
+  (+12.1%, -4.56 ms), 58.46->45.56 ms (+28.3%, -12.90 ms)
+- CLI MTP n-max 1 (6 prompts x 2): step time 34.96->34.17 ms (-0.79 ms,
+  +2.31%; byte-identical p2 56.85->58.29, p5 54.98->56.23; 6-prompt raw
+  mean 52.02->53.71 t/s, peak 58.42 t/s)
+- test-backend-ops Q8_0 MUL_MAT: 128/128 pass on CUDA0 and CUDA1
+- KLD vs KG_Q8R_T2=0 (ub=1..4): PPL 1.6255 vs 1.6261, same top-1 98.41%
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 367 +++++++++++++++++++++++++++++-
+ 1 file changed, 358 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 333bbb5..25674d4 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -1905,11 +1905,302 @@ bool ggml_cuda_kepler_q8r_hc_pre(ggml_backend_cuda_context & ctx, const ggml_ten
+     return true;
+ }
+ 
++// narrow rows with 2 lanes per q8_0 block (L2 = 2*L lanes per row, S = 32/L2 rows per warp step):
++// holds 16*NC floats of x per lane (half of kepler_gemv_q8r_narrow -> zero register spills up to NC = 4, vs
++// 104-344 B/thread stack spills in the 1-lane/block narrow kernel) and unpacks int8 -> float once across NC columns.
++template <int L, int NW, int RPW, int MINB, int NC>
++static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_narrow_t2(const kg_args a) {
++    constexpr int L2 = 2 * L;
++    constexpr int S  = 32 / L2;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int ll   = lane & (L2 - 1);
++    const int subw = lane / L2;
++    const int b    = ll >> 1;
++    const int hb   = ll & 1;
++    const int64_t qoff = 2*L + 32*b + 16*hb;
++
++    float4 xv[NC][4];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        const float4 * xp = (const float4 *) (a.x + c*a.s_x_tok + 32*b + 16*hb);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            xv[c][i] = __ldg(xp + i);
++        }
++    }
++
++    const int rbase = (blockIdx.x*NW + warp)*RPW*S;
++    if (rbase >= a.nrows) {
++        return; // warp-uniform
++    }
++#pragma unroll
++    for (int it = 0; it < RPW; ++it) {
++        const int row = rbase + it*S + subw;
++        if (rbase + it*S >= a.nrows) {
++            break; // warp-uniform
++        }
++        const char * rp = a.W + (int64_t) min(row, a.nrows - 1)*a.row_stride;
++        const float d = __half2float(__ldg((const half *) rp + b));
++        const uint4 q = __ldg((const uint4 *) (rp + qoff));
++        const uint32_t ws[4] = {q.x, q.y, q.z, q.w};
++        float s[NC];
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            s[c] = 0.0f;
++        }
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const float f0 = (float) (int8_t) (ws[i]      );
++            const float f1 = (float) (int8_t) (ws[i] >>  8);
++            const float f2 = (float) (int8_t) (ws[i] >> 16);
++            const float f3 = (float) (int8_t) (ws[i] >> 24);
++#pragma unroll
++            for (int c = 0; c < NC; ++c) {
++                s[c] = fmaf(f0, xv[c][i].x, s[c]);
++                s[c] = fmaf(f1, xv[c][i].y, s[c]);
++                s[c] = fmaf(f2, xv[c][i].z, s[c]);
++                s[c] = fmaf(f3, xv[c][i].w, s[c]);
++            }
++        }
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            float v = d * s[c];
++#pragma unroll
++            for (int o = 1; o < L2; o <<= 1) {
++                v += __shfl_xor_sync(0xffffffff, v, o);
++            }
++            if (ll == 0 && row < a.nrows) {
++                if (a.t_dst != nullptr) {
++                    const int64_t r0 = (int64_t) c*a.t_ne;
++                    const float   s0 = a.t_escale != nullptr ? a.t_escale[r0] : 1.0f;
++                    float sum = (a.t_experts[r0*a.nrows + row] * s0) * a.t_weights[r0];
++#pragma unroll 8
++                    for (int e = 1; e < a.t_ne; ++e) {
++                        const int64_t r  = r0 + e;
++                        const float   sc = a.t_escale != nullptr ? a.t_escale[r] : 1.0f;
++                        sum += (a.t_experts[r*a.nrows + row] * sc) * a.t_weights[r];
++                    }
++                    a.t_dst[c*a.t_sd + row] = sum + v * a.t_g[c];
++                } else {
++                    float * y = a.y + c*a.s_y_tok;
++                    if (NC == 1) {
++                        kg_store(a, y, row, v);
++                    } else {
++                        y[row] = v;
++                    }
++                }
++            }
++        }
++    }
++}
++
++template <int V> struct kg_p2 {
++    static constexpr int v = V <= 1 ? 1 : V <= 2 ? 2 : V <= 4 ? 4 : V <= 8 ? 8 : V <= 16 ? 16 : 32;
++};
++
++// K-split persistent q8r GEMV (K = 512*NW, i.e. 2 threads per q8_0 block = 16 weights = one LDG.128 per lane):
++// each lane loads its 16*NC floats of x into registers once for the entire CTA, eliminating the L2 x re-read
++// bottleneck at NC = 2..4, and unpacks each int8 weight once across all NC columns. Butterfly warp reduction
++// folds VP = pow2(RT*NC) accumulators in 5 shuffles into double-buffered smem (1 __syncthreads per RPW rows).
++// bench/q8rmc.cu on K40m / K40c (NC = 1..4): attn_qkv_gate [6144x2048] 1.20x / 1.14x / 1.62x / 2.00x on K40m,
++// wo [2048x4096] 1.05x / 1.50x / 1.53x / 1.97x, hc_down [260x8192] 1.10x / 1.61x / 1.97x, shexp GLU 1.17x-2.49x.
++template <int NW, int RPW, int RB, int MINB, int NC, bool PF, bool GLU, bool FUSED = false>
++static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2(const kg_args a) {
++    if constexpr (GLU) {
++        if (a.gd_w != nullptr && blockIdx.x == gridDim.x - 1) {
++            kg_gate_dot_block<NC>(a);
++            return;
++        }
++    }
++    constexpr int RT = GLU ? 2 * RPW : RPW;
++    constexpr int V  = RT * NC;
++    constexpr int VP = kg_p2<V>::v;
++    static_assert(RT % RB == 0 && VP <= 32, "");
++    __shared__ float red[2][NW][VP];
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const int sub = tid & 1;
++    const int b   = tid >> 1;
++    const int nb  = a.nb, nrows = a.nrows;
++    const int64_t rs   = a.row_stride;
++    const int64_t qoff = 2*nb + 32*b + 16*sub;
++
++    float4 xv[NC][4];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        const float4 * xp = (const float4 *) (a.x + c*a.s_x_tok + 32*b + 16*sub);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            xv[c][i] = __ldg(xp + i);
++        }
++    }
++
++    const int ngroups = (nrows + RPW - 1) / RPW;
++    const int ngrid   = (GLU && a.gd_w != nullptr) ? gridDim.x - 1 : gridDim.x;
++    int buf = 0;
++
++    uint4 pfq[RB];
++    half  pfd[RB];
++    auto load_rt = [&](const int row0, const int r_idx) {
++#pragma unroll
++        for (int j = 0; j < RB; ++j) {
++            const int rt = r_idx + j;
++            const char * Wp = (GLU && rt >= RPW) ? a.W2 : a.W;
++            const int rr = GLU ? (rt >= RPW ? rt - RPW : rt) : rt;
++            const char * rp = Wp + (int64_t) min(row0 + rr, nrows - 1)*rs;
++            pfd[j] = __ldg((const half *) rp + b);
++            pfq[j] = __ldg((const uint4 *) (rp + qoff));
++        }
++    };
++    if constexpr (PF) {
++        if ((int) blockIdx.x < ngroups) {
++            load_rt((int) blockIdx.x * RPW, 0);
++        }
++    }
++
++    for (int g = blockIdx.x; g < ngroups; g += ngrid) {
++        const int row0 = g * RPW;
++        float acc[VP];
++#pragma unroll
++        for (int v = 0; v < VP; ++v) {
++            acc[v] = 0.0f;
++        }
++
++#pragma unroll
++        for (int r = 0; r < RT; r += RB) {
++            uint4 q[RB];
++            float d[RB];
++            if constexpr (PF) {
++#pragma unroll
++                for (int j = 0; j < RB; ++j) {
++                    q[j] = pfq[j];
++                    d[j] = __half2float(pfd[j]);
++                }
++                if (r + RB < RT) {
++                    load_rt(row0, r + RB);
++                } else if (g + ngrid < ngroups) {
++                    load_rt((g + ngrid) * RPW, 0);
++                }
++            } else {
++#pragma unroll
++                for (int j = 0; j < RB; ++j) {
++                    const int rt = r + j;
++                    const char * Wp = (GLU && rt >= RPW) ? a.W2 : a.W;
++                    const int rr = GLU ? (rt >= RPW ? rt - RPW : rt) : rt;
++                    const char * rp = Wp + (int64_t) min(row0 + rr, nrows - 1)*rs;
++                    d[j] = __half2float(__ldg((const half *) rp + b));
++                    q[j] = __ldg((const uint4 *) (rp + qoff));
++                }
++            }
++#pragma unroll
++            for (int j = 0; j < RB; ++j) {
++                const uint32_t ws[4] = {q[j].x, q[j].y, q[j].z, q[j].w};
++                float s[NC];
++#pragma unroll
++                for (int c = 0; c < NC; ++c) {
++                    s[c] = 0.0f;
++                }
++#pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    const float f0 = (float) (int8_t) (ws[i]      );
++                    const float f1 = (float) (int8_t) (ws[i] >>  8);
++                    const float f2 = (float) (int8_t) (ws[i] >> 16);
++                    const float f3 = (float) (int8_t) (ws[i] >> 24);
++#pragma unroll
++                    for (int c = 0; c < NC; ++c) {
++                        s[c] = fmaf(f0, xv[c][i].x, s[c]);
++                        s[c] = fmaf(f1, xv[c][i].y, s[c]);
++                        s[c] = fmaf(f2, xv[c][i].z, s[c]);
++                        s[c] = fmaf(f3, xv[c][i].w, s[c]);
++                    }
++                }
++#pragma unroll
++                for (int c = 0; c < NC; ++c) {
++                    acc[(r + j)*NC + c] = d[j] * s[c];
++                }
++            }
++        }
++
++        int len = VP;
++#pragma unroll
++        for (int o = 16; o >= 1; o >>= 1) {
++            if (len > 1) {
++                const bool up = lane & o;
++                const int h = len >> 1;
++#pragma unroll
++                for (int i = 0; i < 16; ++i) {
++                    if (i < h) {
++                        const float send = up ? acc[i] : acc[i + h];
++                        const float keep = up ? acc[i + h] : acc[i];
++                        acc[i] = keep + __shfl_xor_sync(0xffffffff, send, o, 32);
++                    }
++                }
++                len = h;
++            } else {
++                acc[0] += __shfl_xor_sync(0xffffffff, acc[0], o, 32);
++            }
++        }
++        constexpr int SP = 32 / VP;
++        if (lane % SP == 0) {
++            red[buf][warp][lane / SP] = acc[0];
++        }
++        __syncthreads();
++        if (tid < RPW*NC) {
++            const int rr = tid / NC, cc = tid % NC;
++            if (row0 + rr < nrows) {
++                float u = 0.0f, gv = 0.0f;
++#pragma unroll
++                for (int w = 0; w < NW; ++w) {
++                    u += red[buf][w][tid];
++                    if constexpr (GLU) {
++                        gv += red[buf][w][RPW*NC + tid];
++                    }
++                }
++                float * y = a.y + cc*a.s_y_tok;
++                if constexpr (GLU) {
++                    y[row0 + rr] = kg_swiglu(gv, u);
++                } else if constexpr (FUSED) {
++                    kg_store(a, y, row0 + rr, u, cc);
++                } else {
++                    y[row0 + rr] = u;
++                }
++            }
++        }
++        buf ^= 1;
++    }
++}
++
++static bool kg_q8r_t2_enabled() {
++    static const bool en = !getenv("KG_Q8R_T2") || atoi(getenv("KG_Q8R_T2")) != 0;
++    return en;
++}
++
++template <int NW, int RPW, int RB, int MINB, int NC, bool PF, bool GLU, bool FUSED = false>
++static void kg_launch_q8r_t2_cfg(const kg_args & a, const int nsm, cudaStream_t stream) {
++    const int ng = (a.nrows + RPW - 1) / RPW;
++    const int grid = std::min(ng, nsm * MINB) + (GLU && a.gd_w != nullptr ? 1 : 0);
++    kepler_gemv_q8r_t2<NW, RPW, RB, MINB, NC, PF, GLU, FUSED><<<grid, NW*32, 0, stream>>>(a);
++}
++
+ // launch configs from bench/q8r.cu (us, K40c / K40m): [2048 x 12288] NW2 RB4 109 / NW1 RB4 125, [4096 x 2048] NW2 RB4 44 /
+ // NW2 RB2 47, [8192 x 260] NW2 RB2 17 / 17, [2048 x 512] NW2 RB2 8.8 / 8.8, [256 x 8192] narrow NW4 RPW1 14.5 / 15.7
+ template <int NC>
+-static void kg_launch_q8r_nc(const kg_args & a, const int cc, cudaStream_t stream) {
++static void kg_launch_q8r_nc(const kg_args & a, const int cc, const int nsm, cudaStream_t stream) {
+     if (a.nb == 8 || a.nb == 16) {
++        if constexpr (NC >= 2) {
++            if (kg_q8r_t2_enabled()) {
++                constexpr int NW = 4;
++                constexpr int RPW  = NC == 2 ? 2 : 4;
++                constexpr int MINB = NC == 2 ? 6 : 4;
++                const int rows_per_block = NW*RPW*(32 / (2*a.nb));
++                const dim3 grid((a.nrows + rows_per_block - 1) / rows_per_block);
++                if (a.nb == 8) {
++                    kepler_gemv_q8r_narrow_t2<8,  NW, RPW, MINB, NC><<<grid, NW*32, 0, stream>>>(a);
++                } else {
++                    kepler_gemv_q8r_narrow_t2<16, NW, RPW, MINB, NC><<<grid, NW*32, 0, stream>>>(a);
++                }
++                return;
++            }
++        }
+         constexpr int NW = 4, RPW = 1, MINB = 8;
+         const int rows_per_block = NW*RPW*(32/a.nb);
+         const dim3 grid((a.nrows + rows_per_block - 1) / rows_per_block);
+@@ -1923,6 +2214,54 @@ static void kg_launch_q8r_nc(const kg_args & a, const int cc, cudaStream_t strea
+     static const int cfg_env = getenv("KG_Q8R_CFG") ? atoi(getenv("KG_Q8R_CFG")) : -1; // tuning override
+     static const int cfg_mc_env = getenv("KG_Q8R_MC_CFG") ? atoi(getenv("KG_Q8R_MC_CFG")) : -1; // tuning override, NC > 1
+     int cfg = NC > 1 && cfg_mc_env >= 0 ? cfg_mc_env : cfg_env;
++    if (cfg < 0 && kg_q8r_t2_enabled()) {
++        if (a.nb == 64 && !a.fused_out) {
++            if constexpr (NC == 2) {
++                if (cc == 350 && a.nrows >= 256) {
++                    kg_launch_q8r_t2_cfg<4, 8, 2, 6, 2, false, false>(a, nsm, stream);
++                    return;
++                }
++            } else if constexpr (NC == 3) {
++                if (a.nrows >= 128) {
++                    kg_launch_q8r_t2_cfg<4, 8, 2, 4, 3, true, false>(a, nsm, stream);
++                    return;
++                }
++            } else if constexpr (NC == 4) {
++                if (a.nrows >= 128) {
++                    kg_launch_q8r_t2_cfg<4, 8, 2, 4, 4, false, false>(a, nsm, stream);
++                    return;
++                }
++            }
++        } else if (a.nb == 128 && !a.fused_out) {
++            if constexpr (NC == 2) {
++                if (a.nrows >= 128) {
++                    kg_launch_q8r_t2_cfg<8, 8, 2, 3, 2, false, false>(a, nsm, stream);
++                    return;
++                }
++            } else if constexpr (NC == 3) {
++                if (a.nrows >= 128) {
++                    kg_launch_q8r_t2_cfg<8, 8, 2, 2, 3, true, false>(a, nsm, stream);
++                    return;
++                }
++            } else if constexpr (NC == 4) {
++                if (a.nrows >= 128) {
++                    kg_launch_q8r_t2_cfg<8, 8, 2, 2, 4, false, false>(a, nsm, stream);
++                    return;
++                }
++            }
++        } else if (a.nb == 256 && a.nrows >= 64) {
++            if constexpr (NC == 2) {
++                kg_launch_q8r_t2_cfg<16, 4, 2, 2, 2, false, false, true>(a, nsm, stream);
++                return;
++            } else if constexpr (NC == 3) {
++                kg_launch_q8r_t2_cfg<16, 4, 2, 1, 3, true, false, true>(a, nsm, stream);
++                return;
++            } else if constexpr (NC == 4) {
++                kg_launch_q8r_t2_cfg<16, 4, 2, 1, 4, false, false, true>(a, nsm, stream);
++                return;
++            }
++        }
++    }
+     if (cfg < 0) {
+         if (NC > 2) {
+             // 3-4 columns: each block re-reads x for every column; with 2-row blocks that x traffic (6x the weight
+@@ -1949,22 +2288,31 @@ static void kg_launch_q8r_nc(const kg_args & a, const int cc, cudaStream_t strea
+     }
+ }
+ 
+-static void kg_launch_q8r(kg_args a, const int ncols, const int cc, cudaStream_t stream) {
++static void kg_launch_q8r(kg_args a, const int ncols, const int cc, const int nsm, cudaStream_t stream) {
+     for (int c0 = 0; c0 < ncols; c0 += 4) {
+         kg_args ac = a;
+         ac.x = a.x + c0*a.s_x_tok;
+         ac.y = a.y + c0*a.s_y_tok;
+         switch (std::min(4, ncols - c0)) {
+-            case 4:  kg_launch_q8r_nc<4>(ac, cc, stream); break;
+-            case 3:  kg_launch_q8r_nc<3>(ac, cc, stream); break;
+-            case 2:  kg_launch_q8r_nc<2>(ac, cc, stream); break;
+-            default: kg_launch_q8r_nc<1>(ac, cc, stream); break;
++            case 4:  kg_launch_q8r_nc<4>(ac, cc, nsm, stream); break;
++            case 3:  kg_launch_q8r_nc<3>(ac, cc, nsm, stream); break;
++            case 2:  kg_launch_q8r_nc<2>(ac, cc, nsm, stream); break;
++            default: kg_launch_q8r_nc<1>(ac, cc, nsm, stream); break;
+         }
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+-static void kg_launch_q8r_glu(const kg_args & a, const int ncols, cudaStream_t stream) {
++static void kg_launch_q8r_glu(const kg_args & a, const int ncols, const int nsm, cudaStream_t stream) {
++    if (kg_q8r_t2_enabled() && ncols >= 2 && a.nb == 64 && a.nrows >= 64) {
++        switch (ncols) {
++            case 4:  kg_launch_q8r_t2_cfg<4, 2, 2, 4, 4, false, true>(a, nsm, stream); break;
++            case 3:  kg_launch_q8r_t2_cfg<4, 4, 2, 4, 3, true,  true>(a, nsm, stream); break;
++            default: kg_launch_q8r_t2_cfg<4, 4, 2, 6, 2, false, true>(a, nsm, stream); break;
++        }
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
+     const int grid = (a.nrows + 1)/2 + (a.gd_w != nullptr ? 1 : 0); // + the MoE-tail gate block
+     switch (ncols) {
+         case 4:  kepler_gemv_q8r<2, 2, 8, 4, true><<<grid, 64, 0, stream>>>(a); break;
+@@ -3198,7 +3546,8 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+             a.t_sd      = (int64_t) (tr.dst->nb[1] / sizeof(float));
+             tr.down_done = true;
+         }
+-        kg_launch_q8r(a, (int) src1->ne[1], ggml_cuda_info().devices[ctx.device].cc, ctx.stream());
++        const auto & dev = ggml_cuda_info().devices[ctx.device];
++        kg_launch_q8r(a, (int) src1->ne[1], dev.cc, dev.nsm, ctx.stream());
+         return;
+     }
+     if (dst->op == GGML_OP_MUL_MAT_ID && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) &&
+@@ -3543,7 +3892,7 @@ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tenso
+                 a.gd_out = tr.g;
+                 tr.gd_done = true;
+             }
+-            kg_launch_q8r_glu(a, (int) src1->ne[1], ctx.stream());
++            kg_launch_q8r_glu(a, (int) src1->ne[1], ggml_cuda_info().devices[ctx.device].nsm, ctx.stream());
+             return;
+         }
+     }
+-- 
+2.34.1
+

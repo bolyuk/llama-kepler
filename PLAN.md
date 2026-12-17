@@ -4,11 +4,12 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-17, patches up to 0056)
+## Status (2026-12-17, patches up to 0057)
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
   original MTP head (the unsloth Dec-7 head does not help n-max 1). K40m CPU x16, K40c CPU 00:06.0 x4, Celeron G1610.
-- llama-bench tg128 44.8 (d0), 42.85 (d8192, 0048-0050); pp512 ~245-250. CLI MTP **52.02** (6-prompt mean after 0056; 46.7-56.7 per prompt).
-  llama-server MTP: 46-49 short prompts, 48-50 on 4-8k-token prompts (summaries); n-max 2 ~40, n-max 3 ~33.
+- llama-bench tg128 44.8 (d0), 42.85 (d8192, 0048-0050); pp512 ~245-250; pp2/pp3/pp4 29.6 / 37.8 / 45.6 ms (0057).
+  CLI MTP **53.71** raw 6-prompt mean after 0057 (+2.31 % step-time reduction across all 6 prompts; byte-identical p2 56.85->58.29, p5 54.98->56.23; peak **58.42 t/s**).
+  llama-server MTP: 46-49 short prompts, 48-50 on 4-8k-token prompts (summaries); n-max 2 ~40, n-max 3 ~33 (before 0056/0057).
 - Stock unsloth UD-IQ4_XS for comparison: tg 27.5 (its IQ4_XS gate/up miss our Kepler GEMV paths).
 
 ## Limits (per token, `-sm tensor -ts 50/50`)
@@ -61,23 +62,15 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        Without duplicating lm_head: keep the full-vocab 1-bit sketch (64 MB) on the draft card, score all 248k rows
        there (~300+ us), send h (8 KB) + the candidate ids of the other half to the peer; both cards rescore their
        candidates on their own lm_head half and return {id, logit} (item 18).
-9. [ ] **3-4 token verify**: dense q8r GEMV with 3-4 columns 2.5x slower than 2 (228 vs 91 us, attn_qkv_gate): every
-       2-row block re-reads x (NC x 8 KB) -> L2-bound; fewer blocks with more rows (`KG_Q8R_MC_CFG`). Gate for MTP
-       n-max 2 (the Dec-7 head makes n-max 2/3 accept 60-64 % / 50-54 %; needs per-token verify cost down ~20 %)
-       and for wide drafts (DFlash2, below).
-       Breakdown + designs (Gemini research v2, 2026-12-17; numbers to re-measure): verify(3) - verify(2) = +11.3 ms =
-       dense q8r +6.3 (NC=3 kernel: q[8][2] + xv + acc ~150-170 regs, int8->float unpacked once per column, x re-read
-       from L2 ~18 MB per attn_qkv_gate) + lm_head +1.8-2.2 (`kepler_gemv_q6_K_st2` only for ncols == 2,
-       kepler-gemv.cu:2499 - NC=3 falls back to the old q6_K mc kernel; st2 itself reported at 246 regs -> 8 warps/SM on
-       the K40m, check with cuobjdump) + experts +3.7 + rest +0.7.
-       (a) `kepler_gemv_q8r_mc` (open): 4 threads per q8_0 block (8 weights = one LDG.64 each) or 2 threads per block (16 weights = LDG.128), x for all NC columns in
-       registers for the whole kernel, persistent CTAs in RB-row batches, each weight
-       unpacked once for all columns; target ~54-60 regs (32 warps/SM on the K40m), attn_qkv_gate NC=3 ~75-85 us vs
-       146 / 109 (K40m / K40c), also speeds NC=2. (b) **DONE (0056)**: `kepler_gemv_q6_K_kq<NC,RPW,RB,MINB>` splits
-       K=2048 across 4 warps (20 regs/col for x, persistent CTAs, butterfly warp reduce, double-buffered smem): lm_head
-       NC=2 2868/1915 -> 1880/1859 us (K40m/K40c), NC=3 3602/2479 -> 2502/2446 us; CLI MTP 6-prompt mean 50.65 ->
-       **52.02 t/s (+2.70 %)**, all 6/6 byte-identical; tg128 43.76 -> 43.88. Expert dedup across 3 tokens:
-       only via staging active x columns in smem, <= ~1 ms, later.
+9. [x] (0056 + 0057: pp2 30.3 -> 29.6 ms, pp3 42.3 -> **37.8 ms**, pp4 58.5 -> **45.6 ms**; CLI MTP step time -2.31 % on top of 0056's +2.70 %, 6-prompt mean **53.71 t/s**, peak **58.42**) **3-4 token verify**:
+       (a) **DONE (0057)**: `kepler_gemv_q8r_t2` (2 threads per q8_0 block = 16 weights = LDG.128, x permanently in
+       registers across persistent row groups, 1x exact I2F unpack across NC columns, butterfly warp reduce,
+       double-buffered smem, supporting plain/FUSED SCALE+SILU and SwiGLU + MoE-tail gate) + `kepler_gemv_q8r_narrow_t2`
+       (eliminates 104-344 B/thread stack spills in `q8r_narrow` at NC=2..4). Dispatched for NC=2..4 (K=256/512/2048/
+       4096/8192 + shexp GLU; K=2048 NC=2 on cc 3.5 only); all 18 kernels `STACK:0 LOCAL:0`; `KG_Q8R_T2=0` disables.
+       (b) **DONE (0056)**: `kepler_gemv_q6_K_kq<NC,RPW,RB,MINB>` splits K=2048 across 4 warps (20 regs/col for x):
+       lm_head NC=2 2868/1915 -> 1880/1859 us (K40m/K40c), NC=3 3602/2479 -> 2502/2446 us; CLI MTP 50.65 -> 52.02 t/s.
+       Expert dedup across 3 tokens: only via staging active x columns in smem, <= ~1 ms, later.
 10. [ ] **Router `ffn_gate_inp` f32 -> f16** (84 -> 42 MB/token, mirrored), KLD check.
 11. [ ] **Shape autotuner**: every real GEMV shape x config per device (sm_35 vs sm_37) at load, cached to a file;
        replaces hand-written row-count heuristics (configs differ up to 2.2x). Fold in the per-device mmid threshold:
@@ -170,6 +163,7 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 
 
 ## Done / closed (details in RESULTS.md)
+- 2026-12-17: **0057** q8r_t2 + narrow_t2 multi-column GEMV (NC=2..4, K=256..8192 + shexp GLU, zero spills): llama-bench pp2/pp3/pp4 30.3->29.6 / 42.3->37.8 / 58.5->45.6 ms (+2.3 / +12.1 / +28.3 %); CLI MTP step time -2.31 % (byte-identical p2 56.85->58.29, p5 54.98->56.23; 6-prompt raw mean **53.71 t/s**, peak **58.42**); KLD noise floor (same top-1 98.41 %).
 - 2026-12-17: **0056** q6_K lm_head K-split GEMV (NC=1..4): K40m NC=2 2868 -> 1880 us, NC=3 3602 -> 2502 us; CLI MTP 6-prompt mean **50.65 -> 52.02 t/s (+2.70 %)**, byte-identical; tg128 +0.3 %.
 - 2026-12-17: **0055** lazy logits record lifetime (`~llama_context` + `buffer_free_buffer` forget hook).
 - 2026-12-17: **0053 + 0054** compact draft sketch candidates (+0.44 %) + per-card GPU top-M verify logits (+0.96 %; server 48.81 -> 49.27).
