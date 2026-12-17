@@ -1,0 +1,189 @@
+From 4d920af560b222c3dbd404f59f79dd2d6e0516c1 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 17 Dec 2026 08:40:15 +0100
+Subject: [PATCH] kepler: one-block radix-16 top-k for rows that fit in shared
+ memory
+
+Without CUB DeviceTopK (CCCL < 3.4.3, CUDA 11.8) a single top-k row of
+<= 4096 columns went through a full CUB radix sort: ~220 us per call on
+a K40 for the QSA indexer's 2112-wide row at 8k context, 10 per token.
+New default: one block per row, keys staged in shared memory, radix-16
+select with per-thread register counters (no shared atomics, which are
+lock loops on cc < 5.0 and collide on the top digits of similar floats),
+then an ordered ballot compaction (ascending columns, lowest-column ties,
+deterministic). Rows up to ~10k columns. KG_TOPK=0 restores the upstream
+dispatch, 1/2 select radix/bitonic for A/B. test-backend-ops TOP_K: 536/536
+on both cards. tg128 @ d8192 39.7 -> 42.3 t/s, @ d16384 +6 %, d0 and
+prefill unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/top-k.cu | 145 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 145 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index c660f92..cb7320a 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -248,6 +248,129 @@ static __global__ void top_k_radix_gather(
+     }
+ }
+ 
++// Kepler: one block per row, the row's keys staged in shared memory, radix-16 select with per-thread register
++// counters (no shared-memory atomics: on cc < 5.0 they are lock loops, and the top digits of similar floats all
++// hit the same bins), then an ordered compaction: the result lists the selected columns in ascending order, ties
++// at the threshold filled from the lowest column - deterministic, one launch.
++template<int BLOCK_SIZE>
++static __global__ void k_top_k_r16_oneblock(const float * __restrict__ src, int * __restrict__ dst, int ncols, int k) {
++    constexpr int warp_size = 32;
++    constexpr int nwarps    = BLOCK_SIZE / warp_size;
++    extern __shared__ uint32_t keys[];
++    __shared__ int      wsum[nwarps][16];
++    __shared__ int      wg[nwarps], wt[nwarps];
++    __shared__ uint32_t s_prefix, s_mask;
++    __shared__ int      s_rank;
++
++    const int tid  = threadIdx.x;
++    const int lane = tid % warp_size;
++    const int warp = tid / warp_size;
++    const float * row_src = src + (int64_t) blockIdx.x * ncols;
++    int * row_dst = dst + (int64_t) blockIdx.x * k;
++
++    for (int c = tid; c < ncols; c += BLOCK_SIZE) {
++        keys[c] = top_k_float_to_ordered(row_src[c]);
++    }
++    if (tid == 0) {
++        s_prefix = 0;
++        s_mask   = 0;
++        s_rank   = k;
++    }
++    __syncthreads();
++
++    for (int shift = 28; shift >= 0; shift -= 4) {
++        const uint32_t prefix = s_prefix;
++        const uint32_t mask   = s_mask;
++        int cnt[16];
++#pragma unroll
++        for (int b = 0; b < 16; ++b) {
++            cnt[b] = 0;
++        }
++        for (int c = tid; c < ncols; c += BLOCK_SIZE) {
++            const uint32_t key = keys[c];
++            if ((key & mask) == prefix) {
++                const uint32_t d = (key >> shift) & 15;
++#pragma unroll
++                for (int b = 0; b < 16; ++b) {
++                    cnt[b] += d == (uint32_t) b;
++                }
++            }
++        }
++#pragma unroll
++        for (int b = 0; b < 16; ++b) {
++            int v = cnt[b];
++#pragma unroll
++            for (int off = 16; off > 0; off >>= 1) {
++                v += __shfl_xor_sync(0xffffffff, v, off, warp_size);
++            }
++            if (lane == 0) {
++                wsum[warp][b] = v;
++            }
++        }
++        __syncthreads();
++        if (warp == 0) {
++            int total = 0;
++            if (lane < 16) {
++                for (int w = 0; w < nwarps; ++w) {
++                    total += wsum[w][lane];
++                }
++            }
++            // inclusive suffix sum over bins >= lane
++            int s = total;
++#pragma unroll
++            for (int off = 1; off < 16; off <<= 1) {
++                const int v = __shfl_down_sync(0xffffffff, s, off, warp_size);
++                if (lane + off < 16) {
++                    s += v;
++                }
++            }
++            const int rank    = s_rank;
++            const int greater = s - total;
++            if (lane < 16 && greater < rank && s >= rank) {
++                s_prefix = prefix | ((uint32_t) lane << shift);
++                s_mask   = mask | (15u << shift);
++                s_rank   = rank - greater;
++            }
++        }
++        __syncthreads();
++    }
++
++    const uint32_t thr  = s_prefix;
++    const int      rank = s_rank; // number of ties at thr to take
++    int sel_before  = 0;
++    int ties_before = 0;
++    const uint32_t lt = (1u << lane) - 1;
++    for (int tile = 0; tile < ncols; tile += BLOCK_SIZE) {
++        const int c = tile + tid;
++        const uint32_t key = c < ncols ? keys[c] : 0;
++        const bool g = c < ncols && key >  thr;
++        const bool t = c < ncols && key == thr;
++        const uint32_t bg = __ballot_sync(0xffffffff, g);
++        const uint32_t bt = __ballot_sync(0xffffffff, t);
++        if (lane == 0) {
++            wg[warp] = __popc(bg);
++            wt[warp] = __popc(bt);
++        }
++        __syncthreads();
++        int g_before = __popc(bg & lt), t_before = __popc(bt & lt), g_tile = 0, t_tile = 0;
++        for (int w = 0; w < nwarps; ++w) {
++            if (w < warp) {
++                g_before += wg[w];
++                t_before += wt[w];
++            }
++            g_tile += wg[w];
++            t_tile += wt[w];
++        }
++        const int ties_left = max(0, rank - ties_before);
++        if (g || (t && t_before < ties_left)) {
++            row_dst[sel_before + g_before + min(t_before, ties_left)] = c;
++        }
++        sel_before  += g_tile + min(t_tile, ties_left);
++        ties_before += t_tile;
++        __syncthreads();
++    }
++}
++
+ static void top_k_radix_cuda(
+         ggml_cuda_pool & pool,
+         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+@@ -335,6 +458,28 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+ 
+     const int device = ggml_cuda_get_device();
+ 
++    // Kepler: default (KG_TOPK=3) one-block radix-16 select while the row fits in shared memory (~10k columns), which
++    // replaces a full CUB radix sort (~220 us on a K40 for the 2112-wide QSA indexer row at 8k context). Other values
++    // for A/B: 0 -> upstream dispatch, 1 -> multi-kernel radix select for any width, 2 -> one-block bitonic sort when
++    // the padded row fits in shared memory, else radix select.
++    static const int kg_topk = [] { const char * e = getenv("KG_TOPK"); return e ? atoi(e) : 3; }();
++    if (getenv("KG_TOPK_DEBUG")) {
++        fprintf(stderr, "KG_TOPK: ncols %lld nrows %lld k %lld\n", (long long) ncols, (long long) nrows, (long long) k);
++    }
++    if (kg_topk == 3 && (size_t) ncols * sizeof(uint32_t) + 4096 <= ggml_cuda_info().devices[device].smpb) {
++        k_top_k_r16_oneblock<512><<<nrows, 512, ncols * sizeof(uint32_t), stream>>>(src0_d, dst_d, ncols, k);
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
++    if (kg_topk == 2 && next_power_of_2(ncols) * (sizeof(int) + sizeof(float)) <= ggml_cuda_info().devices[device].smpb) {
++        top_k_argsort_cuda(pool, src0_d, dst_d, ncols, nrows, k, false, stream);
++        return;
++    }
++    if (kg_topk >= 1) {
++        top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
++        return;
++    }
++
+ #ifdef CUB_TOP_K_AVAILABLE
+     // a single row always uses DeviceTopK if available
+     const bool bitonic_short    = nrows > 1 && ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
+-- 
+2.34.1
+

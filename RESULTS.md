@@ -753,4 +753,43 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   Its experts are IQ4_XS (gate/up) + Q4_K (down), which miss the Kepler GEMV fast paths our Mix was requantised for;
   pp is 5 % higher than ours (the IQ4_XS gate/up mmq path, worth a look for prefill).
 
+### --lazy-mode and the n-gram table's disk reads (2026-12-17)
+- `--lazy-mode on` changes nothing for this model: qwen4exp flags only `per_layer_token_embd` with TENSOR_READ_LAZY,
+  and the default `auto` already makes every flagged tensor > 4 GiB lazy (ours is 10.7 GiB): rows are read from the
+  mmap on demand (MADV_RANDOM), never resident in full. `-ot per_layer_token_embd=CPU` is redundant but harmless.
+- Disk cost measured in llama-server (MTP n-max 1, 5 prompts EN/RU/code/history x 512 tokens, then the same 5 again;
+  /proc/pid majflt + io read_bytes): new text **3-7 major faults / ~0.08 MB read per token**, RSS grows ~250 MB per
+  512 tokens (2.7 GB after 2.5k tokens); the repeat pass has 0 faults and is only **~1.6 % faster** (47.5 -> 48.2,
+  50.2 -> 51.4, 45.0 -> 46.0). So the n-gram table on disk costs <= ~2 % on a cold page cache: a VRAM / RAM hot-row
+  cache is not worth building; the +-1.5 t/s bench noise is this page-cache state.
+
+### Long-context decode: profile, and patch 0048 one-block top-k (2026-12-17)
+- llama-bench tg64 by depth (MTP off): d0 40.8, d1024 41.7, d2048 41.1, d4096 40.1, **d8192 36.9, d16384 37.1** -
+  flat to 4k, a step at 8k, flat again (QSA: the indexer keeps 512 pooled blocks of 4 + a 64-cell tail, so attention
+  reads at most ~2.1k cells at any depth; `flash_attn_ext_rows` reads only the listed rows).
+- kprof3 (KG_AR_DEFER=0, n=48 minus n=16 runs = 32 decode tokens, d0 vs d8192), per token per device: +7.1 ms K40m /
+  +4.4 ms K40c, of which **CUB radix sort 60 launches = ~2.2 ms per device** (the indexer's top-k), flash_attn_tile
+  rows kernel 10 x 97 us (K40m, grid 15) / 69 us (K40c, grid 30) vs 23 us at d0, the rest AR wait.
+- Why the sort: the indexer's decode top-k is one row of n_pool + 64 columns (2112 at 8k) with k = 512. Without CUB
+  DeviceTopK (CCCL < 3.4.3 on CUDA 11.8) `ggml_cuda_op_top_k` sends a single row of <= 4096 columns to a full CUB
+  radix sort + copy: ~220 us per call on a K40. Above 4096 it uses the multi-kernel radix select (10 launches).
+- Patch 0048: one block per row (512 threads), the row's keys in shared memory (rows up to ~10k columns, i.e. ~40k
+  context), radix-16 select with per-thread register counters (no shared atomics: on cc < 5.0 they are lock loops, and
+  the top digits of similar floats all land in 2-3 bins), then an ordered ballot compaction - ascending columns,
+  ties from the lowest column, deterministic, one launch. Default on, `KG_TOPK=0` = upstream dispatch.
+  test-backend-ops TOP_K 536/536 on both cards.
+- A/B (llama-bench, alternating):
+
+  | | upstream | multi-kernel radix select (`KG_TOPK=1`) | one-block 0048 |
+  |---|---|---|---|
+  | tg64 @ d8192 | 37.38 / 37.52 | 38.24 / 38.00 | **39.92 / 39.46** |
+  | tg64 @ d16384 | 34.91 / 36.93 | 36.72 / 37.28 | **37.51 / 39.18** |
+  | tg128 @ d8192 | 39.68 / 39.65 | | **42.28 / 42.25 (+6.6 %)** |
+
+  tg128 @ d0 44.42 / 44.43 -> 44.34 / 44.38, pp512 @ d0 and @ d8192 unchanged (245-250, 218-220).
+- llama-server, MTP n-max 1, summarise a 4.2k / 8.1k-token prompt (no thinking), 2 rounds: 46.85 -> **48.4**,
+  48.35 -> **49.95** (+3.3 %), same drafts and acceptance.
+- Left at depth: the flash_attn_tile rows kernel (~2.1k rows, ~1 MB K+V per device per layer in 70-97 us = 10-15 GB/s,
+  grid = 1 block per SM on the K40m by occupancy) - ~1 ms per token per device, PLAN.
+
 **Fastest config now (2026-12-16, 0046): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0046), K40m CPU x16 + K40c CPU x4: CLI MTP 50.0-50.1 t/s, llama-bench tg 44.3-44.5, pp512 ~250 (0046).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**

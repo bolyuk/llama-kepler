@@ -57,7 +57,8 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
         the GGUF (no date / source keys). Get the new nextn tensors (owner OK for the download), graft only
         `blk.N.nextn.*` (same shapes) into a copy of our file, A/B acceptance and t/s. Caveat: the head is trained on
         the base model, our target is abliterated - part of the gap may be that, not the head version.
-  - [ ] `--lazy-mode on` (exists in our build: "on-demand reading of certain tensors, e.g. per-layer embeddings"):
+  - [x] (2026-12-17: no-op, auto already lazy-reads it; disk faults cost <= ~2 %, hot-row cache not worth it; RESULTS)
+        `--lazy-mode on` (exists in our build: "on-demand reading of certain tensors, e.g. per-layer embeddings"):
         our n-gram table `per_layer_token_embd` is IQ4_NL 10.7 GiB inside the 33 GB file, RAM 3.8 GB. A/B tg and
         major faults per token, server restart needed. Then a hit histogram on real chats: if a hot subset of ~2 GB
         covers most lookups, pin it (mlock / VRAM rows) - same idea as the frequency-ranked lm_head subset.
@@ -65,11 +66,16 @@ Targets: 50 t/s first (owner, 2026-12-16), then as far as the hardware goes. Cur
         report: 1M context ~16 GiB q8 / ~8 GiB q4, q4_0 passed needle tests to ~940k. Check FA with quantized KV on
         Kepler (speed), then -c 64k-128k on 0.5 GB free per card.
   - [-] `--moe-cache-mib` (expert cache in VRAM for CPU-offloaded experts): all our experts are in VRAM already.
-  - [ ] Long-context decode: server tg falls from 47-49 (short) to 41-42 by ~2-3k context, then stays flat up to 32k
+  - [x] (2026-12-17, patch 0048: tg @ d8192 +6.6 %, server long prompts +3.3 %) Long-context decode: server tg falls from 47-49 (short) to 41-42 by ~2-3k context, then stays flat up to 32k
         (sparse attention budget ~2048 tokens plausibly explains the plateau). All our benches run at depth 0:
         `llama-bench -d 2048/8192/16384` to see the attention / sparse-index cost per token, then optimise that path.
-  - [ ] per_layer_token_embd (the n-gram embedding, ~20B params) stays in the mmap on a 3.8 GB RAM host: cold rows
+  - [x] (measured 2026-12-17: 3-7 faults / token on new text, <= ~2 %; see --lazy-mode item) per_layer_token_embd (the n-gram embedding, ~20B params) stays in the mmap on a 3.8 GB RAM host: cold rows
         hit the disk. Measure major faults per token in the server; options: more RAM, or a hot-row cache in VRAM.
+  - [ ] QSA attention at depth (from the 0048 profile): `flash_attn_tile<256,256,1,8>` rows kernel reads ~2.1k listed
+        K/V rows (~1 MB per device per layer) in 97 us on the K40m (grid 15 = 1 block/SM by occupancy) / 69 us on the
+        K40c (grid 30): 10-15 GB/s, ~1 ms per token per device from 2k context on. Options: more KV splits per SM
+        (smaller blocks), a decode-specific rows kernel (8 GQA heads x 1 query, K/V rows streamed with 128-bit loads),
+        or fattn-vec with the row list. Same kernel also limits pp at depth.
   - [ ] L2 prefetch of the next big GEMV during the AR spin: the fused AR kernel (item 1) idles ~10 us per AR on PCIe
         flags; issue `prefetch.global.L2` for the next MUL_MAT's first ~1 MB there, only for large weights (not hc_*,
         router, narrow q8r). RESEARCH "weight prefetch during glue", smaller variant.
