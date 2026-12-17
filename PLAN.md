@@ -44,8 +44,16 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        ~2.1k listed K/V rows (~1 MB per device per layer) at ~10-20 GB/s, ~1 ms per token per device from 2k context.
        Decode-specific rows kernel (8 GQA heads x 1 query, rows streamed with 128-bit loads, more KV splits per SM).
        Also limits pp at depth. 0048 leftover (early exit done in 0050): above ~44.8k context (ncols*4 + 4096 > 48 KB smem) the top-k falls back to the 10-launch radix select.
+       Reference designs (ideas only): seppia `gqa_decode_kernel` (BUSL - no code): one warp per q head, 8 values
+       per lane (4*lane, 128+4*lane), split-K `eff_splits = min(splits, ceil(slots/16))` with ~2x SMs CTAs, online
+       softmax in `ex2.approx`, sigmoid gate fused into the split merge, iterates selected blocks + tail directly (no
+       row list). basalt (MIT) `qsa_dec_attn_body_chunk.inc`: 64 selected rows per CTA, all GQA heads' partial sums
+       reduce-scattered in one shuffle tree; `qsa_dec_fused_body.inc`: norm + partial M-RoPE + KV append in one kernel.
 6. [ ] **Shexp gate g as a 257th router row** (same x, F32): makes 0047 cheap enough for MTP; reduction order changes
-       -> KLD / PPL check instead of byte identity.
+       -> KLD / PPL check instead of byte identity. Router top-8 without 8 dependent rounds: rank counting
+       (rank(e) = #{p_f > p_e} + #{f < e, p_f == p_e}, one pass of 256 broadcast smem reads per thread, identical to a
+       stable descending sort) vs the one-warp kernel's 9.3 us. Note: basalt's `router_top10.cu` header describes this
+       but its code went back to k block-argmax passes - measure, don't assume.
 7. [ ] **L2 prefetch during the AR spin**: issue `prefetch.global.L2` for the next big MUL_MAT's first ~1 MB while
        the fused AR kernel waits (~10 us per AR), large weights only (not hc_*, router, narrow q8r).
 8. [ ] **Draft head on ONE card** instead of tensor split (no ARs for a 1-layer head, its own KV on that card):
@@ -61,10 +69,26 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 12. [ ] **Prefill**: server `-ub 1024/2048` (grouped MoE GEMM amortizes better; +20-25 % pp on the 8-layer slice), VRAM.
 13. [ ] **KV q8_0 / q4_0 for longer context** (48k is the f16 limit): only the 10 attention layers have a growing KV.
        Note: the QSA sparse FA path (0018) requires F16 K/V - check which path runs, may need a q8_0 rows instance.
+       Quality reference (basalt `docs/precision/qwen4-35b-a3b.md`, this model): KV int8 vs fp16 KLD +0.0016 chat /
+       +0.0006 multilingual, top-1 unchanged. 4-bit: their number (+0.0063 vs int8) is for nvfp4 after a FWHT-256
+       rotation, not q4_0 - a q4_0 + FWHT KV would need its own KLD run. FWHT-256 per warp (8 floats/lane, 5 shuffles
+       + 3 register butterflies) is plain sm_35 code. K is more sensitive than V (k8v5 0.07165 vs int8 0.07141).
 14. [ ] **PLE rows from mapped pinned host memory** (UVA, gathered in-kernel) instead of the CPU get_rows split;
        measure the CPU split first (the disk part is <= ~2 %, RESULTS).
 15. [ ] **Tooling**: kprof3 deadlocks with 0046 (gate kernels while an AR is pending) - skip the gate for those
        launches; until then profile with `KG_AR_DEFER=0`. build.sh: add `-DGGML_AVX=OFF` (G1610 has no AVX).
+       Spill gate: `cuobjdump --dump-resource-usage` over libggml-cuda.so after a build, fail on any Kepler kernel with
+       STACK/LOCAL > 0 that was 0 before (spills silently broke moe-dedup / moe4k V6 earlier).
+16. [ ] **Confidence-gated MTP n-max 2-3** (seppia idea): draft the next token only while the product of the draft's
+       peak probabilities stays >= tau (seppia: tau 0.65, peak prob from the top-8 logits, up to 6 steps). Our draft
+       logits are exact for the 240 sketch candidates (-inf elsewhere), so the peak probability is free. llama.cpp's
+       MTP drafter already stops at `--spec-draft-p-min` per step (default 0 - all earlier n-max 2/3 runs were
+       ungated); first measure p_min 0.6-0.9 at n-max 2/3 and p_min on the first draft at n-max 1 (skips the 2-token
+       verify for unconfident drafts), then a cumulative variant if per-step looks promising.
+17. [ ] **dense_i8: one f32 scale per row** for q8r dense weights (basalt measured int8-row vs Q8_0 on this model:
+       dense KLD +0.0035, lm_head +0.0001): -6 % bytes of the q8r weights and no per-32 f16 scale convert in the inner
+       loop. Needs re-quantisation from BF16 (not from q8_0) and a KLD run; also a hint for the stage-3 format (scales
+       per row or per 128-256 weights).
 - Research list (RESEARCH.md section 4, measurements with existing tools): SER threshold KLD (B), pp512 kernel profile
   (D), two-turn server prefix-cache check (E), opthr LOP variant (J).
 - Wide-draft speculative (DFlash2 / ngram-mod) is blocked by the verify cost on Kepler (4 tokens = 2x one). Measured:
@@ -131,6 +155,11 @@ q8r and experts share the GEMV budget): they do not add up.
       Target set from the map, not a fixed "2-3 kernels per layer"; ballpark 1255 -> 500-700 kernels per token.
 - [ ] **Main architectural lever.** Hand-fused layer glue: everything between two big GEMVs (hc_post + rms_norm + hc_pre + router + top-k +
       shexp gate) in as few kernels as possible; 1255 kernels/token x ~2.2 us + mirrored small ops ~5 ms are the target.
+      Kepler has no cooperative launch / grid barrier; safe pattern for a persistent glue kernel (basalt
+      `hc_fused_kernel.cuh`, MIT, verified): one monotonic work queue in dependency order (down items, up slices,
+      router rows, top-k), CTAs claim items with atomicAdd and wait only on items with lower numbers - those are
+      already claimed by resident CTAs, so it cannot deadlock even with one resident block; epoch tag, counters reset
+      at exit.
 - [~] (2026-12-16: KeplerAs fixed + ctrl-only patcher in bench/sass; ctrl bits give +25 % on synthetic int/FFMA loops, +-3 % per real GEMV, 0 end-to-end; hand rewrite not started) SASS for the hottest kernels (MoE GEMV q4_K + iq4_xs, maybe q8r): the remaining ~35 % issue loss is ptxas
       scheduling / dual-issue / register banks / control words, not reachable from CUDA C or inline PTX.
       Start by reading the SASS of the current q4_K / iq4_xs GEMV (dependency chains, dual-issue pairs, bank
