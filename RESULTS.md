@@ -1031,4 +1031,34 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
     `57.37/57.22`), identical draft/accept (`147/107`, `145/109`, `136/118`) across all prompts.
   - Plain decode (no MTP) warm r2+r3 mean: **`46.37 t/s`** (`46.57 / 46.50 / 45.72 / 46.41 / 46.53 / 46.47`).
 
+### Negative / Neutral: Draft head (`blk.40`) on ONE card (PLAN item 8, 2026-12-17)
+- Tested pinning `blk.40` (30 tensors, 594 MB total, 566 MiB VRAM) and its KV/indexer cache to a single physical GPU
+  (`KG_MTP_DEV=1` K40c or `0` K40m) under `-sm tensor -ts 50/50`, keeping `lm_head` on `Meta` (3 splits: `CPU -> CUDA1 -> Meta`,
+  zero AllReduces in `blk.40`, `h_nextn_dev` on `CUDA1` for `n-max >= 2`).
+- Measured (`p1`, `-lv 4`, `dur(g)` = total `draft-mtp` generation time):
+  - `n-max 1` (143 calls, identical 115/143 = 80.42 % accept, byte-identical MD5 `34cd8199`):
+    - `Meta` (2 cards): `52.39 t/s`, `dur(g) = 574.7 ms` (`4.02 ms/call`)
+    - `CUDA1` (K40c): `52.55 t/s`, `dur(g) = 569.6 ms` (`3.98 ms/call`, `-0.035 ms/call`, `+0.3 %`)
+    - `CUDA0` (K40m): `52.07 t/s`, `dur(g) = 577.0 ms` (`4.03 ms/call`, `-0.6 %`)
+  - `n-max 2` (115 rounds / 229 drafts, identical 143/229 = 62.45 % accept):
+    - `Meta`: `47.46 t/s`, `dur(g) = 839.7 ms` (`3.67 ms/draft`)
+    - `CUDA1`: `47.82 t/s`, `dur(g) = 811.8 ms` (`3.55 ms/draft`, `-0.12 ms/draft`, `+0.75 %`)
+- Why it didn't pay off (reverted; not worth +297 MB VRAM imbalance on CUDA1): `blk.40` only has 2 ARs (~36 us), and
+  moving it to 1 card doubles the per-card `Q5_K` weight reads/unpacks — compounded by discovering that **all 17 dense/HC/
+  shexp/`eh_proj` weights in `blk.40` (38.25 MB) are `Q5_K`**: `eh_proj` (`NC=8` on 80-97 % of steps due to merged
+  catch-up) misses `kepler_gemv` (`max_cols=4`) and falls back to slow `mmvq`, while `NC=2..4` `Q5_K` runs 1-col loops.
+  Replaced by PLAN item 22 (repack `blk.40` dense `Q5_K -> q8r`).
+
+### Microbench: Fused F16 MoE router + late-softmax top-8 + 257th shexp gate (`bench/router_f16.cu`, 2026-12-17)
+- Qwen4 router `[2048 x 256]` F32 (2.10 MB/layer = 84 MB/tok mirrored) -> F16 (1.05 MB/layer = 42 MB/tok), fused with
+  257th `shexp` gate row and last-CTA top-8 (exact softmax-after-top8 identity skips 248 `expf` calls; all kernels
+  `STACK:0 LOCAL:0`, `ids=OK`, `max_w_err = 2.9e-5`..`3.1e-5`):
+  - `K40m` (us, 200-launch CUDA graph):
+    - `NC=1`: `R0_f32 + T0_warp` **28.21** -> `F_f16(8,1) fused warp` **17.47** (**-10.74 us/layer, -0.43 ms/tok**); `fused rank` 20.56 (slower)
+    - `NC=2`: **28.71** -> **21.31** (**-7.40 us/layer, -0.30 ms/step**); `fused rank` 34.41
+    - `NC=3`: **33.11** -> **24.13** (**-8.98 us/layer, -0.36 ms/step**); `fused rank` 47.43
+    - `NC=4`: **38.39** -> `F_f16(4,2) fused warp` **29.53** (**-8.86 us/layer**)
+  - `K40c` (us): `NC=1` 24.62 -> **17.67**, `NC=2` 26.32 -> **21.33**, `NC=3` 32.15 -> **24.22**, `NC=4` 37.08 -> **29.50**.
+- Rank-counting top-8 refuted on Kepler; `topk8_warp_late` with parallel warps per token wins cleanly at all `NC=1..4`.
+
 **Fastest config now (2026-12-17, patches up to 0060):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **CLI MTP 53.71 t/s** (6-prompt raw mean; byte-identical p2 **58.29**, peak **58.42 t/s**, p5 **56.23**), **llama-server MTP 54.94 t/s** (warm 3x3 mean, 53.3-57.4, peak `tg_3s` **60.86 t/s**), **llama-server plain 46.37 t/s**, `pp2/pp3/pp4` 29.6 / 37.8 / 45.6 ms, llama-bench tg128 @ d0 44.0-44.8, @ d8192 42.85, pp512 ~250. Earlier: 0058 server MTP 54.43; 0056 CLI MTP 52.02; 0046 CLI MTP 50.0-50.1; 0034-0037 MTP 46.0-46.6; layer split started at 35.1.

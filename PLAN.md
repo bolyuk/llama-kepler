@@ -57,18 +57,26 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        softmax in `ex2.approx`, sigmoid gate fused into the split merge, iterates selected blocks + tail directly (no
        row list). basalt (MIT) `qsa_dec_attn_body_chunk.inc`: 64 selected rows per CTA, all GQA heads' partial sums
        reduce-scattered in one shuffle tree; `qsa_dec_fused_body.inc`: norm + partial M-RoPE + KV append in one kernel.
-6. [ ] **Shexp gate g as a 257th router row** (same x, F32): makes 0047 cheap enough for MTP; reduction order changes
-       -> KLD / PPL check instead of byte identity. Router top-8 without 8 dependent rounds: rank counting
-       (rank(e) = #{p_f > p_e} + #{f < e, p_f == p_e}, one pass of 256 broadcast smem reads per thread, identical to a
-       stable descending sort) vs the one-warp kernel's 9.3 us. Note: basalt's `router_top10.cu` header describes this
-       but its code went back to k block-argmax passes - measure, don't assume.
+6. [ ] **Fused F16 router + late-softmax top-8 + 257th shexp gate row** (merges items 6 & 10; `bench/router_f16.cu`
+       measured on K40m / K40c, all `STACK:0 LOCAL:0`, `ids=OK`, `max_w_err=2.9e-5`):
+       - `F_f16(8,1) fused warp` (1 launch, skips 248 `expf` via exact softmax-after-top8 identity, includes 257th shexp
+         gate row): **NC=1 28.21 -> 17.47 us K40m** (-10.74 us x 40 = -0.43 ms/tok), **NC=2 28.71 -> 21.31 us**,
+         **NC=3 33.11 -> 24.13 us**, **NC=4 38.39 -> 29.53 us**.
+       - Rank-counting top-8 refuted on Kepler (`20.56` vs `17.47 us` NC=1, `34.41` vs `21.31 us` NC=2): `topk8_warp_late`
+         with parallel warps per token beats it cleanly.
+       - Also explore **Split-Router hidden behind `shexp`** (128/128 rows, publish 64B + flag -> run `shexp_gate_up` ->
+         1-warp merge 8+8) if it saves another ~4-5 us/layer cleanly.
+       - Unblocks 0047 MoE-tail epilogue for MTP (-0.4 ms/tok). Needs KLD check for F32->F16 router weights.
 7. [ ] **L2 prefetch during the AR spin**: issue `prefetch.global.L2` for the next big MUL_MAT's first ~1 MB while
        the fused AR kernel waits (~10 us per AR), large weights only (not hc_*, router, narrow q8r).
-8. [ ] **Draft head on ONE card** instead of tensor split (no ARs for a 1-layer head, its own KV on that card):
-       draft step ~4.5 -> ~3 ms, ~+2-3 % with MTP.
-       Without duplicating lm_head: keep the full-vocab 1-bit sketch (64 MB) on the draft card, score all 248k rows
-       there (~300+ us), send h (8 KB) + the candidate ids of the other half to the peer; both cards rescore their
-       candidates on their own lm_head half and return {id, logit} (item 18).
+8. [x] (2026-12-17, **REFUTED / CLOSED** — `KG_MTP_DEV` tested `CUDA1` K40c and `CUDA0` K40m vs `Meta` 2-card;
+       `blk.40` pinned to 1 card cleanly [566 MiB, 3 splits CPU->CUDA1->Meta, 0 ARs], but `p1 n-max 1` `dur(g)` went
+       `574.7 -> 569.6 ms` [4.02 -> 3.98 ms/step, 52.39 -> 52.55 t/s, +0.3 %; K40m 52.07] and `n-max 2` `839.7 -> 811.8 ms`
+       [+0.75 %], not worth +297 MB VRAM imbalance on CUDA1. **Root cause found:** `blk.40` only has 2 ARs (~36 us), and
+       all 17 dense/HC/shexp/`eh_proj` weights [38.25 MB] are `Q5_K` -> `eh_proj` at `NC=8` on accepted steps misses
+       `kepler_gemv` [`max_cols=4`] and falls back to slow `mmvq`, while `NC=2..4` `Q5_K` runs 1-col launch loops!
+       **Replaced by item 22:** repack `blk.40` dense `Q5_K -> Q8_0 (q8r)` at load time [+27 MB/card, lossless].)
+       **Draft head on ONE card**.
 9. [x] (0056 + 0057: pp2 30.3 -> 29.6 ms, pp3 42.3 -> **37.8 ms**, pp4 58.5 -> **45.6 ms**; CLI MTP step time -2.31 % on top of 0056's +2.70 %, 6-prompt mean **53.71 t/s**, peak **58.42**) **3-4 token verify**:
        (a) **DONE (0057)**: `kepler_gemv_q8r_t2` (2 threads per q8_0 block = 16 weights = LDG.128, x permanently in
        registers across persistent row groups, 1x exact I2F unpack across NC columns, butterfly warp reduce,
@@ -78,7 +86,7 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        (b) **DONE (0056)**: `kepler_gemv_q6_K_kq<NC,RPW,RB,MINB>` splits K=2048 across 4 warps (20 regs/col for x):
        lm_head NC=2 2868/1915 -> 1880/1859 us (K40m/K40c), NC=3 3602/2479 -> 2502/2446 us; CLI MTP 50.65 -> 52.02 t/s.
        Expert dedup across 3 tokens: only via staging active x columns in smem, <= ~1 ms, later.
-10. [ ] **Router `ffn_gate_inp` f32 -> f16** (84 -> 42 MB/token, mirrored), KLD check.
+10. [~] **Merged into item 6** (`bench/router_f16.cu` verified in-VRAM F16 conversion of `ffn_gate_inp`, 84 -> 42 MB/token mirrored).
 11. [ ] **Shape autotuner**: every real GEMV shape x config per device (sm_35 vs sm_37) at load, cached to a file;
        replaces hand-written row-count heuristics (configs differ up to 2.2x). Fold in the per-device mmid threshold:
        `kepler_mmid_gemm` is 2.5x slower on the K40m than on the K40c in prefill - GEMV for all batch sizes on the K40m.
@@ -133,6 +141,29 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        dense KLD +0.0035, lm_head +0.0001): -6 % bytes of the q8r weights and no per-32 f16 scale convert in the inner
        loop. Needs re-quantisation from BF16 (not from q8_0) and a KLD run; also a hint for the stage-3 format (scales
        per row or per 128-256 weights).
+21. [ ] **2-bit (or 1-bit) bit-plane sketch for TARGET `lm_head`** (HIGHEST PRIORITY): `q6_K_kq` still takes 1.88 ms on
+       2-tok verify (1.46 ms 1-tok, 2.50 ms 3-tok). 2-bit sketch (~64 MB/card) + exact `q6_K` rescore of top-256..512
+       takes ~0.5-0.65 ms for 2 cols -> **-1.2..1.4 ms/step (~+3.5-4.5 % MTP, +5 % plain)**; check KLD + top-k/temp>0
+       fallback (same prefilter_k guard as 0054).
+22. [ ] **Repack `blk.40` (1-layer MTP head) dense `Q5_K -> Q8_0 (q8r)` at load time**: 17 dense/HC/shexp/`eh_proj`
+       weights (38.25 MB total -> ~27 MB/card in `q8r`, lossless) unlock `q8r_t2` + `q8r_narrow_t2` + HC/shexp fusions
+       and eliminate the `eh_proj` (`NC=8`) `mmvq` fallback on 80-97 % of draft steps.
+23. [ ] **Gate 2nd MTP draft on `p_1` (not `p_2`) + re-test ngram/prompt-lookup** after 0056-0058 (`pp3` 37.8 ms,
+       `pp4` 45.6 ms, 0 graph rebuilds): launching draft step 2 only when `p_1 >= 0.90-0.95` eliminates wasted 2nd drafts;
+       0-ms ngram substitution/extension on long matches (`>= 6-8` tokens) for code/JSON/RAG.
+24. [ ] **Asymmetric Tensor Split for GDN / dense only (`7/9` GDN heads = 43.75/56.25 %, MoE stays 50/50)**: cuts K40m
+       critical path across 30 GDN layers, aligns card arrival at all 80 ARs, and unfreezes `KG_AR_FMT=1` (FP16 AR wire).
+25. [ ] **Additional Kepler / format / OS ideas to evaluate**:
+       - **Shared QSA row list across verify tokens** (`d8192+`, alongside item 5): union or reuse token-0 list to skip
+         2nd indexer/top-k and load K/V once across verify queries (KLD gate).
+       - **GDN state in FP16** (accumulate in FP32 regs, ~-0.25 ms/token, KLD test on long prompts).
+       - **Hybrid unpack pipe balancing** (`PRMT` + `I2F` + normalized `tex1Dfetch<float4>` in `bench/moeprod.cu`).
+       - **BC4 (Signed RGTC1) hardware TMU 4-bit expert decompression** (`TLD4`, 0 integer unpack ops; run CPU KLD
+         simulation first before any CUDA kernel).
+       - **OS/driver/HW (owner-only, not touched without explicit OK):** `/proc/cmdline` currently lacks `mitigations=off`
+         (easy free Ivy Bridge host win); check `lspci -vv` MPS/MRRS/ASPM as root; both K40s verified at full `875/3004 MHz`
+         under load (not stuck at 745 MHz); driver 470 P2P patch after Xeon E3-1220 v2 swap (`AR 18 -> 4-6 us`);
+         VBIOS OC (respecting K40m `cc 3.5` vs K40c `cc 3.7`).
 - Research list (RESEARCH.md section 4, measurements with existing tools): SER threshold KLD (B), pp512 kernel profile
   (D), two-turn server prefix-cache check (E), opthr LOP variant (J).
 - Wide-draft speculative (DFlash2 / ngram-mod) is blocked by the verify cost on Kepler (4 tokens = 2x one). Measured:
