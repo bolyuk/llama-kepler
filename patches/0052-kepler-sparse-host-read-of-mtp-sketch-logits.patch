@@ -1,0 +1,209 @@
+From 8f1e87ba2dac9a0b6e473c1ee20d34ff49697e9f Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 17 Dec 2026 12:53:05 +0100
+Subject: [PATCH] kepler: sparse host read of the MTP sketch head's logits
+
+Under -sm tensor every draft step copied the sketch head's whole logits row to
+the host: 485 KB per card, ~300 us on the K40c's x4 gen2 link (pinned), and
+99.8 % of it -inf. Now, when the read targets the same pinned host rows as the
+previous step and nothing else wrote there since, a one-block kernel writes -inf
+at the previous ~240 candidates and the new exact candidate logits directly
+through the UVA mapping. First read, a different destination, any other read
+into an overlapping host range, or a freed host buffer fall back to the full
+copy. The meta backend reads each device's part without switching devices, so
+the kernel launch sets the device. KG_SKETCH_SPARSE_OUT=0 disables it.
+
+CLI MTP n-max 1, 6 prompts: 49.48 -> 49.89 t/s (+0.8 %, every prompt faster),
+output byte-identical; llama-server 3 x 3 requests +1 %, identical draft and
+accept counts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu    |   7 ++
+ ggml/src/ggml-cuda/kepler-gemv.cu  | 100 +++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/kepler-gemv.cuh |   3 +
+ 3 files changed, 110 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 1d8bda8..80246cd 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1914,6 +1914,7 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
+ }
+ 
+ static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
++    ggml_cuda_kepler_sketch_host_free(buffer->context, buffer->size);
+     CUDA_CHECK(cudaFreeHost(buffer->context));
+ }
+ 
+@@ -2371,6 +2372,9 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+     GGML_ASSERT(!ggml_cuda_kepler_q8r_is(tensor) && "q8r: async read of a repacked weight");
+ 
++    if (ggml_cuda_kepler_sketch_get(cuda_ctx->device, cuda_ctx->stream(), tensor->data, offset, size, 1, data)) {
++        return;
++    }
+     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+ }
+ 
+@@ -2394,6 +2398,9 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+ 
++    if (ggml_cuda_kepler_sketch_get(cuda_ctx->device, cuda_ctx->stream(), tensor->data, offset, size, n_copies, data)) {
++        return;
++    }
+     CUDA_CHECK(cudaMemcpy2DAsync(
+         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+ }
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 2e9661f..69f34d3 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -2319,8 +2319,22 @@ struct kgs_sketch {
+     uint32_t * bits  = nullptr;
+     float    * scale = nullptr;
+     int      * cand  = nullptr;
++    int      * prev  = nullptr; // candidates of the last sparse logits read (KG_SKETCH_SPARSE_OUT)
+     int        nblk  = 0;
+ };
++
++// Last sketch output per device, for the sparse logits read below.
++struct kgs_out_state {
++    const void * y     = nullptr; // dst->data of the last kgs_run
++    int          nrows = 0;
++    const int  * cand  = nullptr;
++    int        * prev  = nullptr;
++    int          ncand = 0;
++    void       * host  = nullptr; // host rows holding -inf except at prev (valid only while nothing else wrote there)
++    size_t       hsize = 0;
++    bool         valid = false;
++};
++static kgs_out_state g_kgs_out[GGML_CUDA_MAX_DEVICES];
+ static std::mutex kgs_mtx;
+ static std::map<std::pair<int, const void *>, kgs_sketch> kgs_cache;
+ 
+@@ -2340,6 +2354,11 @@ void ggml_cuda_kepler_sketch_forget(int device, const void * base, size_t size)
+             CUDA_CHECK(cudaFree(it->second.bits));
+             CUDA_CHECK(cudaFree(it->second.scale));
+             CUDA_CHECK(cudaFree(it->second.cand));
++            CUDA_CHECK(cudaFree(it->second.prev));
++            kgs_out_state & os = g_kgs_out[device];
++            if (os.cand == it->second.cand) {
++                os = kgs_out_state();
++            }
+             it = kgs_cache.erase(it);
+         } else {
+             ++it;
+@@ -2376,6 +2395,7 @@ static void kgs_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, c
+             CUDA_CHECK(cudaMalloc(&sk.bits, (size_t) nrows * K / 8));
+             CUDA_CHECK(cudaMalloc(&sk.scale, (size_t) nrows * sizeof(float)));
+             CUDA_CHECK(cudaMalloc(&sk.cand, (size_t) sk.nblk * KGS_T * sizeof(int)));
++            CUDA_CHECK(cudaMalloc(&sk.prev, (size_t) sk.nblk * KGS_T * sizeof(int)));
+             CUDA_CHECK(cudaMalloc(&part, (size_t) NP * K * sizeof(float)));
+             CUDA_CHECK(cudaMalloc(&mu, (size_t) K * sizeof(float)));
+             cudaStream_t st = cudaStreamPerThread;
+@@ -2407,6 +2427,86 @@ static void kgs_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, c
+     }
+     kgs_rescore<<<sk.nblk*KGS_T, 256, 0, stream>>>((const char *) src0->data, rs, nb, x, sk.cand, y);
+     CUDA_CHECK(cudaGetLastError());
++    kgs_out_state & os = g_kgs_out[ctx.device];
++    if (os.cand != sk.cand || os.y != dst->data || os.nrows != nrows) {
++        os.valid = false;
++    }
++    os.y     = dst->data;
++    os.nrows = nrows;
++    os.cand  = sk.cand;
++    os.prev  = sk.prev;
++    os.ncand = sk.nblk*KGS_T;
++}
++
++// A pinned host buffer is freed: a new one may come back at the same address (and zeroed), so forget the rows.
++void ggml_cuda_kepler_sketch_host_free(const void * base, size_t size) {
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
++        kgs_out_state & os = g_kgs_out[d];
++        if (os.host != nullptr && (const char *) os.host < (const char *) base + size &&
++                (const char *) base < (const char *) os.host + os.hsize) {
++            os.host  = nullptr;
++            os.valid = false;
++        }
++    }
++}
++
++// host[prev] = -inf, then host[cand] = y[cand]: one block, the clears finish before the writes (ids may repeat)
++static __global__ void kgs_sparse_out(float * host, int * prev, const int * cand, const float * y, const int n, const int nrows) {
++    for (int i = threadIdx.x; i < n; i += blockDim.x) {
++        const int r = prev[i];
++        if (r >= 0 && r < nrows) {
++            host[r] = -INFINITY;
++        }
++    }
++    __syncthreads();
++    for (int i = threadIdx.x; i < n; i += blockDim.x) {
++        const int r = cand[i];
++        if (r >= 0 && r < nrows) {
++            host[r] = y[r];
++        }
++        prev[i] = r;
++    }
++}
++
++// The sketch head's logits row is -inf except at the ~240 exactly rescored candidates, yet a plain read copies the
++// whole row (485 KB per card, ~300 us over the K40c's x4 gen2 link) every draft step. When the read targets pinned
++// host memory that already holds the previous step's row (-inf except at the previous candidates) and nothing else
++// wrote into that host range since, only the changed entries are written, by a kernel through the UVA mapping.
++// Returns true when it handled the read. Any other read into an overlapping host range invalidates the state.
++bool ggml_cuda_kepler_sketch_get(int device, cudaStream_t stream, const void * src, size_t offset, size_t size,
++        size_t n_copies, void * host) {
++    static const bool on = !getenv("KG_SKETCH_SPARSE_OUT") || atoi(getenv("KG_SKETCH_SPARSE_OUT")) != 0;
++    kgs_out_state & os = g_kgs_out[device];
++    if (os.host != nullptr) {
++        const char * h0 = (const char *) host, * h1 = h0 + size*n_copies;
++        const char * s0 = (const char *) os.host, * s1 = s0 + os.hsize;
++        if (h0 < s1 && s0 < h1 && !(src == os.y && host == os.host)) {
++            os.valid = false; // someone else writes into the tracked rows
++        }
++    }
++    if (!on || os.y == nullptr || src != os.y || offset != 0 || n_copies != 1 || size != (size_t) os.nrows*sizeof(float)) {
++        return false;
++    }
++    if (!os.valid || host != os.host) {
++        cudaPointerAttributes attr;
++        if (cudaPointerGetAttributes(&attr, host) != cudaSuccess || attr.type != cudaMemoryTypeHost) {
++            (void) cudaGetLastError();
++            return false; // pageable destination: plain copy
++        }
++        CUDA_CHECK(cudaMemcpyAsync(host, src, size, cudaMemcpyDeviceToHost, stream));
++        CUDA_CHECK(cudaMemcpyAsync(os.prev, os.cand, (size_t) os.ncand*sizeof(int), cudaMemcpyDeviceToDevice, stream));
++        os.host  = host;
++        os.hsize = size;
++        os.valid = true;
++        return true;
++    }
++    int prev_dev = 0;
++    CUDA_CHECK(cudaGetDevice(&prev_dev)); // the meta backend reads every device's part without switching devices
++    ggml_cuda_set_device(device);
++    kgs_sparse_out<<<1, 256, 0, stream>>>((float *) host, os.prev, os.cand, (const float *) src, os.ncand, os.nrows);
++    CUDA_CHECK(cudaGetLastError());
++    ggml_cuda_set_device(prev_dev);
++    return true;
+ }
+ 
+ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cuh b/ggml/src/ggml-cuda/kepler-gemv.cuh
+index 03bbb78..c2282c8 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cuh
++++ b/ggml/src/ggml-cuda/kepler-gemv.cuh
+@@ -18,6 +18,9 @@ bool ggml_cuda_kepler_q8r_prepare(int device, const ggml_tensor * src0);
+ bool ggml_cuda_kepler_q8r_is(const ggml_tensor * t);
+ void ggml_cuda_kepler_q8r_forget(const void * base, size_t size);
+ void ggml_cuda_kepler_sketch_forget(int device, const void * base, size_t size);
++void ggml_cuda_kepler_sketch_host_free(const void * base, size_t size);
++bool ggml_cuda_kepler_sketch_get(int device, cudaStream_t stream, const void * src, size_t offset, size_t size,
++        size_t n_copies, void * host);
+ void ggml_cuda_kepler_q8r_unpack_host(const ggml_tensor * t, void * data);
+ template <typename T> void ggml_cuda_kepler_q8r_to(const ggml_tensor * src0, T * y, cudaStream_t stream);
+ bool ggml_cuda_kepler_q8r_get_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+-- 
+2.34.1
+

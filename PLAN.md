@@ -4,7 +4,7 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-17, patches up to 0051)
+## Status (2026-12-17, patches up to 0052)
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
   original MTP head (the unsloth Dec-7 head does not help n-max 1). K40m CPU x16, K40c CPU 00:06.0 x4, Celeron G1610.
 - llama-bench tg128 44.8 (d0), 42.85 (d8192, 0048-0050); pp512 ~245-250. CLI MTP 50.0-50.1.
@@ -112,7 +112,8 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        uid-keyed cache (uid, subgraphs, stc slot) with N stc_compute slots instead of one uid + 2 slots. ggml-cuda's
        `cuda_graphs` map (key nodes[0]) then holds 81 x 3 graphs. Also removes the draft context's 1 vs 2..3 rebuilds. Economics even then: a 2nd draft costs ~11 ms verify + ~4.5 ms draft now (~55 t/s
        marginal vs ~50 average, so +1-3 % at best); it pays only after items 8 and 9 (~7-8 ms -> +10-15 %).
-18. [ ] **Logits D2H under tensor mode (measured, high value)**: `-bs` is off in tensor mode (llama-context.cpp:1766),
+18. [~] (a done in 0052: +0.8 % MTP; buf_output is pinned CUDA_Host, the meta backend reads both halves async)
+       **Logits D2H under tensor mode (measured, high value)**: `-bs` is off in tensor mode (llama-context.cpp:1766),
        so every step copies the full per-card logits rows to the host (`bench/d2h.cu`, 124160 floats per token per
        card): K40c on the x4 gen2 link 409 / 815 / 1013 us for 1 / 2 / 3 tokens (pageable, 1.2-1.5 GB/s; pinned
        296 / 587 / 878), K40m 196 / 385 / 555 (pinned 80 / 155 / 229). Per MTP step (draft 1 + verify 2) ~1.2-1.8 ms of
@@ -121,8 +122,9 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        (a) draft: `kgs_rescore` already holds the 240 exact candidates -> emit {id, logit} pairs (2 KB) instead of
        writing -inf rows; host scatters them into a -inf output buffer (clear the previous ids). (b) verify: per-card
        top-M (M = 0036's prefilter_k, exact under the same sampler conditions) -> pinned buffer, merge on the host.
-       Check first whether the meta backend copies the two halves sequentially (`ggml_backend_tensor_get_2d`,
-       ggml-backend-meta.cpp:1842) - pinned + async per card already halves it.
+       Next: deliver {id, logit} through llama's sampled-candidates path (`llama_get_sampled_logits_ith` /
+       `_candidates_ith`, `common_sampler::set_logits` builds cur from them) - removes the CPU scan of 248k (~0.18 ms
+       per step) too; for verify the per-card top-M must be >= the sampler's prefilter_k (0036 conditions).
 19. [ ] **Mirrored hc weights first in the format work**: hc_down_inject (80 x 8192 x 260) + hc_up (80 x 256 x 8192)
        in q8_0 are ~359 MB read by EACH card per token (of ~1.7 GB; RESULTS: hc_down 1.4 + hc_pre 1.0 ms mirrored),
        twice the per-card gain per bit of split weights. They feed the hc gates (sigmoid), maybe tolerant: KLD of
@@ -159,6 +161,7 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 
 
 ## Done / closed (details in RESULTS.md)
+- 2026-12-17: **0052** sparse host read of the sketch head logits (+0.8 % MTP).
 - 2026-12-17: **0051** bit-plane MTP sketch scorer (+1 % MTP t/s), top-k k>=ncols path, deferred-AR graph checks.
 - 2026-12-17: **0050** top-k early exit when the prefix bin holds exactly k: tg d0 +1.5 %, d8192 +0.7 %.
 - 2026-12-17: **0049** FA tile ncols-8 config 32x64 K tile (sparse kernel smem 42.5 -> 17.9 KB, 2 blocks/SM on the

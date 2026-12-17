@@ -884,4 +884,16 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   buffer, the same address every 2nd AR). Kept the system fence; a cheaper safe variant would read the peer data
   with `ld.global.cv` (`__ldcv`) - only together with the LL-AR rewrite (queue 4).
 
-**Fastest config now (2026-12-17, 0046 + 0048-0051: llama-bench tg128 @ d0 44.8, @ d8192 42.85; original MTP head stays): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0046), K40m CPU x16 + K40c CPU x4: CLI MTP 50.0-50.1 t/s, llama-bench tg 44.3-44.5, pp512 ~250 (0046).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
+### Logits D2H under tensor mode + patch 0052 (2026-12-17)
+- `bench/d2h.cu`, logits rows of one card (124160 floats per token), 1 / 2 / 3 tokens: K40c (x4 gen2) pageable 409 /
+  815 / 1013 us, pinned 296 / 587 / 878 us (1.7 GB/s); K40m pinned 80 / 155 / 229 us. llama's output buffer is
+  `CUDA_Host` (pinned) and the meta backend reads both halves asynchronously, so the K40c part is what counts.
+- 0052: the sketch head's row is -inf except at ~240 exact candidates; when the read goes to the same pinned host
+  rows as the step before (and nothing else wrote there - other reads into the range and host buffer frees
+  invalidate), a one-block kernel writes -inf at the previous candidates and the new logits through the UVA mapping
+  (~1 KB over PCIe instead of 485 KB). CLI MTP 6 prompts 49.48 -> 49.89 t/s (+0.8 %, every prompt faster),
+  byte-identical; server 3 x 3 +1 % with identical draft / accept counts. The CPU scan of the 248k row (~0.18 ms)
+  remains - next step via llama's sampled-candidates path (`llama_get_sampled_candidates_ith`, used by
+  `common_sampler::set_logits`), which also suits the verify top-K (PLAN 18b).
+
+**Fastest config now (2026-12-17, 0046 + 0048-0052: llama-bench tg128 @ d0 44.8, @ d8192 42.85; original MTP head stays): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0046), K40m CPU x16 + K40c CPU x4: CLI MTP 50.0-50.1 t/s, llama-bench tg 44.3-44.5, pp512 ~250 (0046).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
