@@ -1,0 +1,248 @@
+From c6b1abdc5dba7042eee150719284c39b0ed66d90 Mon Sep 17 00:00:00 2001
+From: Gemini <gemini@bolyuk.org>
+Date: Thu, 17 Dec 2026 19:34:25 +0100
+Subject: [PATCH] kepler: deferred AllReduce ld.cv acquire, 4 flags, optional
+ 16-bit wire
+
+- Replace the 3rd __threadfence_system() after the flag spin in deferred
+  AllReduce with ld.global.cv bypass loads (kg_ar_ld_cv_f4 / _u2) and reduce
+  arrival flags from 8 to 4 (KG_AR_DT_FLAGS=4): -1.5 us/AR standalone
+  (19.4 -> 18.0 us 1 tok, 29.4 -> 27.9 us 2 tok, 39.5 -> 37.9 us 3 tok),
+  100% bit-identical F32.
+- Add opt-in KG_AR_FMT=1 (FP16) and 2 (BF16) half-wire staging with symmetric
+  q(mine)+q(peer) rounding for cross-card bit identity (default 0 = exact F32).
+  Standalone half-wire cuts AR to 12.8/17.8/22.8 us, but end-to-end gain on
+  K40m(x16)+K40c(x4) is only +0.3-0.5% because K40c arrives early and K40m
+  (x16, 6 GB/s) is on the critical path; FP16 KLD is clean (same top-1 99.21%,
+  mean KLD 0.0091) while BF16 is worse (96.83%).
+- Literal LL-64 ({val, token} 8B) tested negative in bench/arll.cu (19.4 ->
+  22.8 us 1 tok, 29.4 -> 39.9 us 2 tok) due to 2x PCIe bytes on K40c x4.
+- Set __launch_bounds__(BS, 2) on kg_ar_hc_post_rms_norm_f32 so all 9 kg_ar_*
+  kernels compile with STACK:0 LOCAL:0.
+---
+ ggml/src/ggml-cuda/allreduce.cu  | 26 +++++++---
+ ggml/src/ggml-cuda/allreduce.cuh | 83 ++++++++++++++++++++++++++++++--
+ ggml/src/ggml-cuda/dsv4-hc.cu    | 20 +++++---
+ 3 files changed, 111 insertions(+), 18 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index 7f3026a..1d84fba 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -349,21 +349,28 @@ ggml_cuda_ar_pending & ggml_cuda_ar_pending_get(int device) {
+     return g_ar_pending[device];
+ }
+ 
++template <int FMT>
+ static __global__ void kg_ar_dt_kernel(float * buf, const int count4, const ggml_cuda_ar_dev_args a) {
+     const int token = kg_ar_dt_token(a);
+     const int slot  = token & 1;
+-    float4       * hm = (float4 *) (a.host_mine + (size_t) slot*KG_AR_DT_MAX_ELEMS);
+-    const float4 * ho = (const float4 *) (a.host_other + (size_t) slot*KG_AR_DT_MAX_ELEMS);
+-    float4       * b4 = (float4 *) buf;
++    float       * hm = a.host_mine  + (size_t) slot*KG_AR_DT_MAX_ELEMS;
++    const float * ho = a.host_other + (size_t) slot*KG_AR_DT_MAX_ELEMS;
++    float4      * b4 = (float4 *) buf;
+     const int gtid = blockIdx.x*blockDim.x + threadIdx.x;
+     const int gnt  = gridDim.x*blockDim.x;
+     for (int i = gtid; i < count4; i += gnt) {
+-        hm[i] = b4[i];
++        float4 l = b4[i];
++        kg_ar_stage4<FMT>(hm, i, l);
+     }
+     kg_ar_dt_exchange(a, token);
+     for (int i = gtid; i < count4; i += gnt) {
+-        const float4 o = ho[i];
+-        const float4 l = b4[i];
++        const float4 o = kg_ar_recv4<FMT>(ho, i);
++        float4 l = b4[i];
++        if constexpr (FMT == 1) {
++            l = kg_ar_fp16x4_to_f4(kg_ar_f4_to_fp16x4(l));
++        } else if constexpr (FMT == 2) {
++            l = kg_ar_bf16x4_to_f4(kg_ar_f4_to_bf16x4(l));
++        }
+         b4[i] = make_float4(l.x + o.x, l.y + o.y, l.z + o.z, l.w + o.w);
+     }
+     kg_ar_dt_finish(a, token);
+@@ -378,7 +385,12 @@ void ggml_cuda_ar_flush_pending(int device) {
+     int prev = 0;
+     CUDA_CHECK(cudaGetDevice(&prev));
+     ggml_cuda_set_device(device);
+-    kg_ar_dt_kernel<<<KG_AR_DT_FLAGS, 128, 0, pd.stream>>>((float *) pd.t->data, (int) (ggml_nelements(pd.t)/4), pd.a);
++    const int count4 = (int) (ggml_nelements(pd.t)/4);
++    switch (kg_ar_dt_fmt()) {
++        case 1:  kg_ar_dt_kernel<1><<<KG_AR_DT_FLAGS, 256, 0, pd.stream>>>((float *) pd.t->data, count4, pd.a); break;
++        case 2:  kg_ar_dt_kernel<2><<<KG_AR_DT_FLAGS, 256, 0, pd.stream>>>((float *) pd.t->data, count4, pd.a); break;
++        default: kg_ar_dt_kernel<0><<<KG_AR_DT_FLAGS, 256, 0, pd.stream>>>((float *) pd.t->data, count4, pd.a); break;
++    }
+     CUDA_CHECK(cudaGetLastError());
+     ggml_cuda_set_device(prev);
+ }
+diff --git a/ggml/src/ggml-cuda/allreduce.cuh b/ggml/src/ggml-cuda/allreduce.cuh
+index ccbc051..1ce1038 100644
+--- a/ggml/src/ggml-cuda/allreduce.cuh
++++ b/ggml/src/ggml-cuda/allreduce.cuh
+@@ -35,11 +35,17 @@ bool ggml_cuda_ar_allreduce(
+ // Protocol shared by every kernel using these buffers: the data index in the host buffer is the linear element index,
+ // a kernel signals all KG_AR_DT_FLAGS arrival flags (block b signals flags f with f % gridDim.x == b, after writing
+ // its share) and waits on all of the peer's flags before reading, so the plain and the fused kernel can be mixed.
+-#define KG_AR_DT_FLAGS      8
++#define KG_AR_DT_FLAGS      4
+ #define KG_AR_DT_FLAG_INTS  16                                // 64 bytes per flag
+ #define KG_AR_DT_SLOT_INTS  (KG_AR_DT_FLAGS*KG_AR_DT_FLAG_INTS)
+ #define KG_AR_DT_MAX_ELEMS  (16*1024)                         // 64 KB of F32 per slot
+ 
++// wire format for deferred AllReduce (KG_AR_FMT env: 0 = F32 + ld.cv [default], 1 = FP16 + ld.cv, 2 = BF16 + ld.cv)
++inline int kg_ar_dt_fmt() {
++    static const int fmt = getenv("KG_AR_FMT") ? atoi(getenv("KG_AR_FMT")) : 0;
++    return fmt;
++}
++
+ struct ggml_cuda_ar_dev_args {
+     int         * ctr;        // device memory: [0] last token, [1] blocks done
+     float       * host_mine;  // slot s at + s*KG_AR_DT_MAX_ELEMS (device pointer of mapped host memory)
+@@ -71,7 +77,79 @@ static __device__ __forceinline__ int kg_ar_dt_token(const ggml_cuda_ar_dev_args
+     return *(const volatile int *) a.ctr + 1;
+ }
+ 
+-// after phase 1 of every block: signal my flags, wait for all of the peer's
++static __device__ __forceinline__ float4 kg_ar_ld_cv_f4(const float4 * p) {
++    float4 r;
++    asm volatile("ld.global.cv.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p));
++    return r;
++}
++
++static __device__ __forceinline__ uint2 kg_ar_ld_cv_u2(const uint2 * p) {
++    uint2 r;
++    asm volatile("ld.global.cv.v2.u32 {%0,%1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
++    return r;
++}
++
++static __device__ __forceinline__ uint16_t kg_ar_f32_to_bf16(float f) {
++    const uint32_t u = __float_as_uint(f);
++    return (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
++}
++
++static __device__ __forceinline__ float kg_ar_bf16_to_f32(uint16_t b) {
++    return __uint_as_float(((uint32_t) b) << 16);
++}
++
++static __device__ __forceinline__ uint2 kg_ar_f4_to_bf16x4(float4 v) {
++    return make_uint2(
++        (uint32_t) kg_ar_f32_to_bf16(v.x) | ((uint32_t) kg_ar_f32_to_bf16(v.y) << 16),
++        (uint32_t) kg_ar_f32_to_bf16(v.z) | ((uint32_t) kg_ar_f32_to_bf16(v.w) << 16));
++}
++
++static __device__ __forceinline__ float4 kg_ar_bf16x4_to_f4(uint2 p) {
++    return make_float4(
++        kg_ar_bf16_to_f32((uint16_t) (p.x & 0xFFFFu)), kg_ar_bf16_to_f32((uint16_t) (p.x >> 16)),
++        kg_ar_bf16_to_f32((uint16_t) (p.y & 0xFFFFu)), kg_ar_bf16_to_f32((uint16_t) (p.y >> 16)));
++}
++
++static __device__ __forceinline__ uint2 kg_ar_f4_to_fp16x4(float4 v) {
++    return make_uint2(
++        (uint32_t) __half_as_ushort(__float2half(v.x)) | ((uint32_t) __half_as_ushort(__float2half(v.y)) << 16),
++        (uint32_t) __half_as_ushort(__float2half(v.z)) | ((uint32_t) __half_as_ushort(__float2half(v.w)) << 16));
++}
++
++static __device__ __forceinline__ float4 kg_ar_fp16x4_to_f4(uint2 p) {
++    return make_float4(
++        __half2float(__ushort_as_half((uint16_t) (p.x & 0xFFFFu))), __half2float(__ushort_as_half((uint16_t) (p.x >> 16))),
++        __half2float(__ushort_as_half((uint16_t) (p.y & 0xFFFFu))), __half2float(__ushort_as_half((uint16_t) (p.y >> 16))));
++}
++
++// stage 4 floats into host slot; for 16-bit wire formats, round xs in place so both cards compute q(a)+q(b) bit-identically
++template <int FMT>
++static __device__ __forceinline__ void kg_ar_stage4(float * slot_mine, const int idx4, float4 & xs) {
++    if constexpr (FMT == 1) {
++        const uint2 q = kg_ar_f4_to_fp16x4(xs);
++        ((uint2 *) slot_mine)[idx4] = q;
++        xs = kg_ar_fp16x4_to_f4(q);
++    } else if constexpr (FMT == 2) {
++        const uint2 q = kg_ar_f4_to_bf16x4(xs);
++        ((uint2 *) slot_mine)[idx4] = q;
++        xs = kg_ar_bf16x4_to_f4(q);
++    } else {
++        ((float4 *) slot_mine)[idx4] = xs;
++    }
++}
++
++template <int FMT>
++static __device__ __forceinline__ float4 kg_ar_recv4(const float * slot_other, const int idx4) {
++    if constexpr (FMT == 1) {
++        return kg_ar_fp16x4_to_f4(kg_ar_ld_cv_u2((const uint2 *) slot_other + idx4));
++    } else if constexpr (FMT == 2) {
++        return kg_ar_bf16x4_to_f4(kg_ar_ld_cv_u2((const uint2 *) slot_other + idx4));
++    } else {
++        return kg_ar_ld_cv_f4((const float4 *) slot_other + idx4);
++    }
++}
++
++// after phase 1 of every block: signal my flags, wait for all of the peer's (reads use ld.global.cv -> no 3rd fence)
+ static __device__ __forceinline__ void kg_ar_dt_exchange(const ggml_cuda_ar_dev_args & a, const int token) {
+     const int slot = token & 1;
+     __threadfence_system();
+@@ -87,7 +165,6 @@ static __device__ __forceinline__ void kg_ar_dt_exchange(const ggml_cuda_ar_dev_
+         }
+     }
+     __syncthreads();
+-    __threadfence_system();
+ }
+ 
+ // last block to finish publishes the token for the next kernel on this stream
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index 4f6805f..d33c095 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -547,8 +547,8 @@ static __global__ void __launch_bounds__(BS) dsv4_hc_post_rms_norm_split_f32(
+ // Phase 1 stages this device's row of x, the exchange waits for the peer's whole tensor, then x = mine + peer (the same
+ // add as the plain AR kernel) feeds the unchanged hc_post + norm math, so the result is bit-identical to AR -> hc_post.
+ // x is written back (it is the AR result) unless the allocator let dst / xn reuse its memory (write_x = false).
+-template <int BS, int HC, int V4>
+-static __global__ void __launch_bounds__(BS) kg_ar_hc_post_rms_norm_f32(
++template <int BS, int HC, int V4, int FMT>
++static __global__ void __launch_bounds__(BS, 2) kg_ar_hc_post_rms_norm_f32(
+         float * x, const bool write_x, const float * residual, const float * post, const float * gamma,
+         float * dst, float * xn, const int n_embd,
+         const int64_t sr1, const int64_t sr2, const int64_t sp0, const int64_t sp1,
+@@ -557,19 +557,20 @@ static __global__ void __launch_bounds__(BS) kg_ar_hc_post_rms_norm_f32(
+     const int t = blockIdx.x, tid = threadIdx.x;
+     const int token = kg_ar_dt_token(a);
+     const int slot  = token & 1;
+-    float4       * xr = (float4 *) (x + (int64_t) t*n_embd);
+-    float4       * hm = (float4 *) (a.host_mine  + (size_t) slot*KG_AR_DT_MAX_ELEMS + (size_t) t*n_embd);
+-    const float4 * ho = (const float4 *) (a.host_other + (size_t) slot*KG_AR_DT_MAX_ELEMS + (size_t) t*n_embd);
++    float4      * xr = (float4 *) (x + (int64_t) t*n_embd);
++    float       * hm = a.host_mine  + (size_t) slot*KG_AR_DT_MAX_ELEMS;
++    const float * ho = a.host_other + (size_t) slot*KG_AR_DT_MAX_ELEMS;
++    const int base4  = t * (n_embd / 4);
+     float4 xs[V4];
+ #pragma unroll
+     for (int k = 0; k < V4; ++k) {
+         xs[k] = xr[tid + k*BS];
+-        hm[tid + k*BS] = xs[k];
++        kg_ar_stage4<FMT>(hm, base4 + tid + k*BS, xs[k]);
+     }
+     kg_ar_dt_exchange(a, token);
+ #pragma unroll
+     for (int k = 0; k < V4; ++k) {
+-        const float4 o = ho[tid + k*BS];
++        const float4 o = kg_ar_recv4<FMT>(ho, base4 + tid + k*BS);
+         xs[k] = make_float4(xs[k].x + o.x, xs[k].y + o.y, xs[k].z + o.z, xs[k].w + o.w);
+     }
+ 
+@@ -679,7 +680,10 @@ bool ggml_cuda_op_dsv4_hc_post_rms_norm(ggml_backend_cuda_context & ctx, ggml_te
+             return false;
+         }
+         const bool write_x = !kg_overlap(x, dst) && !kg_overlap(x, mul);
+-        auto kf = n_embd == 4*BS ? kg_ar_hc_post_rms_norm_f32<BS, HC, 1> : kg_ar_hc_post_rms_norm_f32<BS, HC, 2>;
++        const int fmt = kg_ar_dt_fmt();
++        auto kf = n_embd == 4*BS
++            ? (fmt == 1 ? kg_ar_hc_post_rms_norm_f32<BS, HC, 1, 1> : fmt == 2 ? kg_ar_hc_post_rms_norm_f32<BS, HC, 1, 2> : kg_ar_hc_post_rms_norm_f32<BS, HC, 1, 0>)
++            : (fmt == 1 ? kg_ar_hc_post_rms_norm_f32<BS, HC, 2, 1> : fmt == 2 ? kg_ar_hc_post_rms_norm_f32<BS, HC, 2, 2> : kg_ar_hc_post_rms_norm_f32<BS, HC, 2, 0>);
+         kf<<<n_tokens, BS, 0, ctx.stream()>>>(
+                 (float *) x->data, write_x, (const float *) residual->data, (const float *) post->data,
+                 (const float *) gamma->data, (float *) dst->data, (float *) mul->data, (int) n_embd,
+-- 
+2.34.1
+

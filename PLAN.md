@@ -4,13 +4,14 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-17, patches up to 0058)
+## Status (2026-12-17, patches up to 0060)
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
   original MTP head (the unsloth Dec-7 head does not help n-max 1). K40m CPU x16, K40c CPU 00:06.0 x4, Celeron G1610.
-- llama-bench tg128 44.8 (d0), 42.85 (d8192, 0048-0050); pp512 ~245-250; pp2/pp3/pp4 29.6 / 37.8 / 45.6 ms (0057).
+- llama-bench tg128 44.0-44.8 (d0, 0059 fixes 0058 regression), 42.85 (d8192, 0048-0050); pp512 ~245-250; pp2/pp3/pp4 29.6 / 37.8 / 45.6 ms (0057).
+  `llama-server` plain decode warm mean **46.37 t/s** (0060).
   CLI MTP **53.71** raw 6-prompt mean after 0057 (+2.31 % step-time reduction; byte-identical p2 56.85->58.29, p5 54.98->56.23; peak **58.42 t/s**).
-  llama-server MTP (`srvhash` 3x3 warm r2+r3 mean after 0056-0058): **54.43 t/s** (`52.8-56.9`, peak `tg_3s` **60.86 t/s**);
-  variable-length `p_min`-gated n-max 2 recovered from 19.55 -> **45.57 t/s** (2.33x, 0058).
+  llama-server MTP (`srvhash` 3x3 warm r2+r3 mean after 0059-0060): **54.94 t/s** (`53.3-57.4`, +0.94 % over 0058 with identical draft/accept; peak `tg_3s` **60.86 t/s**);
+  variable-length `p_min`-gated n-max 2 recovered from 19.55 -> **45.55 t/s** (2.33x, 0058+0059).
 - Stock unsloth UD-IQ4_XS for comparison: tg 27.5 (its IQ4_XS gate/up miss our Kepler GEMV paths).
 
 ## Limits (per token, `-sm tensor -ts 50/50`)
@@ -39,9 +40,14 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        wait; (b) drop the third `__threadfence_system()` after the spin (allreduce.cuh:90), `ld.cg` / `__threadfence()`
        before reading the peer data is enough; (c) correctness: `graph->ar_prefix` is a bool - check the pending AR's
        tensor / ctr at replay; `ggml_cuda_ar_pipeline_free` must clear `g_ar_pending[dev]`.
-4. [ ] **LL-style AllReduce** (NCCL "LL" idea): 8-byte {value, token} words, the peer polls the data itself - no flag
-       write + fence, one PCIe round trip instead of two. Decode AR 8 KB -> 16 KB on the wire, latency-bound anyway.
-       Est. 2-4 us of ~18 us per AR x 80 = ~1 %. Same exchange helper as 0046, so do it together with item 3.
+4. [x] (0060: **CLOSED / DONE** — literal LL-64 `{val, token}` 8B tested **negative** in `bench/arll.cu`: 19.4->22.8 us 1 tok,
+       29.4->39.9 us 2 tok, 39.5->58.3 us 3 tok due to 2x wire bytes on K40c PCIe 2.0 x4; implemented **`ld.global.cv`
+       acquire (drops 3rd `__threadfence_system()`) + 4 flags (`KG_AR_DT_FLAGS=4`)**: -1.5 us/AR standalone [19.4->18.0 /
+       29.4->27.9 / 39.5->37.9 us], bit-identical F32, `llama-server` MTP warm mean 54.43 -> **54.94 t/s** [+0.94 %],
+       plain server **46.37 t/s**; also added opt-in `KG_AR_FMT=1/2` [FP16/BF16 half-wire, symmetric `q(a)+q(b)` rounding]:
+       standalone 12.8/17.8/22.8 us, FP16 KLD clean [same top-1 99.21 %, mean KLD 0.0091], BF16 worse [96.83 %], but
+       end-to-end gain only +0.3-0.5 % because K40c arrives early and K40m x16 [6 GB/s] is on the critical path -> kept
+       default `KG_AR_FMT=0`; all 9 `kg_ar_*` kernels `STACK:0 LOCAL:0`) **LL-style AllReduce**.
 5. [ ] **QSA attention at depth, rest**: after 0049 the sparse `flash_attn_tile<256,256,1,8>` rows kernel still reads
        ~2.1k listed K/V rows (~1 MB per device per layer) at ~10-20 GB/s, ~1 ms per token per device from 2k context.
        Decode-specific rows kernel (8 GQA heads x 1 query, rows streamed with 128-bit loads, more KV splits per SM).
@@ -147,6 +153,8 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 
 
 ## Done / closed (details in RESULTS.md)
+- 2026-12-17: **0060** deferred AllReduce `ld.cv` acquire (drops 3rd system fence) + 4 flags + opt-in `KG_AR_FMT=1/2` (LL-64 negative on K40c x4; FP16/BF16 half-wire +0.3-0.5 % end-to-end so default exact F32): `llama-server` MTP warm mean 54.43 -> **54.94 t/s (+0.94 %)**, plain server **46.37 t/s**; all 9 `kg_ar_*` kernels `STACK:0 LOCAL:0`.
+- 2026-12-17: **0059** `0058` follow-up (`n_stc_slots = 2` on private compute buffers + `seen_multi_tok` guard): restores `llama-bench tg128` (`42.78 -> 44.02 t/s` vs `43.95` with `gc=0`) while keeping variable-length MTP 2.33x speedup (`45.55 t/s`, byte-identical).
 - 2026-12-17: **0058** per-`n_tokens` decode graph cache (`llama_context` + `ggml-backend-meta`): fixes variable draft-length collapse (`p1 n-max 2 p_min=0.70` 19.55 -> **45.57 t/s**, 2.33x, byte-identical); `llama-server` MTP n-max 1 warm mean 52.92 -> **54.43 t/s (+2.85 %)**, peak `tg_3s` **60.86 t/s**.
 - 2026-12-17: **0057** q8r_t2 + narrow_t2 multi-column GEMV (NC=2..4, K=256..8192 + shexp GLU, zero spills): llama-bench pp2/pp3/pp4 30.3->29.6 / 42.3->37.8 / 58.5->45.6 ms (+2.3 / +12.1 / +28.3 %); CLI MTP step time -2.31 % (byte-identical p2 56.85->58.29, p5 54.98->56.23; 6-prompt raw mean **53.71 t/s**, peak **58.42**); KLD noise floor (same top-1 98.41 %).
 - 2026-12-17: **0056** q6_K lm_head K-split GEMV (NC=1..4): K40m NC=2 2868 -> 1880 us, NC=3 3602 -> 2502 us; CLI MTP 6-prompt mean **50.65 -> 52.02 t/s (+2.70 %)**, byte-identical; tg128 +0.3 %.

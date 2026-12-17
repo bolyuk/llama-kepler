@@ -1,0 +1,119 @@
+From dc8d0b51db407fb61bb61a17ce1f7afee3c6118b Mon Sep 17 00:00:00 2001
+From: Gemini <gemini@bolyuk.org>
+Date: Thu, 17 Dec 2026 19:34:25 +0100
+Subject: [PATCH] kepler: fix tg128 regression in decode graph cache (0058
+ follow-up)
+
+- ggml-backend-meta: keep n_stc_slots = 2 for private compute buffers
+  (alloc_buffer) and 16 only for shared weight/KV buffers (alloc_buffer_n),
+  preventing extra virtual stc_compute slots and cudaGraphInstantiate churn
+  on repeated rebuilds (llama-bench).
+- llama_context: keep single-token-only runs on the main scheduler until a
+  multi-token batch is seen (seen_multi_tok), avoiding an extra decode_cache[0]
+  scheduler on plain decode.
+
+Restores llama-bench tg128 (42.78 -> 44.02 t/s vs 43.95 with KG_GRAPH_CACHE=0)
+while preserving 0058 variable-length MTP speedup (p1 n-max 2 p_min=0.70:
+45.55 t/s, byte-identical MD5 534c34c7).
+---
+ ggml/src/ggml-backend-meta.cpp | 14 ++++++++------
+ src/llama-context.cpp          |  5 ++++-
+ src/llama-context.h            |  3 ++-
+ 3 files changed, 14 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index a0d6b12..fff56ff 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -428,6 +428,7 @@ struct ggml_backend_meta_buffer_context {
+     ggml_backend_meta_simple_tensor_container stc_compute[N_STC_SLOTS];
+     ggml_init_params stc_compute_params = {};
+     int      n_simple_bufts = 0;
++    int      n_stc_slots    = 2;
+     uint64_t stc_compute_epoch[N_STC_SLOTS] = {};
+     uint64_t stc_compute_lru[N_STC_SLOTS]   = {};
+     int stc_compute_index      = 0;
+@@ -446,8 +447,9 @@ struct ggml_backend_meta_buffer_context {
+             ggml_backend_meta_simple_tensor_container & stc_static,
+             const ggml_init_params & params_compute,
+             const int n_simple,
++            const int n_slots,
+             const std::vector<ggml_backend_buffer_t> & bufs)
+-            : stc_static(std::move(stc_static)), stc_compute_params(params_compute), n_simple_bufts(n_simple) {
++            : stc_static(std::move(stc_static)), stc_compute_params(params_compute), n_simple_bufts(n_simple), n_stc_slots(n_slots) {
+         ensure_stc_compute(0);
+         this->bufs.reserve(bufs.size());
+         for (ggml_backend_buffer_t buf : bufs) {
+@@ -470,7 +472,7 @@ struct ggml_backend_meta_buffer_context {
+                 stc_compute[stc_compute_index].simple_tensors.find(tensor) != stc_compute[stc_compute_index].simple_tensors.end()) {
+             return stc_compute_index;
+         }
+-        for (int k = 0; k < N_STC_SLOTS; k++) {
++        for (int k = 0; k < n_stc_slots; k++) {
+             if (k == stc_compute_index || stc_compute[k].ctxs.empty()) {
+                 continue;
+             }
+@@ -1966,7 +1968,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
+         GGML_ASSERT(bufs.back() != nullptr);
+         max_size = std::max(max_size, ggml_backend_buffer_get_size(bufs.back()));
+     }
+-    ggml_backend_meta_buffer_context * buf_ctx = new ggml_backend_meta_buffer_context(stc_static, params, (int) n_simple_bufts, bufs);
++    ggml_backend_meta_buffer_context * buf_ctx = new ggml_backend_meta_buffer_context(stc_static, params, (int) n_simple_bufts, 2, bufs);
+ 
+     return ggml_backend_buffer_init(buft, ggml_backend_meta_buffer_iface, buf_ctx, max_size);
+ }
+@@ -1989,7 +1991,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
+     ggml_backend_meta_simple_tensor_container stc_static(params_static, n_simple_bufts);
+ 
+     std::vector<ggml_backend_buffer_t> bufs(n_simple_bufts, nullptr);
+-    ggml_backend_meta_buffer_context * meta_buf_ctx = new ggml_backend_meta_buffer_context(stc_static, params_compute, (int) n_simple_bufts, bufs);
++    ggml_backend_meta_buffer_context * meta_buf_ctx = new ggml_backend_meta_buffer_context(stc_static, params_compute, (int) n_simple_bufts, ggml_backend_meta_buffer_context::N_STC_SLOTS, bufs);
+ 
+     ggml_backend_buffer_t meta_buf = ggml_backend_buffer_init(buft, ggml_backend_meta_buffer_iface, meta_buf_ctx, 0);
+     for (int i = 0; i < n_tensors; i++) {
+@@ -2395,9 +2397,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+             auto * buf_ctx = (ggml_backend_meta_buffer_context *) br.rep_tensor->buffer->context;
+             const int cur_slot = br.stc_slot;
+             int next_slot = cur_slot ^ 1;
+-            if (kg_graph_cache) {
++            if (kg_graph_cache && buf_ctx->n_stc_slots > 2) {
+                 next_slot = -1;
+-                for (int k = 0; k < ggml_backend_meta_buffer_context::N_STC_SLOTS; k++) {
++                for (int k = 0; k < buf_ctx->n_stc_slots; k++) {
+                     if (k == cur_slot) {
+                         continue;
+                     }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index a5ac8c1..d04a2c8 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1999,8 +1999,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
++    if (ubatch.n_tokens > 1) {
++        seen_multi_tok = true;
++    }
+     static const bool kg_graph_cache = !getenv("KG_GRAPH_CACHE") || atoi(getenv("KG_GRAPH_CACHE")) != 0;
+-    const bool use_dcache = kg_graph_cache && !graph_reuse_disable && !cparams.training &&
++    const bool use_dcache = kg_graph_cache && seen_multi_tok && !graph_reuse_disable && !cparams.training &&
+         n_outputs > 0 && ubatch.n_tokens >= 1 && ubatch.n_tokens <= DECODE_CACHE_MAX &&
+         gtype != LLM_GRAPH_TYPE_ENCODER;
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index dbd8214..afa450c 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -506,7 +506,8 @@ private:
+         ggml_backend_sched_ptr sched;
+     };
+     std::array<decode_graph_slot, DECODE_CACHE_MAX> decode_cache;
+-    ggml_backend_sched_t sched_cur = nullptr;
++    ggml_backend_sched_t sched_cur      = nullptr;
++    bool                 seen_multi_tok = false;
+ 
+     ggml_backend_sched_t active_sched() const { return sched_cur ? sched_cur : sched.get(); }
+     void reset_decode_cache(bool drop_sched = false);
+-- 
+2.34.1
+

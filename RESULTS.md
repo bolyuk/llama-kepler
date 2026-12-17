@@ -1005,4 +1005,30 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
     step (~5.0 ms on 2 cards) *before* checking `p_2 < p_min`, so discarded 2nd drafts still pay +5.0 ms for 0 tokens.
     Re-evaluate `n-max 2 + p_min` after item 8 (draft head on 1 card, ~2.5 ms).
 
-**Fastest config now (2026-12-17, patches up to 0058):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **CLI MTP 53.71 t/s** (6-prompt raw mean; byte-identical p2 **58.29**, peak **58.42 t/s**, p5 **56.23**), **llama-server MTP 54.43 t/s** (warm 3x3 mean, 52.8-56.9, peak `tg_3s` **60.86 t/s**), `pp2/pp3/pp4` 29.6 / 37.8 / 45.6 ms, llama-bench tg128 @ d0 44.8, @ d8192 42.85, pp512 ~250. Earlier: 0056 CLI MTP 52.02; 0046 CLI MTP 50.0-50.1; 0034-0037 MTP 46.0-46.6; layer split started at 35.1.
+### Patches 0059 + 0060: graph-cache tg128 fix, deferred AllReduce ld.cv + 4 flags + LL-64 / half-wire study (2026-12-17)
+- **0059 (`0058` follow-up):** `0058` caused a `-1.1 t/s` `llama-bench tg128` regression (`43.90 -> 42.78 t/s`) because
+  private compute buffers (`alloc_buffer` in `ggml-backend-meta.cpp`) allocated 16 `stc_compute` slots, opening fresh
+  virtual slots + triggering 162x `cudaGraphInstantiate` across bench reps, plus single-token runs created an unused
+  `decode_cache[0]` scheduler. Fixed with `n_stc_slots = 2` on `alloc_buffer` (16 kept on shared weight/KV
+  `alloc_buffer_n`) + `seen_multi_tok` guard in `llama_context`. Restored `tg128`: `GC=1` **44.02 ± 0.47** vs `GC=0`
+  43.95 ± 0.57 t/s, while keeping `p1 n-max 2 p_min=0.70` at **45.55 t/s** (byte-identical MD5 `534c34c7`).
+- **0060 (PLAN item 4 — AllReduce, `bench/arll.cu` + `bench/arll2.cu` on 2x K40m x16 + K40c x4):**
+  - **Negative — literal LL-64 (`{val, token}` 8B, 2x wire bytes):** standalone `19.4 -> 22.8 us` (1 tok), `29.4 -> 39.9 us`
+    (2 tok), `39.5 -> 58.3 us` (3 tok) — K40c PCIe 2.0 x4 (~1.5 GB/s) is bandwidth-bound at 2x bytes.
+  - **`flag_cv` (drop 3rd `__threadfence_system()`, read peer with `ld.global.cv`, 4 arrival flags `KG_AR_DT_FLAGS=4`):**
+    standalone `19.4 -> 18.0 us` (1 tok), `29.4 -> 27.9 us` (2 tok), `39.5 -> 37.9 us` (3 tok) — clean `-1.5 us/AR`,
+    100 % bit-identical F32. Enabled by default (`KG_AR_FMT=0`).
+  - **Half-wire `FP16` / `BF16` (`KG_AR_FMT=1/2`, symmetric `q(mine)+q(peer)` for cross-card bit identity):**
+    standalone `19.4 -> 12.8 us` (1 tok), `29.4 -> 17.8 us` (2 tok), `39.5 -> 22.8 us` (3 tok). Full-model KLD (`llama-perplexity`):
+    `KG_AR_FMT=1` (`FP16`) very clean (`Mean KLD 0.0091`, `Same top-1 99.21 %`, `p1` byte-identical); `KG_AR_FMT=2` (`BF16`)
+    worse (`Same top-1 96.83 %`, PPL `+0.022`). End-to-end gain of `FP16` was only `+0.3 %` (`p1`), `+0.5 %` (`tg128`),
+    `+1.5 %` (`pp3`) because K40c (x4) finishes early and stages before K40m arrives, so K40m (x16, ~6 GB/s) is on the
+    critical path (`2.6 -> 1.3 us`). Kept default `KG_AR_FMT=0` (exact F32), `1/2` opt-in.
+  - Fixed `STACK:8` spill on `kg_ar_hc_post_rms_norm_f32<512,4,1,1/2>` with `__launch_bounds__(BS, 2)`: all 9 `kg_ar_*`
+    kernels verified **`STACK:0 LOCAL:0`** via `cuobjdump`.
+- **End-to-end `llama-server` (`0059+0060`, `srvhash.sh` 3x3, tensor 50/50):**
+  - MTP `n-max 1` warm r2+r3 mean: `54.43 ->` **`54.94 t/s`** (`+0.94 %`: p1 `53.29/53.51`, p2 `54.13/54.09`, p3
+    `57.37/57.22`), identical draft/accept (`147/107`, `145/109`, `136/118`) across all prompts.
+  - Plain decode (no MTP) warm r2+r3 mean: **`46.37 t/s`** (`46.57 / 46.50 / 45.72 / 46.41 / 46.53 / 46.47`).
+
+**Fastest config now (2026-12-17, patches up to 0060):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **CLI MTP 53.71 t/s** (6-prompt raw mean; byte-identical p2 **58.29**, peak **58.42 t/s**, p5 **56.23**), **llama-server MTP 54.94 t/s** (warm 3x3 mean, 53.3-57.4, peak `tg_3s` **60.86 t/s**), **llama-server plain 46.37 t/s**, `pp2/pp3/pp4` 29.6 / 37.8 / 45.6 ms, llama-bench tg128 @ d0 44.0-44.8, @ d8192 42.85, pp512 ~250. Earlier: 0058 server MTP 54.43; 0056 CLI MTP 52.02; 0046 CLI MTP 50.0-50.1; 0034-0037 MTP 46.0-46.6; layer split started at 35.1.
