@@ -1,0 +1,77 @@
+From aa3687d8dcc019d8791f0137fc53eff1458b7f21 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 17 Dec 2026 10:09:47 +0100
+Subject: [PATCH] kepler: top-k one-block radix-16 early exit once the prefix
+ bin holds exactly k keys
+
+0048 always ran all 8 radix-16 passes. When the selected bin's count equals the
+remaining rank (always true for k == ncols, e.g. the QSA indexer at short context
+where n_pool + 64 <= 512, 10 calls/token at 33.7 us each) the remaining passes
+cannot change the selection: stop and compact with the mask reached so far.
+
+A/B llama-bench (alternating, 2 x r2), Qwen4-35B-A3B, -sm tensor, 2x K40:
+  tg128 d0     44.10 -> 44.76
+  tg128 d8192  42.54 -> 42.85
+  pp512        242.1 -> 247.5
+TOP_K test-backend-ops 536/536 on both cards.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/top-k.cu | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index cb7320a..53e3d26 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -260,7 +260,7 @@ static __global__ void k_top_k_r16_oneblock(const float * __restrict__ src, int
+     __shared__ int      wsum[nwarps][16];
+     __shared__ int      wg[nwarps], wt[nwarps];
+     __shared__ uint32_t s_prefix, s_mask;
+-    __shared__ int      s_rank;
++    __shared__ int      s_rank, s_cnt; // s_cnt: keys matching the current prefix
+ 
+     const int tid  = threadIdx.x;
+     const int lane = tid % warp_size;
+@@ -275,10 +275,14 @@ static __global__ void k_top_k_r16_oneblock(const float * __restrict__ src, int
+         s_prefix = 0;
+         s_mask   = 0;
+         s_rank   = k;
++        s_cnt    = ncols;
+     }
+     __syncthreads();
+ 
+     for (int shift = 28; shift >= 0; shift -= 4) {
++        if (s_cnt == s_rank) {
++            break; // every key with the prefix is taken (e.g. k >= ncols): no need to resolve further digits
++        }
+         const uint32_t prefix = s_prefix;
+         const uint32_t mask   = s_mask;
+         int cnt[16];
+@@ -330,19 +334,21 @@ static __global__ void k_top_k_r16_oneblock(const float * __restrict__ src, int
+                 s_prefix = prefix | ((uint32_t) lane << shift);
+                 s_mask   = mask | (15u << shift);
+                 s_rank   = rank - greater;
++                s_cnt    = total;
+             }
+         }
+         __syncthreads();
+     }
+ 
+     const uint32_t thr  = s_prefix;
+-    const int      rank = s_rank; // number of ties at thr to take
++    const uint32_t tmsk = s_mask;
++    const int      rank = s_rank; // number of keys with the masked prefix thr to take (all of them after an early exit)
+     int sel_before  = 0;
+     int ties_before = 0;
+     const uint32_t lt = (1u << lane) - 1;
+     for (int tile = 0; tile < ncols; tile += BLOCK_SIZE) {
+         const int c = tile + tid;
+-        const uint32_t key = c < ncols ? keys[c] : 0;
++        const uint32_t key = c < ncols ? keys[c] & tmsk : 0;
+         const bool g = c < ncols && key >  thr;
+         const bool t = c < ncols && key == thr;
+         const uint32_t bg = __ballot_sync(0xffffffff, g);
+-- 
+2.34.1
+

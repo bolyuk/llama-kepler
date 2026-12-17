@@ -802,4 +802,40 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Small because the kernel stays latency-bound (~2.1k gathered rows, K/V loaded per 32-row batch then a barrier);
   the real fix is a decode-specific rows kernel (PLAN queue 5).
 
-**Fastest config now (2026-12-17, 0046 + 0048/0049 for long context - tg128 @ d8192 42.7; original MTP head stays): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0046), K40m CPU x16 + K40c CPU x4: CLI MTP 50.0-50.1 t/s, llama-bench tg 44.3-44.5, pp512 ~250 (0046).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
+### GEMV load-latency hypothesis: refuted for the expert GEMVs (2026-12-17, `bench/moeprod.cu`)
+- In-situ (kprof3 at d0, per call, K40m / K40c): iq4_xs gate+up GLU 59.9 / 51.0 us (4.46 MB, 74 / 87 GB/s, 24 layers),
+  q4_K GLU 47.8 / 45.9 (4.72 MB), q4_K down 32.5 / 31.3 (2.36 MB, 72 / 75 GB/s), q5_K down 38.7 / 37.0 - together
+  ~3.6 ms per token on the K40m. Tensor-split shapes: 8 experts x 256 rows x K 2048 (gate/up) and 2048 rows x K 256
+  (down) per card, so a gate/up warp only runs 2 K steps.
+- Microbench with the production kernels compiled in (`#include "kepler-gemv.cu"`), 64 distinct expert sets per CUDA
+  graph so the weights come from DRAM, vs the production indexing and loads with the arithmetic replaced by XORs, vs a
+  plain read of the same bytes:
+
+  | per card | K40m | K40c |
+  |---|---|---|
+  | iq4_xs GLU production <R4 NW4 MINB4> | 52.9 us (84 GB/s) | 45.8 (97) |
+  | same loads, no arithmetic | 29.8 (150) | 27.4 (163) |
+  | plain read of the 8+8 experts | 25.9 (172) | 26.1 (171) |
+  | q4_K GLU <4,2,10> / <4,8,2> | **41.8** / 49.1 | **37.8** / 39.9 |
+  | q4_K down narrow <4,2,10> / <4,8,2> | **24.0** / 28.6 | **22.8** / 23.9 |
+  | q4_K down plain read | 13.4 (177) | 13.4 (176) |
+
+- The production load pattern costs ~15 % over a plain read; the arithmetic costs ~75-80 % on top. So the expert
+  GEMVs are issue-bound (iq4_xs codebook lookup + byte->float PRMTs, q4_K unpack), not load-latency-bound; hand-ordering
+  loads in SASS cannot recover the gap (matches the 2026-12-16 ctrl-word result). The lever is fewer integer ops per
+  weight, i.e. the format (PLAN stage 3). Other R/NW/MINB configs for iq4_xs: 52.6-56.6 us, nothing better.
+- Side results: q4_K is 21 % faster than iq4_xs for the same gate/up shape (41.8 vs 52.9 us on the K40m) despite
+  6 % more bytes - candidate for the iq4_xs layers if quality allows (needs a re-quantisation from BF16, not from
+  iq4_xs). On the K40c the K40m config <4,2,10> beats its own for q4_K (37.8 vs 39.9, 22.8 vs 23.9 us): ~60 us per
+  token, for the shape autotuner.
+- Also found in that profile: 0048's top-k ran 10x per token at d0 too (k = ncols = 64) at 33.7 us each - fixed by
+  an early exit (below).
+
+### Patch 0050: top-k early exit (2026-12-17)
+- 0048's one-block radix-16 select always ran all 8 passes. Once the chosen prefix bin holds exactly the remaining
+  rank the selection is fixed: stop and compact with the mask reached so far. Always true when k == ncols (QSA
+  indexer at short context, n_pool + 64 <= 512).
+- A/B two library builds, alternating, llama-bench 2 x r2: tg128 @ d0 **44.10 -> 44.76 (+1.5 %)**, tg128 @ d8192
+  42.54 -> 42.85 (+0.7 %), pp512 242.1 -> 247.5, pp @ d8192 unchanged. TOP_K 536/536 on both cards.
+
+**Fastest config now (2026-12-17, 0046 + 0048-0050: llama-bench tg128 @ d0 44.8, @ d8192 42.85; original MTP head stays): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0046), K40m CPU x16 + K40c CPU x4: CLI MTP 50.0-50.1 t/s, llama-bench tg 44.3-44.5, pp512 ~250 (0046).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**

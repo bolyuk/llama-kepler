@@ -4,10 +4,10 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-17, patches up to 0049)
+## Status (2026-12-17, patches up to 0050)
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
   original MTP head (the unsloth Dec-7 head does not help n-max 1). K40m CPU x16, K40c CPU 00:06.0 x4, Celeron G1610.
-- llama-bench tg128 44.3-44.5 (d0), 42.7 (d8192, 0048 + 0049); pp512 ~240-250. CLI MTP 50.0-50.1.
+- llama-bench tg128 44.8 (d0), 42.85 (d8192, 0048-0050); pp512 ~245-250. CLI MTP 50.0-50.1.
   llama-server MTP: 46-49 short prompts, 48-50 on 4-8k-token prompts (summaries); n-max 2 ~40, n-max 3 ~33.
 - Stock unsloth UD-IQ4_XS for comparison: tg 27.5 (its IQ4_XS gate/up miss our Kepler GEMV paths).
 
@@ -21,7 +21,8 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
   Past that only with the "approach change" stages below (~13-14 ms -> ~70 plain / ~80 MTP).
 
 ## Queue (open, in order)
-1. [ ] **GEMV load-latency hypothesis** (external review): measure production q45_K / iq4_xs GB/s on real Qwen4
+1. [x] (2026-12-17, refuted: production loads ~15 % over a plain read, arithmetic +75-80 % - issue-bound; lever =
+       format, stage 3; RESULTS) **GEMV load-latency hypothesis** (external review): measure production q45_K / iq4_xs GB/s on real Qwen4
        shapes vs a read-only kernel (old NOCOMP ~25 us vs V3 ~40 us), regs/spills and loads in flight per SM on K40m
        and K40c. Gap > ~15 % -> dependency graph LDG -> unpack -> FFMA and a hand-reordered SASS of one kernel (needs
        KeplerAs grammar for LDG.E.T/.128.T, IADD32I.CC, TEXDEPBAR or an ELF instruction reorderer); then Q4_K vs Q6_K
@@ -42,8 +43,7 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 5. [ ] **QSA attention at depth, rest**: after 0049 the sparse `flash_attn_tile<256,256,1,8>` rows kernel still reads
        ~2.1k listed K/V rows (~1 MB per device per layer) at ~10-20 GB/s, ~1 ms per token per device from 2k context.
        Decode-specific rows kernel (8 GQA heads x 1 query, rows streamed with 128-bit loads, more KV splits per SM).
-       Also limits pp at depth. 0048 leftovers: early exit when the chosen digit's count == remaining rank; above
-       ~44.8k context (ncols*4 + 4096 > 48 KB smem) the top-k falls back to the 10-launch radix select.
+       Also limits pp at depth. 0048 leftover (early exit done in 0050): above ~44.8k context (ncols*4 + 4096 > 48 KB smem) the top-k falls back to the 10-launch radix select.
 6. [ ] **Shexp gate g as a 257th router row** (same x, F32): makes 0047 cheap enough for MTP; reduction order changes
        -> KLD / PPL check instead of byte identity.
 7. [ ] **L2 prefetch during the AR spin**: issue `prefetch.global.L2` for the next big MUL_MAT's first ~1 MB while
@@ -81,6 +81,7 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 
 
 ## Done / closed (details in RESULTS.md)
+- 2026-12-17: **0050** top-k early exit when the prefix bin holds exactly k: tg d0 +1.5 %, d8192 +0.7 %.
 - 2026-12-17: **0049** FA tile ncols-8 config 32x64 K tile (sparse kernel smem 42.5 -> 17.9 KB, 2 blocks/SM on the
   K40m): tg128 @ d8192 +1.1 %. **0048** one-block radix-16 top-k: tg @ d8192 +6.6 %, server long prompts +3.3 %.
   MTP head graft (Dec-7 head): no gain at n-max 1, stock base model accepts the same - negative. `--lazy-mode`: no-op
@@ -116,6 +117,9 @@ q8r and experts share the GEMV budget): they do not add up.
 - [ ] Dense q8_0 -> own linear 6-bit format (4 weights in 3 bytes, one fp16 scale per group, no K-quant scale
       hierarchy), repacked at load or offline. -0.47 GB/token, ~+3-4 %, +0.45 GB VRAM per card for context.
       Gate: KLD vs q8_0 (expect ~0.001-0.003) and microbench >= +10 % over q8r on attn_qkv_gate.
+- [ ] Experts iq4_xs -> q4_K for the 24 iq4_xs gate/up layers: q4_K GLU is 21 % faster per call (41.8 vs 52.9 us
+      K40m, bench/moeprod.cu) despite +6 % bytes; ~-0.27 ms/token on the K40m (~1 %), +~190 MB VRAM per card (less
+      context). Needs the BF16 source (re-quantising iq4_xs -> q4_K compounds the error), then KLD vs the current Mix.
 - [ ] Experts: lossless repack of q4_K / iq4_xs into a layout with fewer integer ops per weight (same size: VRAM has
       no room for larger experts). ~+1-3 %; earlier kernel-level attempts gave nothing (RESULTS: moe4k V3-V6).
 
