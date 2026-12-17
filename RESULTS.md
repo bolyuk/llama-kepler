@@ -1083,4 +1083,39 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   - **CLI MTP `p1`:** `52.47 ->` **`55.77 t/s`** (`-1.10 ms/step`).
 - Open follow-up: fold 257th `shexp` gate row into the same fused router kernel to unblock `0047` MoE-tail epilogue for MTP.
 
-**Fastest config now (2026-12-17, patches up to 0061):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **`llama-server` MTP 56.82 t/s** (warm 3x3 mean, `55.5-59.1`, **+3.42 %** over 0060; peak `tg_3s` > 61), **CLI MTP `p1` 55.77 t/s** (0057 6-prompt raw mean 53.71, peak 58.42), **llama-server plain 46.37 t/s** (0060), `llama-bench tg128 @ d0` **44.92**, `pp2/pp3/pp4` 29.7 / **36.7** / **42.9** ms, `@ d8192` 42.85, pp512 ~250. Earlier: 0060 server MTP 54.94; 0058 server MTP 54.43; 0056 CLI MTP 52.02; 0046 CLI MTP 50.0-50.1; 0034-0037 MTP 46.0-46.6; layer split started at 35.1.
+### Patch 0062: 2-bit Lloyd-Max bit-plane sketch for target `lm_head` (`KG_TARGET_SKETCH`, 2026-12-17)
+- PLAN item 21: `output.weight` `q6_K_kq` still took `1.46 / 1.88 / 2.50 ms` for `NC=1/2/3` (`420 MB/tok` across 2 cards).
+- Design (`bench/sketch2b.cu`, `ggml/src/ggml-cuda/kepler-gemv.cu`, default ON, `KG_TARGET_SKETCH=0` disables):
+  - Shares the 1-bit sign plane `bits` (`b_hi = (c >= 0)`) with the MTP draft sketch and lazily builds a 2nd bit plane
+    `bits_lo` (`+31.8 MB/card`, freed in `buffer_free_buffer`) using symmetric Lloyd-Max 4-level quantization
+    `q = 4*b_hi + 2*b_lo - 3 in {-3, -1, +1, +3}` (`tau = 0.9816 * sigma`, exact least-squares `scale2[r]`), keeping
+    column mean `mu` (8 KB) on device.
+  - `kgs2_score_bp<NC, 4, RPT>` (`KGS2_NT = 512`, `grid = 2*nsm = 30`, `B = 4` bit-planes of `x` per 128-col group)
+    writes **calibrated finite 2-bit approximate logits** (`scale2[r]*(2*(2*dot(b_hi,x)+dot(b_lo,x)) - 3*sum(x)) + dot(mu,x)`)
+    for all 124,160 rows/card, then `kgs2_rescore` overwrites the top `30*16 = 480` candidates/card (**960 total**) with
+    exact `q6_K` logits — keeping the full softmax denominator finite for `temp > 0` / `top_p` / `min_p` / `penalties`
+    and remaining 100 % compatible with `0054` `KG_LOGITS_TOPM=64`.
+- Microbench (`bench/sketch2b.cu`) & `cuobjdump` resource check:
+  - `kgs2_score_bp<1,4,2>`: **308.9 / 333.5 us** (K40m / K40c), `REG:63 STACK:0 LOCAL:0` (vs `1465 us` `q6_K_kq`)
+  - `kgs2_score_bp<2,4,1>`: **489.1 / 490.9 us**, `REG:64 STACK:0 LOCAL:0` (vs `1880 us`)
+  - `kgs2_score_bp<3,4,1>`: **754.0 / 757.3 us**, `REG:64 STACK:0 LOCAL:0` (vs `2502 us`)
+  - `kgs2_rescore`: `REG:40 STACK:0 LOCAL:0`; `kgs2_build_bits_lo`: `REG:32 STACK:0 LOCAL:0`.
+- Quality / KLD (`llama-perplexity -f README.md -c 128 --chunks 2 -ub 1` and `-ub 2`, `KG_TARGET_SKETCH=1` vs `0` base):
+  - `ub=1` and `ub=2` identical: `Mean PPL(Q) = 1.621456` vs `base 1.621030`, **`Mean ln(PPL(Q)/PPL(base)) = 0.000263 ± 0.002697`**,
+    **`Cor = 99.98 %`**, `RMS Δp = 1.537 %`, **`Same top-1 = 100.000 ± 0.000 %`**.
+- End-to-end A/B (`KG_TARGET_SKETCH=0` vs `1`, tensor 50/50, `KG_XR=0`):
+  - **CLI MTP (`llama-speculative-simple`, 4/4 tests 100 % byte-identical MD5 + identical draft/accept):**
+    - `p1` (greedy, 257 tok): `53.73 ->` **`55.93 t/s` (`+4.10 %`)**, `112/145`, MD5 `a425a07c...`
+    - `p2` (Python INI, greedy, 257 tok): `56.07 ->` **`58.57 t/s` (`+4.46 %`)**, `123/134`, MD5 `cd46cead...`
+    - `temp=0.8 + top-k=40 + top-p=0.95 + min-p=0.05 + repeat-penalty=1.1 (last_n=64)` (full-row fallback):
+      `49.38 ->` **`51.39 t/s` (`+4.05 %`)**, `55/74`, MD5 `95de66b3...`
+    - `temp=0.8 + top-k=40 + top-p=0.95 + min-p=0.05` (0054 top-M path):
+      `51.82 ->` **`54.00 t/s` (`+4.21 %`)**, `57/72`, MD5 `85189e47...`
+  - **`llama-bench` (`-p 2,3 -n 128 -r 3`):**
+    - `tg128`: `44.84 ± 0.16 ->` **`47.48 ± 0.12 t/s` (`+5.89 %`)**
+    - `pp3`: `81.58 ± 1.21 ->` **`84.05 ± 1.31 t/s` (`+3.03 %`)**
+  - **`llama-server` (`srvhash.sh` 3x3 warm r2+r3 mean):**
+    - **MTP `n-max 1`:** `56.82 ->` **`59.14 t/s` (`+4.08 %`)**! Per-prompt warm r2/r3: p1 `57.62 / 58.35`, p2 `58.04 / 57.93`, p3 **`61.48 / 61.41 t/s`**.
+    - **Plain decode (NO MTP):** `46.37 (0060) ->` **`50.16 t/s`** (`50.31 / 50.18 / 50.30 / 49.70 / 50.24 / 50.25` — **first time breaking 50 t/s without speculative decoding!**).
+
+**Fastest config now (2026-12-17, patches up to 0062):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **`llama-server` MTP 59.14 t/s** (warm 3x3 mean, `57.62-61.48`, **+4.08 %** over 0061, **+7.64 %** over 0060), **`llama-server` plain (no MTP) 50.16 t/s** (> 50 t/s without speculation!), **CLI MTP `p2` 58.57 / `p1` 55.93 t/s** (byte-identical), `llama-bench tg128 @ d0` **47.48**, `pp3` **84.05 t/s** (`35.7 ms`), `@ d8192` 42.85, pp512 ~250. Earlier: 0061 server MTP 56.82; 0060 server MTP 54.94 / plain 46.37; 0058 server MTP 54.43; 0056 CLI MTP 52.02; 0046 CLI MTP 50.0-50.1; 0034-0037 MTP 46.0-46.6; layer split started at 35.1.

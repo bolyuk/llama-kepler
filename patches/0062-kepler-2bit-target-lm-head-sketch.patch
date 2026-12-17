@@ -1,0 +1,405 @@
+From 1f6e64c2b2486406b56d51d8d20b0f10899badf7 Mon Sep 17 00:00:00 2001
+From: Gemini <gemini@bolyuk.org>
+Date: Thu, 17 Dec 2026 21:42:22 +0100
+Subject: [PATCH] cuda (kepler): 2-bit Lloyd-Max bit-plane sketch for target
+ lm_head (KG_TARGET_SKETCH)
+
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 353 +++++++++++++++++++++++++++++-
+ 1 file changed, 347 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 610eeab..6c6bbbb 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -2833,11 +2833,17 @@ static __global__ void __launch_bounds__(256) kgs_rescore(const char * W, const
+ }
+ 
+ struct kgs_sketch {
+-    uint32_t * bits  = nullptr;
+-    float    * scale = nullptr;
+-    int      * cand  = nullptr;
+-    int      * prev  = nullptr; // candidates of the last sparse logits read (KG_SKETCH_SPARSE_OUT)
+-    int        nblk  = 0;
++    uint32_t * bits    = nullptr; // 1-bit sign plane (shared by draft 1-bit & target 2-bit)
++    float    * scale   = nullptr; // 1-bit scale (draft)
++    int      * cand    = nullptr; // draft candidates
++    int      * prev    = nullptr; // candidates of the last sparse logits read (KG_SKETCH_SPARSE_OUT)
++    int        nblk    = 0;
++    // 2-bit target lm_head sketch (KG_TARGET_SKETCH, built lazily on first target call):
++    uint32_t * bits_lo = nullptr; // 2nd bit plane (Lloyd-Max symmetric {-3,-1,+1,+3})
++    float    * scale2  = nullptr; // exact least-squares per-row 2-bit scale
++    float    * mu      = nullptr; // column mean [K] kept on device for calibrated finite logits
++    int      * cand2   = nullptr; // target candidates [3][nblk2 * KGS_T]
++    int        nblk2   = 0;
+ };
+ 
+ // Last sketch output per device, for the sparse logits read below.
+@@ -2878,6 +2884,10 @@ void ggml_cuda_kepler_sketch_forget(int device, const void * base, size_t size)
+             CUDA_CHECK(cudaFree(it->second.scale));
+             CUDA_CHECK(cudaFree(it->second.cand));
+             CUDA_CHECK(cudaFree(it->second.prev));
++            if (it->second.bits_lo) { CUDA_CHECK(cudaFree(it->second.bits_lo)); }
++            if (it->second.scale2)  { CUDA_CHECK(cudaFree(it->second.scale2));  }
++            if (it->second.mu)      { CUDA_CHECK(cudaFree(it->second.mu));      }
++            if (it->second.cand2)   { CUDA_CHECK(cudaFree(it->second.cand2));   }
+             kgs_out_state & os = g_kgs_out[device];
+             if (os.cand == it->second.cand) {
+                 os.ran    = false;
+@@ -2935,7 +2945,7 @@ static void kgs_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, c
+             CUDA_CHECK(cudaGetLastError());
+             CUDA_CHECK(cudaStreamSynchronize(st));
+             CUDA_CHECK(cudaFree(part));
+-            CUDA_CHECK(cudaFree(mu));
++            sk.mu = mu;
+             CUDA_CHECK(cudaFuncSetAttribute(kgs_score, cudaFuncAttributeMaxDynamicSharedMemorySize, K*16 + KGS_NT*8));
+             kgs_cache[{ctx.device, src0->data}] = sk;
+             GGML_LOG_INFO("%s: device %d: 1-bit sketch of %s (%d x %d) built for the MTP draft head\n", __func__, ctx.device,
+@@ -2995,6 +3005,333 @@ bool ggml_cuda_kepler_sketch_take_run(int device, ggml_cuda_kepler_sketch_rec *
+     return true;
+ }
+ 
++// ---- 2-bit bit-plane sketch for TARGET lm_head (KG_TARGET_SKETCH, Q6_K K=2048 NC=1..3) ----
++// Shares the 1-bit sign plane `bits` with the draft sketch and adds a 2nd bit plane `bits_lo` (+31.8 MB/card) for
++// symmetric Lloyd-Max 4-level quantization q = 4*b_hi + 2*b_lo - 3 in {-3, -1, +1, +3} with exact least-squares scale.
++// Writes calibrated finite 2-bit approximate logits (scale2[r]*dot(q,x) + mu.x) for all rows, then overwrites the
++// top 2*nsm*16 (= 480/card = 960 total) candidates with exact q6_K logits so KLD stays tiny and temp>0/penalties work.
++#define KGS2_NT 512
++
++static __global__ void kgs2_build_bits_lo(const char * W, const int64_t row_stride, const int nrows, const int nb,
++        const float * mu, uint32_t * bits_lo, float * scale2) {
++    const int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
++    if (r >= nrows) {
++        return;
++    }
++    const int nw = nb * 8;
++    float s2 = 0.f;
++    for (int w = 0; w < nw; ++w) {
++        const int k = 32 * w + lane;
++        const float c = kgs_q6_elem((const block_q6_K *) (W + r * row_stride) + k / 256, k & 255) - mu[k];
++        s2 = fmaf(c, c, s2);
++    }
++    s2 = warp_reduce_sum(s2);
++    const float tau = 0.9816f * sqrtf(s2 / (32.f * nw));
++
++    float num = 0.f, den = 0.f;
++    for (int w = 0; w < nw; ++w) {
++        const int k = 32 * w + lane;
++        const float c = kgs_q6_elem((const block_q6_K *) (W + r * row_stride) + k / 256, k & 255) - mu[k];
++        const bool bhi = c >= 0.f;
++        const bool blo = (c >= tau) || (c < 0.f && c > -tau);
++        const float q = bhi ? (blo ? 3.f : 1.f) : (blo ? -1.f : -3.f);
++        num = fmaf(c, q, num);
++        den = fmaf(q, q, den);
++        const uint32_t m = __ballot_sync(0xffffffffu, blo);
++        if (lane == 0) {
++            bits_lo[((int64_t) (w >> 2) * nrows + r) * 4 + (w & 3)] = m;
++        }
++    }
++    num = warp_reduce_sum(num);
++    den = warp_reduce_sum(den);
++    if (lane == 0) {
++        scale2[r] = den > 0.f ? (num / den) : 0.f;
++    }
++}
++
++template <int NC, int B, int RPT>
++static __global__ void __launch_bounds__(KGS2_NT, 2) kgs2_score_bp(
++        const uint4 * __restrict__ bits_hi,
++        const uint4 * __restrict__ bits_lo,
++        const float * __restrict__ scale2,
++        const float * __restrict__ mu,
++        const int nrows,
++        const float * __restrict__ x,
++        const int64_t sx,
++        int * __restrict__ cand,
++        float * __restrict__ y,
++        const int64_t sy) {
++    constexpr int K = 2048;
++    constexpr int NQ = K / 128;
++    __shared__ uint32_t pl[NC][NQ][4][B];
++    __shared__ float gdel[NC][NQ];
++    __shared__ float sx_sh[NC];
++    __shared__ float mdx_sh[NC];
++    __shared__ float red[KGS2_NT / 32];
++    __shared__ float cs[KGS2_NT];
++    __shared__ int   ci[KGS2_NT];
++
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    constexpr int QMAX = (1 << (B - 1)) - 1;
++
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        const float * xc = x + c * sx;
++        for (int g = warp; g < NQ; g += KGS2_NT / 32) {
++            const float4 v = __ldg((const float4 *) (xc + 128 * g + 4 * lane));
++            float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) {
++                mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
++            }
++            if (lane == 0) {
++                gdel[c][g] = mx > 0.f ? mx / (float) QMAX : 1.0f;
++            }
++        }
++        float s1 = 0.f, sm = 0.f;
++        for (int k = tid; k < K; k += KGS2_NT) {
++            const float xv = __ldg(xc + k);
++            s1 += xv;
++            sm = fmaf(xv, __ldg(mu + k), sm);
++        }
++        s1 = warp_reduce_sum(s1);
++        if (lane == 0) {
++            red[warp] = s1;
++        }
++        __syncthreads();
++        if (tid == 0) {
++            float tot = 0.f;
++            for (int i = 0; i < KGS2_NT / 32; ++i) {
++                tot += red[i];
++            }
++            sx_sh[c] = tot;
++        }
++        sm = warp_reduce_sum(sm);
++        __syncthreads();
++        if (lane == 0) {
++            red[warp] = sm;
++        }
++        __syncthreads();
++        if (tid == 0) {
++            float tot = 0.f;
++            for (int i = 0; i < KGS2_NT / 32; ++i) {
++                tot += red[i];
++            }
++            mdx_sh[c] = tot;
++        }
++        for (int w = warp; w < K / 32; w += KGS2_NT / 32) {
++            const int g = w >> 2;
++            const int q = min(QMAX, max(-QMAX, __float2int_rn(__ldg(xc + 32 * w + lane) / gdel[c][g])));
++#pragma unroll
++            for (int b = 0; b < B; ++b) {
++                const uint32_t m = __ballot_sync(0xffffffffu, (q >> b) & 1);
++                if (lane == 0) {
++                    pl[c][g][w & 3][b] = m;
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    const int r0 = (int) ((int64_t) nrows * blockIdx.x / gridDim.x);
++    const int r1 = (int) ((int64_t) nrows * (blockIdx.x + 1) / gridDim.x);
++    float b0[NC];
++    int   i0[NC];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        b0[c] = -INFINITY;
++        i0[c] = -1;
++    }
++
++    for (int rb = r0 + tid; rb < r1; rb += RPT * KGS2_NT) {
++        float p[NC][RPT];
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++#pragma unroll
++            for (int j = 0; j < RPT; ++j) {
++                p[c][j] = 0.f;
++            }
++        }
++        for (int q = 0; q < NQ; ++q) {
++            uint4 uhi[RPT], ulo[RPT];
++#pragma unroll
++            for (int j = 0; j < RPT; ++j) {
++                const int r = min(rb + j * KGS2_NT, r1 - 1);
++                uhi[j] = __ldg(bits_hi + (int64_t) q * nrows + r);
++                ulo[j] = __ldg(bits_lo + (int64_t) q * nrows + r);
++            }
++#pragma unroll
++            for (int c = 0; c < NC; ++c) {
++                const float gd = gdel[c][q];
++                uint32_t P[4][B];
++#pragma unroll
++                for (int h = 0; h < 4; ++h) {
++#pragma unroll
++                    for (int b = 0; b < B; ++b) {
++                        P[h][b] = pl[c][q][h][b];
++                    }
++                }
++#pragma unroll
++                for (int j = 0; j < RPT; ++j) {
++                    const uint32_t wh[4] = { uhi[j].x, uhi[j].y, uhi[j].z, uhi[j].w };
++                    const uint32_t wl[4] = { ulo[j].x, ulo[j].y, ulo[j].z, ulo[j].w };
++                    int ip = 0;
++#pragma unroll
++                    for (int b = 0; b < B; ++b) {
++                        const int ch = __popc(wh[0] & P[0][b]) + __popc(wh[1] & P[1][b]) + __popc(wh[2] & P[2][b]) + __popc(wh[3] & P[3][b]);
++                        const int cl = __popc(wl[0] & P[0][b]) + __popc(wl[1] & P[1][b]) + __popc(wl[2] & P[2][b]) + __popc(wl[3] & P[3][b]);
++                        const int term = (2 * ch + cl) << b;
++                        ip += (b == B - 1) ? -term : term;
++                    }
++                    p[c][j] = fmaf(gd, (float) ip, p[c][j]);
++                }
++            }
++        }
++#pragma unroll
++        for (int j = 0; j < RPT; ++j) {
++            const int r = rb + j * KGS2_NT;
++            if (r < r1) {
++                const float sr = __ldg(scale2 + r);
++#pragma unroll
++                for (int c = 0; c < NC; ++c) {
++                    const float sc = fmaf(sr, fmaf(2.0f, p[c][j], -3.0f * sx_sh[c]), mdx_sh[c]);
++                    if (sc > b0[c]) {
++                        b0[c] = sc;
++                        i0[c] = r;
++                    }
++                    y[c * sy + r] = sc;
++                }
++            }
++        }
++    }
++
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        cs[tid] = b0[c];
++        ci[tid] = i0[c];
++        __syncthreads();
++        for (int k = 2; k <= KGS2_NT; k <<= 1) {
++            for (int j = k >> 1; j > 0; j >>= 1) {
++                const int l = tid ^ j;
++                if (l > tid) {
++                    const bool desc = (tid & k) == 0;
++                    if ((cs[tid] < cs[l]) == desc) {
++                        const float t = cs[tid]; cs[tid] = cs[l]; cs[l] = t;
++                        const int   v = ci[tid]; ci[tid] = ci[l]; ci[l] = v;
++                    }
++                }
++                __syncthreads();
++            }
++        }
++        if (tid < KGS_T) {
++            cand[c * (gridDim.x * KGS_T) + blockIdx.x * KGS_T + tid] = ci[tid];
++        }
++        __syncthreads();
++    }
++}
++
++static __global__ void __launch_bounds__(256) kgs2_rescore(const char * W, const int64_t row_stride, const int nb,
++        const float * x, const int64_t sx, const int * cand, const int ncand_col, float * y, const int64_t sy) {
++    __shared__ float red[8];
++    const int c = blockIdx.y;
++    const int r = cand[c * ncand_col + blockIdx.x];
++    if (r < 0) {
++        return;
++    }
++    const float * xc = x + c * sx;
++    float acc = 0.f;
++    for (int i = 0; i < nb; ++i) {
++        acc += kgs_q6_elem((const block_q6_K *) (W + r * row_stride) + i, threadIdx.x) * xc[i * 256 + threadIdx.x];
++    }
++    acc = warp_reduce_sum(acc);
++    if ((threadIdx.x & 31) == 0) {
++        red[threadIdx.x >> 5] = acc;
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        y[c * sy + r] = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
++    }
++}
++
++static bool kgs2_wanted(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
++    static const bool on = !getenv("KG_TARGET_SKETCH") || atoi(getenv("KG_TARGET_SKETCH")) != 0;
++    if (!on || src0->type != GGML_TYPE_Q6_K || dst->op != GGML_OP_MUL_MAT || src1->type != GGML_TYPE_F32 ||
++            dst->type != GGML_TYPE_F32 || src0->ne[0] != 2048 || src0->ne[1] < 65536 ||
++            src0->ne[2] != 1 || src0->ne[3] != 1 ||
++            src1->ne[1] < 1 || src1->ne[1] > 3 || src1->ne[2] != 1 || src1->ne[3] != 1) {
++        return false;
++    }
++    const size_t n = strlen(dst->name);
++    if (n >= 6 && strcmp(dst->name + n - 6, "_mtpsk") == 0) {
++        return false;
++    }
++    return ggml_is_contiguous(dst) && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 &&
++        (uintptr_t) src1->data % 16 == 0;
++}
++
++static void kgs2_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    const int K = (int) src0->ne[0], nb = K / QK_K, nrows = (int) src0->ne[1];
++    const int64_t rs = (int64_t) src0->nb[1];
++    kgs_sketch sk;
++    {
++        std::lock_guard<std::mutex> lk(kgs_mtx);
++        auto it = kgs_cache.find({ctx.device, src0->data});
++        if (it == kgs_cache.end() || it->second.bits_lo == nullptr) {
++            ggml_cuda_set_device(ctx.device);
++            const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
++            cudaStream_t st = cudaStreamPerThread;
++            if (it == kgs_cache.end()) {
++                sk.nblk = nsm;
++                float * part = nullptr, * mu = nullptr;
++                const int NP = 240;
++                CUDA_CHECK(cudaMalloc(&sk.bits,  (size_t) nrows * K / 8));
++                CUDA_CHECK(cudaMalloc(&sk.scale, (size_t) nrows * sizeof(float)));
++                CUDA_CHECK(cudaMalloc(&sk.cand,  (size_t) sk.nblk * KGS_T * sizeof(int)));
++                CUDA_CHECK(cudaMalloc(&sk.prev,  (size_t) sk.nblk * KGS_T * sizeof(int)));
++                CUDA_CHECK(cudaMalloc(&part,     (size_t) NP * K * sizeof(float)));
++                CUDA_CHECK(cudaMalloc(&mu,       (size_t) K * sizeof(float)));
++                kgs_mu_partial<<<NP, 256, 0, st>>>((const char *) src0->data, rs, nrows, nb, part);
++                kgs_mu_final<<<8, 256, 0, st>>>(part, NP, K, nrows, mu);
++                kgs_build_bits<<<(nrows + 7) / 8, 256, 0, st>>>((const char *) src0->data, rs, nrows, nb, mu, sk.bits, sk.scale);
++                CUDA_CHECK(cudaGetLastError());
++                CUDA_CHECK(cudaStreamSynchronize(st));
++                CUDA_CHECK(cudaFree(part));
++                sk.mu = mu;
++                CUDA_CHECK(cudaFuncSetAttribute(kgs_score, cudaFuncAttributeMaxDynamicSharedMemorySize, K * 16 + KGS_NT * 8));
++            } else {
++                sk = it->second;
++            }
++            sk.nblk2 = 2 * nsm;
++            CUDA_CHECK(cudaMalloc(&sk.bits_lo, (size_t) nrows * K / 8));
++            CUDA_CHECK(cudaMalloc(&sk.scale2,  (size_t) nrows * sizeof(float)));
++            CUDA_CHECK(cudaMalloc(&sk.cand2,   (size_t) 3 * sk.nblk2 * KGS_T * sizeof(int)));
++            kgs2_build_bits_lo<<<(nrows + 7) / 8, 256, 0, st>>>((const char *) src0->data, rs, nrows, nb, sk.mu, sk.bits_lo, sk.scale2);
++            CUDA_CHECK(cudaGetLastError());
++            CUDA_CHECK(cudaStreamSynchronize(st));
++            kgs_cache[{ctx.device, src0->data}] = sk;
++            GGML_LOG_INFO("%s: device %d: 2-bit sketch of %s (%d x %d) built for target lm_head\n", __func__, ctx.device,
++                src0->name, nrows, K);
++        } else {
++            sk = it->second;
++        }
++    }
++    cudaStream_t stream = ctx.stream();
++    const int nc = (int) src1->ne[1];
++    const int64_t sx = (int64_t) (src1->nb[1] / sizeof(float));
++    const int64_t sy = (int64_t) (dst->nb[1] / sizeof(float));
++    const float * x = (const float *) src1->data;
++    float * y = (float *) dst->data;
++    const int ncand_col = sk.nblk2 * KGS_T;
++    switch (nc) {
++        case 1: kgs2_score_bp<1, 4, 2><<<sk.nblk2, KGS2_NT, 0, stream>>>((const uint4 *) sk.bits, (const uint4 *) sk.bits_lo, sk.scale2, sk.mu, nrows, x, sx, sk.cand2, y, sy); break;
++        case 2: kgs2_score_bp<2, 4, 1><<<sk.nblk2, KGS2_NT, 0, stream>>>((const uint4 *) sk.bits, (const uint4 *) sk.bits_lo, sk.scale2, sk.mu, nrows, x, sx, sk.cand2, y, sy); break;
++        case 3: kgs2_score_bp<3, 4, 1><<<sk.nblk2, KGS2_NT, 0, stream>>>((const uint4 *) sk.bits, (const uint4 *) sk.bits_lo, sk.scale2, sk.mu, nrows, x, sx, sk.cand2, y, sy); break;
++        default: GGML_ABORT("unsupported nc");
++    }
++    kgs2_rescore<<<dim3(ncand_col, nc), 256, 0, stream>>>((const char *) src0->data, rs, nb, x, sx, sk.cand2, ncand_col, y, sy);
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ // ---------------------------------------------------------------------------------------------------------------------
+ // Top-M logits candidates instead of full logits rows (KG_LOGITS_TOPM, llama-context.cpp). The verify batch reads 2-3
+ // rows of 248K logits every step (~0.6 ms D2H over the K40c's x4 gen2 link) and the sampler then scans them on the CPU
+@@ -3490,6 +3827,10 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         kgs_run(ctx, src0, src1, dst);
+         return;
+     }
++    if (!tail && out_scale == 1.0f && y_silu == nullptr && kgs2_wanted(src0, src1, dst)) {
++        kgs2_run(ctx, src0, src1, dst);
++        return;
++    }
+     kg_args a = {};
+     a.fused_out  = out_scale != 1.0f || y_silu != nullptr;
+     a.out_scale  = out_scale;
+-- 
+2.34.1
+
