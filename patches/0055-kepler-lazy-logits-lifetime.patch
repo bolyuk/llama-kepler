@@ -1,0 +1,85 @@
+From 4c5a6a7a98b66121f9225106d606182e548f194c Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 17 Dec 2026 15:22:39 +0100
+Subject: [PATCH] kepler: lifetime of the lazy logits records (0054 follow-up)
+
+- ~llama_context drops its pending logits rows: with a pageable output
+  buffer the CUDA host-buffer free hook would not run.
+- ggml_backend_cuda_buffer_free_buffer forgets the records whose device rows
+  lived in the freed buffer (ggml_cuda_kepler_logits_forget), so an LRU
+  eviction by another context cannot copy from a freed compute buffer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu    |  1 +
+ ggml/src/ggml-cuda/kepler-gemv.cu  | 13 +++++++++++++
+ ggml/src/ggml-cuda/kepler-gemv.cuh |  1 +
+ src/llama-context.cpp              |  4 ++++
+ 4 files changed, 19 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 5110d0e..3c97589 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1145,6 +1145,7 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+     ggml_cuda_kepler_q8r_forget(ctx->dev_ptr, buffer->size);
+     ggml_cuda_kepler_sketch_forget(ctx->device, ctx->dev_ptr, buffer->size);
++    ggml_cuda_kepler_logits_forget(ctx->device, ctx->dev_ptr, buffer->size);
+     delete ctx;
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 046cb58..20b3ba3 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -2821,6 +2821,19 @@ static void ktm_host_free(const void * base, size_t size) {
+     ggml_cuda_kepler_logits_drop(base, size);
+ }
+ 
++// A device buffer is freed: forget the request reads whose rows lived in it (an LRU eviction by another context would
++// otherwise copy from the freed compute buffer).
++void ggml_cuda_kepler_logits_forget(int device, const void * base, size_t size) {
++    const char * b0 = (const char *) base, * b1 = b0 + size;
++    for (int j = 0; j < KTM_NREC; ++j) {
++        ktm_rec & rc = g_ktm[device][j];
++        if (rc.active && rc.src < b1 && b0 < rc.src + (rc.n - 1)*rc.stride_t + rc.size) {
++            rc.active  = false;
++            rc.pending = false;
++        }
++    }
++}
++
+ // A pinned host buffer is freed: a new one may come back at the same address (and zeroed), so forget the rows.
+ void ggml_cuda_kepler_sketch_host_free(const void * base, size_t size) {
+     ktm_host_free(base, size);
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cuh b/ggml/src/ggml-cuda/kepler-gemv.cuh
+index d317195..6794242 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cuh
++++ b/ggml/src/ggml-cuda/kepler-gemv.cuh
+@@ -38,6 +38,7 @@ bool ggml_cuda_kepler_logits_get(int device, cudaStream_t stream, const void * s
+         size_t n_copies, size_t stride_t, size_t stride_h, void * host);
+ void ggml_cuda_kepler_logits_fetch(const void * host, size_t size);
+ void ggml_cuda_kepler_logits_drop(const void * host, size_t size);
++void ggml_cuda_kepler_logits_forget(int device, const void * base, size_t size);
+ int  ggml_cuda_kepler_logits_topk(const void * host_row, size_t row_size, int32_t * ids, float * logits, int cap, int * k_exact);
+ int ggml_cuda_kepler_sketch_cands(const void * host, size_t size, int32_t * ids, float * logits, int cap);
+ void ggml_cuda_kepler_q8r_unpack_host(const ggml_tensor * t, void * data);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index fac710f..745fc66 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -685,6 +685,10 @@ llama_context::~llama_context() {
+     // wait for any pending asynchronous copies into the output buffers before they are freed
+     synchronize();
+ 
++    // logits rows still on the device (KG_LOGITS_TOPM): forget them before the output buffer goes (a pageable output
++    // buffer has no host-buffer free hook in the CUDA backend)
++    kg_drop_lazy();
++
+     // the MoE cache reads its counters from the devices
+     moe_cache.reset();
+ 
+-- 
+2.34.1
+

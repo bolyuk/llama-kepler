@@ -1,0 +1,205 @@
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 20b3ba3..333bbb5 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -621,6 +621,174 @@ static void kg_launch_q6_K_st2(const kg_args & a, cudaStream_t stream) {
+     kepler_gemv_q6_K_st2<NW, MINB, RPW><<<grid, NW*32, 0, stream>>>(a);
+ }
+ 
++// q6_K lm_head (nb == 8, K = 2048) for NC = 1..4 columns, K split over the 4 warps of a CTA (bench/q6mc.cu, one card's
++// 124160 rows; K40m / K40c us: NC=2 st2 2868 / 1915 -> 1880 / 1859, NC=3 mc 3602 / 2479 -> 2502 / 2446, NC=1 st
++// 1552 / 1189 -> 1465 / 1505, so NC=1 only on the K40m; the read floor is ~790).
++// Warp q decodes blocks q and q+4 of every row (lanes 0..15 / 16..31; same parity -> one alignment per warp), so a
++// lane keeps only its block's x: 16 floats + 4 sums per column (st2: 64 + 16 per column -> 246 registers, 8 warps per
++// SM on the K40m). CTAs are persistent over groups of RPW rows; per group the RPW*NC partials of every lane are
++// folded across the warp with a butterfly (V-1 + log2(32/V) shuffles for V values instead of 5*V), then the 4 warps'
++// totals are added in shared memory (double-buffered, one barrier per group).
++template <bool M2, int NC>
++static __device__ __forceinline__ void kq_dec(const char * b, const float4 (*xv)[4], const float (*sx)[4], const int n,
++        const int l, float * o) {
++    const int is = l >> 4;
++    const uint32_t qlo = kg_lds<M2>(b + 64*n + l);
++    const uint32_t qhi = kg_lds<M2>(b + 64*n + 32 + l);
++    const uint32_t qh  = kg_lds<M2>(b + 128 + 32*n + l);
++    const float d = __half2float(__ushort_as_half(*(const unsigned short *) (b + 208)));
++    const uint32_t sa = kg_lds<M2>(b + 192 + 8*n), sb = kg_lds<M2>(b + 192 + 8*n + 4);
++    const uint32_t v[4] = {
++        (qlo & 0x0F0F0F0Fu)        | ((qh << 4) & 0x30303030u),
++        (qhi & 0x0F0F0F0Fu)        | ((qh << 2) & 0x30303030u),
++        ((qlo >> 4) & 0x0F0F0F0Fu) | ( qh       & 0x30303030u),
++        ((qhi >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u)};
++    const float c[4] = {(float) (int8_t) (sa >> (8*is)), (float) (int8_t) (sa >> (8*(is+2))),
++                        (float) (int8_t) (sb >> (8*is)), (float) (int8_t) (sb >> (8*(is+2)))};
++    float r[NC];
++#pragma unroll
++    for (int t = 0; t < NC; ++t) {
++        r[t] = 0.0f;
++    }
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        const float f0 = KG_B2F(v[k], 0), f1 = KG_B2F(v[k], 1), f2 = KG_B2F(v[k], 2), f3 = KG_B2F(v[k], 3);
++#pragma unroll
++        for (int t = 0; t < NC; ++t) {
++            float a0 = f0*xv[t][k].x; a0 = fmaf(f1, xv[t][k].y, a0); a0 = fmaf(f2, xv[t][k].z, a0); a0 = fmaf(f3, xv[t][k].w, a0);
++            r[t] = fmaf(c[k], fmaf(256.f, a0, sx[t][k]), r[t]);
++        }
++    }
++#pragma unroll
++    for (int t = 0; t < NC; ++t) {
++        o[t] = d*r[t];
++    }
++}
++
++template <int V> struct kq_pow2 { static constexpr int v = V <= 1 ? 1 : V <= 2 ? 2 : V <= 4 ? 4 : V <= 8 ? 8 : V <= 16 ? 16 : 32; };
++
++// RB rows per step: RB loads per lane in flight, one stage + two __syncwarp per RB rows
++template <int NC, int RPW, int RB, int MINB>
++static __global__ void __launch_bounds__(128, MINB) kepler_gemv_q6_K_kq(const kg_args a) {
++    constexpr int V = RPW*NC, VP = kq_pow2<V>::v; // values per group, padded to a power of two (<= 32)
++    static_assert(RPW % RB == 0 && VP <= 32, "");
++    __shared__ uint4 stage[4][RB][32];
++    __shared__ float red[2][4][VP];
++    const int nrows = a.nrows, lane = threadIdx.x & 31, q = threadIdx.x >> 5;
++    const int64_t rs = a.row_stride;
++    const int hb = lane >> 4, n = (lane >> 3) & 1, l = 4*(lane & 7);
++    const int blk = q + 4*hb;                                  // this lane's block of the 8
++    const int boff = 210*blk;                                  // its byte offset in the row
++    const int ld_lane = lane & 15;                             // lanes 0..13 / 16..29 load one uint4 per row
++    const int ld_off = (boff & ~15) + 16*ld_lane;              // 14 x 16 B cover the 210 B block (offset <= 6)
++    const bool ld_on = ld_lane < 14;
++    const int bpo = 256*hb + (boff & 15);                      // the block in a staged row
++    float4 xv[NC][4];
++    float  sx[NC][4];
++#pragma unroll
++    for (int t = 0; t < NC; ++t) {
++        const float4 * xp = (const float4 *) (a.x + t*a.s_x_tok + blk*QK_K + 128*n + l);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            xv[t][i] = __ldg(xp + 8*i);
++            sx[t][i] = -160.f*((xv[t][i].x + xv[t][i].y) + (xv[t][i].z + xv[t][i].w));
++        }
++    }
++    const int ngroups = (nrows + RPW - 1)/RPW;
++    int buf = 0;
++    uint4 pf[RB];
++    auto load = [&](const int row) {
++        if (ld_on) {
++#pragma unroll
++            for (int j = 0; j < RB; ++j) {
++                pf[j] = __ldg((const uint4 *) (a.W + (int64_t) min(row + j, nrows - 1)*rs + ld_off));
++            }
++        }
++    };
++    if (blockIdx.x < ngroups) {
++        load(blockIdx.x*RPW);
++    }
++    for (int g = blockIdx.x; g < ngroups; g += gridDim.x) {
++        const int row0 = g*RPW;
++        float acc[VP];
++#pragma unroll
++        for (int v = 0; v < VP; ++v) {
++            acc[v] = 0.0f;
++        }
++#pragma unroll
++        for (int r = 0; r < RPW; r += RB) {
++#pragma unroll
++            for (int j = 0; j < RB; ++j) {
++                stage[q][j][lane] = pf[j];
++            }
++            __syncwarp();
++            if (r + RB < RPW) {
++                load(row0 + r + RB);
++            } else if (g + gridDim.x < ngroups) {
++                load((g + gridDim.x)*RPW);
++            }
++#pragma unroll
++            for (int j = 0; j < RB; ++j) {
++                const char * bp = (const char *) stage[q][j] + bpo;
++                float o[NC];
++                if (q & 1) {
++                    kq_dec<true,  NC>(bp, xv, sx, n, l, o);
++                } else {
++                    kq_dec<false, NC>(bp, xv, sx, n, l, o);
++                }
++#pragma unroll
++                for (int t = 0; t < NC; ++t) {
++                    acc[(r + j)*NC + t] = o[t];
++                }
++            }
++            __syncwarp();
++        }
++        // butterfly: after it, lanes with lane % (32/VP) == 0 hold the warp total of value lane / (32/VP)
++        int len = VP;
++#pragma unroll
++        for (int o = 16; o >= 1; o >>= 1) {
++            if (len > 1) {
++                const bool up = lane & o;
++                const int h = len >> 1;
++#pragma unroll
++                for (int i = 0; i < 16; ++i) {
++                    if (i < h) {
++                        const float send = up ? acc[i] : acc[i + h];
++                        const float keep = up ? acc[i + h] : acc[i];
++                        acc[i] = keep + __shfl_xor_sync(0xffffffff, send, o, 32);
++                    }
++                }
++                len = h;
++            } else {
++                acc[0] += __shfl_xor_sync(0xffffffff, acc[0], o, 32);
++            }
++        }
++        constexpr int SP = 32/VP;
++        if (lane % SP == 0) {
++            red[buf][q][lane / SP] = acc[0];
++        }
++        __syncthreads();
++        if (threadIdx.x < V) {
++            const int r = threadIdx.x / NC, t = threadIdx.x % NC;
++            const float s = (red[buf][0][threadIdx.x] + red[buf][1][threadIdx.x]) + (red[buf][2][threadIdx.x] + red[buf][3][threadIdx.x]);
++            if (row0 + r < nrows) {
++                a.y[t*a.s_y_tok + row0 + r] = s;
++            }
++        }
++        buf ^= 1;
++    }
++}
++
++template <int NC, int RPW, int RB, int MINB>
++static void kg_launch_q6_K_kq(const kg_args & a, const int nsm, cudaStream_t stream) {
++    static bool init = false;
++    if (!init) {
++        CUDA_CHECK(cudaFuncSetSharedMemConfig(kepler_gemv_q6_K_kq<NC, RPW, RB, MINB>, cudaSharedMemBankSizeEightByte));
++        init = true;
++    }
++    kepler_gemv_q6_K_kq<NC, RPW, RB, MINB><<<nsm*MINB, 128, 0, stream>>>(a);
++}
++
+ // rows per warp by row count (K40c: 248320 -> 8, 4096..12288 -> 4 / 2, 1024 -> 1); rows < 1024 use 4-warp blocks
+ // MAXRPW caps rows per warp (RPW >= 4 spills below ~126 registers)
+ template <int NW, int MINB, int MAXRPW = 8>
+@@ -3053,6 +3221,25 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         case GGML_TYPE_Q6_K: {
+             constexpr int R = 4, NW = 4, MINB = 4;
+             const int ncols = dst->op == GGML_OP_MUL_MAT ? (int) src1->ne[1] : 1;
++            {
++                static const bool kq_env = !getenv("KG_Q6_KQ") || atoi(getenv("KG_Q6_KQ")) != 0;
++                const int cc = ggml_cuda_info().devices[ctx.device].cc;
++                const int64_t sxt = ncols > 1 ? (int64_t) (src1->nb[1] / sizeof(float)) : 0;
++                if (kq_env && a.nb == 8 && a.ids == nullptr && channels == 1 && a.nrows >= 65536 && ncols <= 4 &&
++                        (ncols > 1 || cc == 350) && (uintptr_t) src0->data % 16 == 0 && a.row_stride % 16 == 0 &&
++                        (uintptr_t) src1->data % 16 == 0 && sxt % 4 == 0) {
++                    a.s_x_tok = sxt;
++                    a.s_y_tok = ncols > 1 ? (int64_t) (dst->nb[1] / sizeof(float)) : 0;
++                    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
++                    switch (ncols) {
++                        case 1:  kg_launch_q6_K_kq<1, 8, 2, 6>(a, nsm, stream); break;
++                        case 2:  kg_launch_q6_K_kq<2, 4, 2, 6>(a, nsm, stream); break;
++                        case 3:  kg_launch_q6_K_kq<3, 4, 4, 4>(a, nsm, stream); break;
++                        default: kg_launch_q6_K_kq<4, 4, 2, 4>(a, nsm, stream); break;
++                    }
++                    break;
++                }
++            }
+             if (ncols > 1) {
+                 a.s_x_tok = (int64_t) (src1->nb[1] / sizeof(float));
+                 a.s_y_tok = (int64_t) (dst->nb[1] / sizeof(float));
