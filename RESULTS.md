@@ -978,4 +978,31 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   - Per-step time across all 6 prompts (acceptance-independent): `34.96 -> 34.17 ms/step` (**-0.79 ms/step, +2.31 %**).
   - Raw 6-prompt CLI MTP mean: `52.02 -> 53.71 t/s` (+3.25 %: p1 52.58->52.56, p2 56.85->58.29, p3 46.91->51.14, p4 49.18->51.17, p5 54.98->56.23, p6 51.62->52.95).
 
-**Fastest config now (2026-12-17, patches up to 0057):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **CLI MTP 53.71 t/s** (6-prompt raw mean; byte-identical p2 **58.29**, peak **58.42 t/s**, p5 **56.23**; step time -2.31 % over 0056), `pp2/pp3/pp4` 29.6 / 37.8 / 45.6 ms, llama-bench tg128 @ d0 44.8, @ d8192 42.85, pp512 ~250. Earlier: 0056 CLI MTP 52.02; 0046 CLI MTP 50.0-50.1; 0034-0037 MTP 46.0-46.6; layer split started at 35.1.
+### Patch 0058: per-n_tokens decode graph cache (2026-12-17)
+- PLAN item 16: closes the 3-layer graph-rebuild cascade when `ubatch.n_tokens` varies across decode steps (`p_min`
+  gating, `n-max >= 2`, draft catch-up vs 1-token decode, or multi-request `llama-server`):
+  - `llama_context`: lazy 4-slot `decode_cache` (`n_tokens` in 1..4, `n_outputs > 0`), each holding its own
+    `{llm_graph_result, ggml_backend_sched}` with a tight compute buffer (~10-20 MB/card), plus `active_sched()`
+    and `reset_decode_cache()` on reserve / `memory_update` / teardown.
+  - `ggml-backend-meta`: 6-slot LRU `graph_cache` keyed by `cgraph->uid` + 16-slot lazy LRU `stc_compute` containers
+    verified by per-buffer slot epochs; each cached subgraph is sized exactly to its own node count (~30x less host
+    RAM and faster hash resets than `max_nnodes`). `KG_GRAPH_CACHE=0` disables both caches.
+- Variable draft length (`p1`, `n-max 2`, `--spec-draft-p-min 0.70`, tensor 50/50):
+  - `KG_GRAPH_CACHE=0`: `19.55 t/s` (`13.20 s`, `graphs reused = 43`, 90 full rebuilds)
+  - `KG_GRAPH_CACHE=1`: **`45.57 t/s`** (`5.66 s`, **2.33x**, byte-identical MD5 `534c34c7`, `graphs reused = 126`, 4 initial allocs / 0 changed-size reallocs).
+- `llama-server` MTP `n-max 1` (`srvhash.sh` 3 rounds x 3 prompts, tensor 50/50):
+  - Warm r2+r3 mean: `52.92` (`gc=0`: p1 52.08, p2 52.06, p3 54.63) -> **`54.43 t/s`** (`gc=1`: p1 52.77, p2 **53.64** [+3.0 %, byte-identical `145/109`], p3 **56.88**, peak `tg_3s` **60.86 t/s**; **+2.85 %** overall); `pp` also faster (44.2 -> 54.8 t/s on p2).
+  - Checked p3 divergence (`143/112` vs `136/118`): isolated single-request test (`srvdiff2.sh`) reproduced the exact
+    same deterministic output (`1c7b5038`, identical across r1/r2) on a fresh server — caused by `gallocr` compute
+    buffer layout (`kg_overlap` in 0040 `dsv4_hc_post_rms_norm_split_f32` flipping 1 ULP tie at char 231 after 60
+    identical tokens), not cross-request cache state. `p1` and `p2` are 100 % byte-identical across full reasoning text.
+- MTP `n-max 2/3` with `p_min` after 0056+0057+0058 (`KG_GRAPH_CACHE=1`, original MTP head):
+  - `p2` (Python INI): `n-max 1 p_min=0` **57.80 t/s** (34.08 ms/step, 96.95 % accept) vs `n-max 2 p_min=0` 54.63 t/s
+    (45.85 ms/step, 75.2 % accept) vs `n-max 2 p_min=0.75` 49.52 t/s (44.50 ms/step, 92.5 % accept, 107/113 graphs reused)
+    vs `n-max 3 p_min=0.80` 45.72 t/s.
+  - `p3` (story): `n-max 1 p_min=0` **50.86** vs `n-max 1 p_min=0.45` 47.08 vs `n-max 2 p_min=0.70` 42.87.
+  - Why `n-max 2 + p_min` still trails `n-max 1`: even with 0 graph rebuilds, `speculative.cpp` runs the 2nd draft
+    step (~5.0 ms on 2 cards) *before* checking `p_2 < p_min`, so discarded 2nd drafts still pay +5.0 ms for 0 tokens.
+    Re-evaluate `n-max 2 + p_min` after item 8 (draft head on 1 card, ~2.5 ms).
+
+**Fastest config now (2026-12-17, patches up to 0058):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **CLI MTP 53.71 t/s** (6-prompt raw mean; byte-identical p2 **58.29**, peak **58.42 t/s**, p5 **56.23**), **llama-server MTP 54.43 t/s** (warm 3x3 mean, 52.8-56.9, peak `tg_3s` **60.86 t/s**), `pp2/pp3/pp4` 29.6 / 37.8 / 45.6 ms, llama-bench tg128 @ d0 44.8, @ d8192 42.85, pp512 ~250. Earlier: 0056 CLI MTP 52.02; 0046 CLI MTP 50.0-50.1; 0034-0037 MTP 46.0-46.6; layer split started at 35.1.

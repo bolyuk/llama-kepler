@@ -4,12 +4,13 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-17, patches up to 0057)
+## Status (2026-12-17, patches up to 0058)
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
   original MTP head (the unsloth Dec-7 head does not help n-max 1). K40m CPU x16, K40c CPU 00:06.0 x4, Celeron G1610.
 - llama-bench tg128 44.8 (d0), 42.85 (d8192, 0048-0050); pp512 ~245-250; pp2/pp3/pp4 29.6 / 37.8 / 45.6 ms (0057).
-  CLI MTP **53.71** raw 6-prompt mean after 0057 (+2.31 % step-time reduction across all 6 prompts; byte-identical p2 56.85->58.29, p5 54.98->56.23; peak **58.42 t/s**).
-  llama-server MTP: 46-49 short prompts, 48-50 on 4-8k-token prompts (summaries); n-max 2 ~40, n-max 3 ~33 (before 0056/0057).
+  CLI MTP **53.71** raw 6-prompt mean after 0057 (+2.31 % step-time reduction; byte-identical p2 56.85->58.29, p5 54.98->56.23; peak **58.42 t/s**).
+  llama-server MTP (`srvhash` 3x3 warm r2+r3 mean after 0056-0058): **54.43 t/s** (`52.8-56.9`, peak `tg_3s` **60.86 t/s**);
+  variable-length `p_min`-gated n-max 2 recovered from 19.55 -> **45.57 t/s** (2.33x, 0058).
 - Stock unsloth UD-IQ4_XS for comparison: tg 27.5 (its IQ4_XS gate/up miss our Kepler GEMV paths).
 
 ## Limits (per token, `-sm tensor -ts 50/50`)
@@ -88,24 +89,7 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        launches; until then profile with `KG_AR_DEFER=0`. build.sh: add `-DGGML_AVX=OFF` (G1610 has no AVX).
        Spill gate: `cuobjdump --dump-resource-usage` over libggml-cuda.so after a build, fail on any Kepler kernel with
        STACK/LOCAL > 0 that was 0 before (spills silently broke moe-dedup / moe4k V6 earlier).
-16. [ ] **Confidence-gated MTP n-max 2-3** (seppia idea): draft the next token only while the product of the draft's
-       peak probabilities stays >= tau (seppia: tau 0.65, peak prob from the top-8 logits, up to 6 steps). Our draft
-       logits are exact for the 240 sketch candidates (-inf elsewhere), so the peak probability is free. llama.cpp's
-       MTP drafter already stops at `--spec-draft-p-min` per step (default 0 - all earlier n-max 2/3 runs were
-       ungated); first measure p_min 0.6-0.9 at n-max 2/3 and p_min on the first draft at n-max 1 (skips the 2-token
-       verify for unconfident drafts), then a cumulative variant if per-step looks promising.
-       **Measured 2026-12-17 (RESULTS): gated n-max 2/3 collapses to 18-25 t/s.** Cause chain (research v2, matches
-       the code): `llama_context::gf_res_prev` has 2 slots and every verify size shares slot [1]; a different
-       n_tokens fails `can_reuse` -> build_graph 3.6 ms + `ggml_backend_sched_alloc_graph` 49 ms (6741 nodes, tensor
-       mode, RESULTS 0037) -> new gf uid -> ggml-backend-meta.cpp:2216 keeps ONE uid and flips `stc_compute[0/1]`,
-       re-splitting 81 subgraphs x 2 GPUs -> new nodes[0]/uid per subgraph -> CUDA graph warm-up reset (eager 1255
-       launches, then re-instantiation). Sum ~95-105 ms per ~2 tokens = the measured 18-22 t/s.
-       Fix (prerequisite): cache per small n_tokens in both places - llama_context: `decode_cache[k]` for
-       n_tokens <= 4 && n_outputs > 0, each with its own `llm_graph_result` AND its own `ggml_backend_sched` reserved
-       for k tokens (one sched keeps only the last plan; ~10-25 MB compute buffer per card each); meta backend: a small
-       uid-keyed cache (uid, subgraphs, stc slot) with N stc_compute slots instead of one uid + 2 slots. ggml-cuda's
-       `cuda_graphs` map (key nodes[0]) then holds 81 x 3 graphs. Also removes the draft context's 1 vs 2..3 rebuilds. Economics even then: a 2nd draft costs ~11 ms verify + ~4.5 ms draft now (~55 t/s
-       marginal vs ~50 average, so +1-3 % at best); it pays only after items 8 and 9 (~7-8 ms -> +10-15 %).
+16. [x] (0058: **DONE** — per-`n_tokens` decode graph cache in `llama_context` + 6-slot LRU meta graph cache & 16-slot lazy LRU `stc_compute` with epoch check; `KG_GRAPH_CACHE=0` disables. `p1 n-max 2 p_min=0.70`: 19.55 -> **45.57 t/s** (2.33x, byte-identical, `graphs reused` 43 -> 126, 4 initial allocs / 0 changed-size reallocs); `llama-server` warm MTP n-max 1: 52.92 -> **54.43 t/s (+2.85 %)**, peak `tg_3s` **60.86 t/s**. Economics of `n-max 2 + p_min` confirmed: even with 0 rebuilds, 2nd draft still runs a 2-card ~5.0 ms draft step BEFORE `p_2 < p_min` discards it, so `n-max 2` still trails `n-max 1` (54.6 vs 57.8 on `p2`) until item 8 puts the draft head on 1 card (~2.5 ms).) **Confidence-gated MTP n-max 2-3**: variable draft-length collapse fixed; re-evaluate n-max 2 + p_min after item 8.
 18. [x] (a 0052: +0.8 % MTP; b 0053: +0.44 %; c 0054: +0.96 % - item 18 together ~+2.2 %, RESULTS)
        **Logits D2H under tensor mode (measured, high value)**: `-bs` is off in tensor mode (llama-context.cpp:1766),
        so every step copies the full per-card logits rows to the host (`bench/d2h.cu`, 124160 floats per token per
@@ -163,6 +147,7 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 
 
 ## Done / closed (details in RESULTS.md)
+- 2026-12-17: **0058** per-`n_tokens` decode graph cache (`llama_context` + `ggml-backend-meta`): fixes variable draft-length collapse (`p1 n-max 2 p_min=0.70` 19.55 -> **45.57 t/s**, 2.33x, byte-identical); `llama-server` MTP n-max 1 warm mean 52.92 -> **54.43 t/s (+2.85 %)**, peak `tg_3s` **60.86 t/s**.
 - 2026-12-17: **0057** q8r_t2 + narrow_t2 multi-column GEMV (NC=2..4, K=256..8192 + shexp GLU, zero spills): llama-bench pp2/pp3/pp4 30.3->29.6 / 42.3->37.8 / 58.5->45.6 ms (+2.3 / +12.1 / +28.3 %); CLI MTP step time -2.31 % (byte-identical p2 56.85->58.29, p5 54.98->56.23; 6-prompt raw mean **53.71 t/s**, peak **58.42**); KLD noise floor (same top-1 98.41 %).
 - 2026-12-17: **0056** q6_K lm_head K-split GEMV (NC=1..4): K40m NC=2 2868 -> 1880 us, NC=3 3602 -> 2502 us; CLI MTP 6-prompt mean **50.65 -> 52.02 t/s (+2.70 %)**, byte-identical; tg128 +0.3 %.
 - 2026-12-17: **0055** lazy logits record lifetime (`~llama_context` + `buffer_free_buffer` forget hook).
