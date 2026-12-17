@@ -58,6 +58,9 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        the fused AR kernel waits (~10 us per AR), large weights only (not hc_*, router, narrow q8r).
 8. [ ] **Draft head on ONE card** instead of tensor split (no ARs for a 1-layer head, its own KV on that card):
        draft step ~4.5 -> ~3 ms, ~+2-3 % with MTP.
+       Without duplicating lm_head: keep the full-vocab 1-bit sketch (64 MB) on the draft card, score all 248k rows
+       there (~300+ us), send h (8 KB) + the candidate ids of the other half to the peer; both cards rescore their
+       candidates on their own lm_head half and return {id, logit} (item 18).
 9. [ ] **3-4 token verify**: dense q8r GEMV with 3-4 columns 2.5x slower than 2 (228 vs 91 us, attn_qkv_gate): every
        2-row block re-reads x (NC x 8 KB) -> L2-bound; fewer blocks with more rows (`KG_Q8R_MC_CFG`). Gate for MTP
        n-max 2 (the Dec-7 head makes n-max 2/3 accept 60-64 % / 50-54 %; needs per-token verify cost down ~20 %)
@@ -109,6 +112,29 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        uid-keyed cache (uid, subgraphs, stc slot) with N stc_compute slots instead of one uid + 2 slots. ggml-cuda's
        `cuda_graphs` map (key nodes[0]) then holds 81 x 3 graphs. Also removes the draft context's 1 vs 2..3 rebuilds. Economics even then: a 2nd draft costs ~11 ms verify + ~4.5 ms draft now (~55 t/s
        marginal vs ~50 average, so +1-3 % at best); it pays only after items 8 and 9 (~7-8 ms -> +10-15 %).
+18. [ ] **Logits D2H under tensor mode (measured, high value)**: `-bs` is off in tensor mode (llama-context.cpp:1766),
+       so every step copies the full per-card logits rows to the host (`bench/d2h.cu`, 124160 floats per token per
+       card): K40c on the x4 gen2 link 409 / 815 / 1013 us for 1 / 2 / 3 tokens (pageable, 1.2-1.5 GB/s; pinned
+       296 / 587 / 878), K40m 196 / 385 / 555 (pinned 80 / 155 / 229). Per MTP step (draft 1 + verify 2) ~1.2-1.8 ms of
+       ~37 ms if the two cards copy one after the other (-> ~3-5 %; RESULTS 0036 estimated only ~0.15 ms). The draft
+       step is the worst case: with the sketch 99.8 % of the copied 485 KB per card is -inf.
+       (a) draft: `kgs_rescore` already holds the 240 exact candidates -> emit {id, logit} pairs (2 KB) instead of
+       writing -inf rows; host scatters them into a -inf output buffer (clear the previous ids). (b) verify: per-card
+       top-M (M = 0036's prefilter_k, exact under the same sampler conditions) -> pinned buffer, merge on the host.
+       Check first whether the meta backend copies the two halves sequentially (`ggml_backend_tensor_get_2d`,
+       ggml-backend-meta.cpp:1842) - pinned + async per card already halves it.
+19. [ ] **Mirrored hc weights first in the format work**: hc_down_inject (80 x 8192 x 260) + hc_up (80 x 256 x 8192)
+       in q8_0 are ~359 MB read by EACH card per token (of ~1.7 GB; RESULTS: hc_down 1.4 + hc_pre 1.0 ms mirrored),
+       twice the per-card gain per bit of split weights. They feed the hc gates (sigmoid), maybe tolerant: KLD of
+       q6_K / q5_K for hc_* only (requant from the BF16 source if available). Also audit the ~70 MB of BF16 per token
+       (which 2D tensors; Kepler has no BF16 GEMV path -> q8_0/q8r if KLD allows).
+20. [ ] Small kernel items from research v3 (checked): (a) CSA / Harley-Seal reduction of the scorer's 20 POPC per
+       group to ~10 - POPC 32/clk vs LOP 160/clk, but each CSA costs ~5 LOP issue slots, so expect issue-bound
+       break-even to ~-20 %; try in bench/kgsbp.cu. (b) `__expf` / `__fdividef` sigmoid in the hot glue kernels:
+       fewer instructions per warp, changes numerics -> KLD. NOT a gain: masking the 28 redundant lanes of
+       `kepler_gemv_q8r_hc_pre` (SIMT - the warp issues expf once for all lanes either way). (c) fatbin 35;37: K40c
+       runs sm_35 cubins today (cuobjdump: 171 x sm_35 only), but moeprod with sm_37 code = sm_35 code on the K40c
+       (45.9 vs 45.9 us iq4 GLU, q4_K +-1 us): only worth it for register-capped kernels (q6_K st2 ~246 regs?).
 17. [ ] **dense_i8: one f32 scale per row** for q8r dense weights (basalt measured int8-row vs Q8_0 on this model:
        dense KLD +0.0035, lm_head +0.0001): -6 % bytes of the q8r weights and no per-32 f16 scale convert in the inner
        loop. Needs re-quantisation from BF16 (not from q8_0) and a KLD run; also a hint for the stage-3 format (scales
