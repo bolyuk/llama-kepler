@@ -922,4 +922,26 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   llama-server 3 x 3: identical draft / accept counts, tg 48.81 -> 49.27 (+0.9 %).
 - Smaller than the estimated 2-2.5 %: the K40c copy partly overlapped with the K40m half and the CPU work already.
 
-**Fastest config now (2026-12-17, 0046 + 0048-0052: llama-bench tg128 @ d0 44.8, @ d8192 42.85; original MTP head stays): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0046), K40m CPU x16 + K40c CPU x4: CLI MTP 50.0-50.1 t/s, llama-bench tg 44.3-44.5, pp512 ~250 (0046).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
+### Patches 0055 + 0056: lazy logits lifetime, q6_K lm_head K-split GEMV (2026-12-17)
+- 0055: lifetime follow-up to 0054 (`~llama_context` drops pending lazy logits rows for pageable output buffers;
+  `ggml_backend_cuda_buffer_free_buffer` forgets records whose device rows lived in the freed compute buffer).
+- 0056 (PLAN item 9b): `kepler_gemv_q6_K_kq<NC,RPW,RB,MINB>` splits K = 2048 (`nb == 8`) across the 4 warps of a
+  128-thread CTA (warp `q` decodes blocks `q` and `q+4`), cutting `x` registers from 80/col (`st2`: 246 regs, 8 warps/SM
+  on K40m) to 20/col, with persistent CTAs, RB-row load batching, butterfly warp reduction and double-buffered smem sum.
+  Dispatched for `lm_head` (`nb == 8`, `nrows >= 65536`, 1 channel, `NC = 2..4` both cards and `NC = 1` on cc 3.5;
+  `KG_Q6_KQ=0` disables).
+- `bench/q6mc.cu` (one card, 124160 x 2048, K40m / K40c us, read floor ~790):
+  - NC = 2: `st2` 2868 / 1915 -> `kq<2,4,2,6>` **1880 / 1859** (-1.0 ms on K40m; eliminates the K40m vs K40c imbalance)
+  - NC = 3: `mc`  3602 / 2479 -> `kq<3,4,4,4>` **2502 / 2446** (-1.1 ms on K40m)
+  - NC = 1: `st`  1552 / 1189 -> `kq<1,8,2,6>` **1465** / 1505 (kept on cc 3.5 only)
+- Full A/B (`/opt/llm/tmp/kqab.log`, `KG_Q6_KQ=0/1`, tensor 50/50, CLI MTP n-max 1, 6 prompts x 2 runs):
+  - p1 (hash table): 51.12/51.25 -> 52.70/52.53 (**51.19 -> 52.62**, +2.79 %)
+  - p2 (Python INI): 55.27/55.19 -> 56.99/56.45 (**55.23 -> 56.72**, +2.71 %, peak **56.99 t/s**)
+  - p3 (story): 45.66/45.70 -> 46.80/46.68 (**45.68 -> 46.74**, +2.31 %)
+  - p4 (RU TCP): 47.95/48.02 -> 49.27/49.43 (**47.99 -> 49.35**, +2.85 %)
+  - p5 (bash rsync): 53.33/53.44 -> 55.11/54.90 (**53.39 -> 55.00**, +3.03 %)
+  - p6 (history): 50.44/50.47 -> 51.70/51.67 (**50.45 -> 51.68**, +2.44 %)
+  - **6-prompt mean: 50.65 -> 52.02 t/s (+2.70 %)**, all 6/6 outputs byte-identical (md5 match).
+- `llama-bench tg128` (`KG_XR=0`, 4 alternating runs): `kq0` 43.78 / 43.73 (43.76) -> `kq1` 43.92 / 43.83 (**43.88**, +0.3 %).
+
+**Fastest config now (2026-12-17, patches up to 0056):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **CLI MTP 52.02 t/s** (6-prompt mean, 46.7-56.7; peak 57.0 on code), llama-server MTP ~49.3+ (before 0056), llama-bench tg128 @ d0 44.8, @ d8192 42.85, pp512 ~250. Earlier: 0046 CLI MTP 50.0-50.1; 0034-0037 MTP 46.0-46.6; layer split started at 35.1.

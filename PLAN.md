@@ -4,10 +4,10 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-17, patches up to 0054)
+## Status (2026-12-17, patches up to 0056)
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
   original MTP head (the unsloth Dec-7 head does not help n-max 1). K40m CPU x16, K40c CPU 00:06.0 x4, Celeron G1610.
-- llama-bench tg128 44.8 (d0), 42.85 (d8192, 0048-0050); pp512 ~245-250. CLI MTP 50.56 (6-prompt mean after 0054; 45-55 per prompt).
+- llama-bench tg128 44.8 (d0), 42.85 (d8192, 0048-0050); pp512 ~245-250. CLI MTP **52.02** (6-prompt mean after 0056; 46.7-56.7 per prompt).
   llama-server MTP: 46-49 short prompts, 48-50 on 4-8k-token prompts (summaries); n-max 2 ~40, n-max 3 ~33.
 - Stock unsloth UD-IQ4_XS for comparison: tg 27.5 (its IQ4_XS gate/up miss our Kepler GEMV paths).
 
@@ -70,12 +70,13 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        from L2 ~18 MB per attn_qkv_gate) + lm_head +1.8-2.2 (`kepler_gemv_q6_K_st2` only for ncols == 2,
        kepler-gemv.cu:2499 - NC=3 falls back to the old q6_K mc kernel; st2 itself reported at 246 regs -> 8 warps/SM on
        the K40m, check with cuobjdump) + experts +3.7 + rest +0.7.
-       (a) `kepler_gemv_q8r_mc`: 4 threads per q8_0 block (8 weights = one LDG.64 each), x for all NC columns in
-       registers for the whole kernel (NC=3: 24 regs), 32-64 rows per CTA in batches of 4 rows per barrier, each weight
+       (a) `kepler_gemv_q8r_mc` (open): 4 threads per q8_0 block (8 weights = one LDG.64 each) or 2 threads per block (16 weights = LDG.128), x for all NC columns in
+       registers for the whole kernel, persistent CTAs in RB-row batches, each weight
        unpacked once for all columns; target ~54-60 regs (32 warps/SM on the K40m), attn_qkv_gate NC=3 ~75-85 us vs
-       146 / 109 (K40m / K40c), also speeds NC=2. (b) `kepler_gemv_q6_K_st_mc<NC>`: x + sx in shared memory once per
-       CTA (NC=3 in two K halves: 18.4 KB), ~75-85 regs: lm_head NC=2 2.8 -> ~1.9 ms on the K40m (helps n-max 1 now),
-       NC=3 ~4.5 -> ~2.2 ms. Claimed together: verify(3) ~34.5-36 ms, verify(2) ~29-29.5. Expert dedup across 3 tokens:
+       146 / 109 (K40m / K40c), also speeds NC=2. (b) **DONE (0056)**: `kepler_gemv_q6_K_kq<NC,RPW,RB,MINB>` splits
+       K=2048 across 4 warps (20 regs/col for x, persistent CTAs, butterfly warp reduce, double-buffered smem): lm_head
+       NC=2 2868/1915 -> 1880/1859 us (K40m/K40c), NC=3 3602/2479 -> 2502/2446 us; CLI MTP 6-prompt mean 50.65 ->
+       **52.02 t/s (+2.70 %)**, all 6/6 byte-identical; tg128 43.76 -> 43.88. Expert dedup across 3 tokens:
        only via staging active x columns in smem, <= ~1 ms, later.
 10. [ ] **Router `ffn_gate_inp` f32 -> f16** (84 -> 42 MB/token, mirrored), KLD check.
 11. [ ] **Shape autotuner**: every real GEMV shape x config per device (sm_35 vs sm_37) at load, cached to a file;
@@ -169,6 +170,9 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 
 
 ## Done / closed (details in RESULTS.md)
+- 2026-12-17: **0056** q6_K lm_head K-split GEMV (NC=1..4): K40m NC=2 2868 -> 1880 us, NC=3 3602 -> 2502 us; CLI MTP 6-prompt mean **50.65 -> 52.02 t/s (+2.70 %)**, byte-identical; tg128 +0.3 %.
+- 2026-12-17: **0055** lazy logits record lifetime (`~llama_context` + `buffer_free_buffer` forget hook).
+- 2026-12-17: **0053 + 0054** compact draft sketch candidates (+0.44 %) + per-card GPU top-M verify logits (+0.96 %; server 48.81 -> 49.27).
 - 2026-12-17: **0052** sparse host read of the sketch head logits (+0.8 % MTP).
 - 2026-12-17: **0051** bit-plane MTP sketch scorer (+1 % MTP t/s), top-k k>=ncols path, deferred-AR graph checks.
 - 2026-12-17: **0050** top-k early exit when the prefix bin holds exactly k: tg d0 +1.5 %, d8192 +0.7 %.
