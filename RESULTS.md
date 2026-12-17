@@ -792,4 +792,14 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Left at depth: the flash_attn_tile rows kernel (~2.1k rows, ~1 MB K+V per device per layer in 70-97 us = 10-15 GB/s,
   grid = 1 block per SM on the K40m by occupancy) - ~1 ms per token per device, PLAN.
 
-**Fastest config now (2026-12-17, 0046 + 0048 for long context - tg128 @ d8192 42.3; original MTP head stays): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0046), K40m CPU x16 + K40c CPU x4: CLI MTP 50.0-50.1 t/s, llama-bench tg 44.3-44.5, pp512 ~250 (0046).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
+### Patch 0049: smaller K tile for the ncols-8 FA tile config (2026-12-17)
+- The QSA sparse decode kernel `flash_attn_tile<256,256,1,8,...,use_sparse>` (fp32 config table, Kepler) used a
+  32 x 256 float K tile: 42.5 KB shared memory -> 1 block per SM on the K40m (48 KB), 2 on the K40c (112 KB), which is
+  the grid 15 / 30 and 97 / 69 us per call in the 0048 profile. Config `(8, 256 threads, occ 2, nbatch_fa 32,
+  nbatch_K 256)` -> `nbatch_K 64`: 17.9 KB, 2 blocks/SM on both cards (128 regs, the occupancy-2 cap).
+- A/B with two library builds, alternating (llama-bench, 2 passes): tg128 @ d8192 42.36 / 42.08 -> **42.70 / 42.69
+  (+1.1 %)**; tg128 @ d0 44.46 / 44.24 vs 44.24 / 44.32 and pp512 @ d0 / d8192 unchanged within noise.
+- Small because the kernel stays latency-bound (~2.1k gathered rows, K/V loaded per 32-row batch then a barrier);
+  the real fix is a decode-specific rows kernel (PLAN queue 5).
+
+**Fastest config now (2026-12-17, 0046 + 0048/0049 for long context - tg128 @ d8192 42.7; original MTP head stays): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0046), K40m CPU x16 + K40c CPU x4: CLI MTP 50.0-50.1 t/s, llama-bench tg 44.3-44.5, pp512 ~250 (0046).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**
