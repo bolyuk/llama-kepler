@@ -838,4 +838,35 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - A/B two library builds, alternating, llama-bench 2 x r2: tg128 @ d0 **44.10 -> 44.76 (+1.5 %)**, tg128 @ d8192
   42.54 -> 42.85 (+0.7 %), pp512 242.1 -> 247.5, pp @ d8192 unchanged. TOP_K 536/536 on both cards.
 
+### Bit-plane MTP sketch scorer (2026-12-17, `KG_SKETCH_BP`, default 5; 0 = the 0041 nibble table)
+- 0041's `kgs_score` looked up a 40 KB nibble table of x (512 data-dependent LDS per row, bank conflicts, 1 block/SM on
+  the K40m): ~355 us per card per draft step vs a 126 us plain read of the 31.8 MB of bits.
+- New: x quantised per 128-column group to signed B-bit integers (two's complement, symmetric scale), bit planes built
+  with ballots (B x 64 words in smem, warp-broadcast reads); per row and group 4*B POPCs, per-plane counts shifted
+  once per group. POPC (32/clk/SM on Kepler) is the limit, so the first version with an extra popc(w) for a min offset
+  and per-word shifts was slower (B=5: 274 us). Synthetic (`bench/kgsbp.cu`, 124160 rows): table 354 / 334 us
+  (K40m / K40c), B=4 189, **B=5 208**, B=6 219, B=8 291 us.
+- Recall on the real q6_K lm_head + 363 real inputs (`bench/sketchbp.cu`, global argmax kept): table 351 / 360 (two
+  vocab halves), B=4 349 / 360, B=5 351 / 361, B=6 350 / 360, B=8 351 / 360. The inputs have outlier channels (max |x|
+  13 rms on average, up to 30; ~8 channels > 4 rms per vector), but the per-group scale keeps them local: an exact
+  tail for the largest |x| per 32-column word (left out of the planes) changed nothing (350-351 / 360) and cost
+  ~10 us, so it was dropped. The 1-bit row sketch itself, not the x quantisation, decides the recall.
+- MTP n-max 1, 6 prompts (EN explanation / Python / story / RU / bash / history), CLI tensor 50/50: acceptance table
+  81.35 %, B=4 81.29, B=5 81.78 (outlier-tail variant 81.18); per prompt within +-1.5 points in both directions
+  (single candidate flips, 1 token = 0.6 point). t/s mean of 5 prompts 49.89 -> 50.38 (+1 %).
+- Also: the sketch cache (~32 MB per card, raw cudaMalloc keyed by the weight address) is now freed in
+  `buffer_free_buffer` (stale-sketch reuse if another model lands at the same address).
+
+### Negative: MTP n-max 2-3 gated by `--spec-draft-p-min` (2026-12-17)
+- llama.cpp's MTP drafter stops a draft when the top probability < p_min (default 0: all earlier n-max 2/3 runs were
+  ungated). Idea from seppia (cumulative peak-probability tau). Measured: n-max 1 + p_min 0.3: unchanged (the first
+  draft is rarely that unsure). n-max 2 p_min 0.6 / 0.8 and n-max 3 p_min 0.8 / 0.9: **18-25 t/s** (EN 20.0 / 18.9 /
+  18.4 / 18.1, code 25.1 / 22.8 / 21.1) vs 40 ungated n-max 2 and ~50 n-max 1, although acceptance was 80-95 %.
+- The drop is far larger than the extra verify cost (2nd draft ~11 ms verify + ~4.5 ms draft). Likely cause, not yet
+  profiled: with a variable draft length the verify batch alternates between 1, 2 and 3 tokens; CUDA graphs are keyed
+  per cgraph and a property change resets the warm-up (eager runs), and the llama graph + meta-backend split are
+  rebuilt on the Celeron at every shape change. Needs a `GGML_CUDA_GRAPH_DEBUG` run, then per-batch-size graph reuse
+  before gating can be judged; the marginal economics of a 2nd draft only pay after queue items 8/9 anyway (2nd token ~55 t/s marginal
+  now vs ~50 average).
+
 **Fastest config now (2026-12-17, 0046 + 0048-0050: llama-bench tg128 @ d0 44.8, @ d8192 42.85; original MTP head stays): `-sm tensor -ts 50/50`, MTP n-max 1, `KG_MTP_SKETCH=1` (patches up to 0046), K40m CPU x16 + K40c CPU x4: CLI MTP 50.0-50.1 t/s, llama-bench tg 44.3-44.5, pp512 ~250 (0046).** Earlier:  `-sm tensor -ts 50/50` (patches 0034-0037): llama-bench tg 41.5 t/s, pp ~192 t/s; end-to-end with sampling 42.0-42.5 t/s plain, **46.0-46.6 t/s with MTP** (`--spec-type draft-mtp --spec-draft-n-max 1`, EN/RU). Layer split started at 35.1.**

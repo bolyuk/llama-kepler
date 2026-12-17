@@ -85,6 +85,10 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        MTP drafter already stops at `--spec-draft-p-min` per step (default 0 - all earlier n-max 2/3 runs were
        ungated); first measure p_min 0.6-0.9 at n-max 2/3 and p_min on the first draft at n-max 1 (skips the 2-token
        verify for unconfident drafts), then a cumulative variant if per-step looks promising.
+       **Measured 2026-12-17 (RESULTS): gated n-max 2/3 collapses to 18-25 t/s** (variable verify batch 1/2/3 ->
+       suspected graph / meta-split rebuild per shape change on the Celeron). First: GGML_CUDA_GRAPH_DEBUG run, keep
+       graphs per batch size. Economics even then: a 2nd draft costs ~11 ms verify + ~4.5 ms draft now (~55 t/s
+       marginal vs ~50 average, so +1-3 % at best); it pays only after items 8 and 9 (~7-8 ms -> +10-15 %).
 17. [ ] **dense_i8: one f32 scale per row** for q8r dense weights (basalt measured int8-row vs Q8_0 on this model:
        dense KLD +0.0035, lm_head +0.0001): -6 % bytes of the q8r weights and no per-32 f16 scale convert in the inner
        loop. Needs re-quantisation from BF16 (not from q8_0) and a KLD run; also a hint for the stage-3 format (scales
@@ -98,8 +102,12 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
   only after that.
 
 ## Stage 1 - hardware
-- [ ] Xeon E3-1220 swap (pending): PCIe 3.0 if it is a v2 (K40 is gen3-capable); redo runtime settings, re-measure
-      host part + MTP. Expected +5-8 % together with the slot move.
+- [ ] Xeon E3-1220 **v2** swap (pending, confirmed v2): board ASUS P8B WS (C206), BIOS 9922 (2019) already runs the
+      Ivy Bridge Celeron G1610, so the v2 boots. G1610 is PCIe 2.0 only; with the v2 the CPU lanes can train gen3 if the
+      board allows it (ASUS sold C206 boards as "PCIe 3.0 ready" with IVB - verify `LnkSta` of both K40s as root after
+      the swap). AR is mostly latency (flags 7.7 of ~21 us at 8 KB): gen3 saves ~0.3-0.5 ms/token; with 4 cores + AVX
+      for the host dispatch +5-10 % in total (upper bound). Then: build with AVX again, redo runtime settings,
+      re-measure host part + MTP.
 - [x] K40c moved from the PCH x4 to CPU 00:06.0 x4 (2026-12-16, +4.4 % tg, +3 % MTP). x8/x8 bifurcation untested
       (cooling).
 
@@ -153,6 +161,9 @@ q8r and experts share the GEMV budget): they do not add up.
       are cut by the AllReduces; the natural island is AR + hc_post + rms_norm + hc_pre (the AR kernel already spins on
       host flags in-kernel, so this is partial cross-layer fusion without a whole-model persistent kernel).
       Target set from the map, not a fixed "2-3 kernels per layer"; ballpark 1255 -> 500-700 kernels per token.
+      Incremental islands inside llama.cpp (like 0042 / 0045 / 0046) are weeks, not months: AR + hc_post + norm +
+      hc_pre, router + top-k + shexp gate, GDN tails. A standalone Qwen4 engine (basalt's architecture, MIT) instead
+      of ggml is the option past ~70 t/s plain - owner's decision, not before stage 3/4 results.
 - [ ] **Main architectural lever.** Hand-fused layer glue: everything between two big GEMVs (hc_post + rms_norm + hc_pre + router + top-k +
       shexp gate) in as few kernels as possible; 1255 kernels/token x ~2.2 us + mirrored small ops ~5 ms are the target.
       Kepler has no cooperative launch / grid barrier; safe pattern for a persistent glue kernel (basalt
@@ -160,7 +171,8 @@ q8r and experts share the GEMV budget): they do not add up.
       router rows, top-k), CTAs claim items with atomicAdd and wait only on items with lower numbers - those are
       already claimed by resident CTAs, so it cannot deadlock even with one resident block; epoch tag, counters reset
       at exit.
-- [~] (2026-12-16: KeplerAs fixed + ctrl-only patcher in bench/sass; ctrl bits give +25 % on synthetic int/FFMA loops, +-3 % per real GEMV, 0 end-to-end; hand rewrite not started) SASS for the hottest kernels (MoE GEMV q4_K + iq4_xs, maybe q8r): the remaining ~35 % issue loss is ptxas
+- [~] **Low priority** (experts are ~3.6 ms/token on the K40m, issue-bound; ctrl bits gave 0 end-to-end; ceiling ~+5-7 %
+      for weeks of fragile two-ISA assembly - after the glue islands). (2026-12-16: KeplerAs fixed + ctrl-only patcher in bench/sass; ctrl bits give +25 % on synthetic int/FFMA loops, +-3 % per real GEMV, 0 end-to-end; hand rewrite not started) SASS for the hottest kernels (MoE GEMV q4_K + iq4_xs, maybe q8r): the remaining ~35 % issue loss is ptxas
       scheduling / dual-issue / register banks / control words, not reachable from CUDA C or inline PTX.
       Start by reading the SASS of the current q4_K / iq4_xs GEMV (dependency chains, dual-issue pairs, bank
       conflicts) before writing any. Tool: KeplerAs (Zhang et al., PPoPP 2017, GK110 / sm_35 SGEMM near peak). First: check it builds and

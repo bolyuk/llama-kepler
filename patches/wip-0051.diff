@@ -1,0 +1,376 @@
+# WIP (2026-12-17), not a patch yet: uncommitted rig tree on top of 0050, A/B in progress.
+# - kepler-gemv.cu: bit-plane MTP sketch scorer kgs_score_bp<B,RPT> (KG_SKETCH_BP, default 5; 0 = 0041 table),
+#   ggml_cuda_kepler_sketch_forget (frees sketch cache in buffer_free_buffer).
+# - top-k.cu: k >= ncols fast path in k_top_k_r16_oneblock.
+# - dsv4-hc.cu: 0046 follow-up (a) post/residual/gamma loads before the AR flag exchange.
+# - allreduce.cuh: (b) KG_AR_ACQ_FENCE 2/1/0 (system fence / __threadfence / none after the spin), default 2.
+# - graph.cuh + ggml-cuda.cu: (c) graph replay checks the pending AR's buffer / size / ctr, not only a bool.
+# - allreduce.cu: (c) pipeline_free launches + waits for pending deferred ARs before freeing.
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index e9c099b..86050b4 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -628,6 +628,21 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+         return;
+     }
+ 
++    // A deferred AR still unlaunched would spin on freed flags later (and its peer half on flags never set):
++    // launch every pending one now (the peers' halves meet), wait for them, then drain the pipeline.
++    {
++        cudaStream_t ps[GGML_CUDA_MAX_DEVICES] = {};
++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
++            ps[d] = g_ar_pending[d].active ? g_ar_pending[d].stream : nullptr;
++        }
++        ggml_cuda_ar_flush_pending_except(-1);
++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
++            if (ps[d]) {
++                ggml_cuda_set_device(d);
++                CUDA_CHECK(cudaStreamSynchronize(ps[d]));
++            }
++        }
++    }
+     // Drain all in-flight kernels before tearing down resources.
+     for (int i = 0; i < p->n_devices; ++i) {
+         if (p->streams[i]) {
+diff --git a/ggml/src/ggml-cuda/allreduce.cuh b/ggml/src/ggml-cuda/allreduce.cuh
+index ccbc051..5fd01fe 100644
+--- a/ggml/src/ggml-cuda/allreduce.cuh
++++ b/ggml/src/ggml-cuda/allreduce.cuh
+@@ -66,6 +66,10 @@ void ggml_cuda_ar_flush_pending(int device);
+ // AR outside a pure CUDA graph replay (direct evaluation or capture can block the host).
+ void ggml_cuda_ar_flush_pending_except(int device_except);
+ 
++#ifndef KG_AR_ACQ_FENCE
++#define KG_AR_ACQ_FENCE 2
++#endif
++
+ #if !defined(GGML_USE_MUSA)
+ static __device__ __forceinline__ int kg_ar_dt_token(const ggml_cuda_ar_dev_args & a) {
+     return *(const volatile int *) a.ctr + 1;
+@@ -87,7 +91,11 @@ static __device__ __forceinline__ void kg_ar_dt_exchange(const ggml_cuda_ar_dev_
+         }
+     }
+     __syncthreads();
++#if KG_AR_ACQ_FENCE == 2
+     __threadfence_system();
++#elif KG_AR_ACQ_FENCE == 1
++    __threadfence();
++#endif
+ }
+ 
+ // last block to finish publishes the token for the next kernel on this stream
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index 4f6805f..5aaf58f 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -566,18 +566,28 @@ static __global__ void __launch_bounds__(BS) kg_ar_hc_post_rms_norm_f32(
+         xs[k] = xr[tid + k*BS];
+         hm[tid + k*BS] = xs[k];
+     }
++    // everything that does not depend on the peer is loaded / computed before the exchange: the spin on the PCIe
++    // flags (~10-18 us) hides it
++    float p[HC];
++#pragma unroll
++    for (int s = 0; s < HC; ++s) {
++        p[s] = gate_out * (1.0f / (1.0f + expf(-(gate_in * post[s*sp0 + t*sp1]))));
++    }
++    float4 rv[HC][V4], gv[HC][V4];
++#pragma unroll
++    for (int s = 0; s < HC; ++s) {
++#pragma unroll
++        for (int k = 0; k < V4; ++k) {
++            rv[s][k] = ((const float4 *) (residual + s*sr1 + t*sr2))[tid + k*BS];
++            gv[s][k] = ((const float4 *) (gamma + s*sg1))[tid + k*BS];
++        }
++    }
+     kg_ar_dt_exchange(a, token);
+ #pragma unroll
+     for (int k = 0; k < V4; ++k) {
+         const float4 o = ho[tid + k*BS];
+         xs[k] = make_float4(xs[k].x + o.x, xs[k].y + o.y, xs[k].z + o.z, xs[k].w + o.w);
+     }
+-
+-    float p[HC];
+-#pragma unroll
+-    for (int s = 0; s < HC; ++s) {
+-        p[s] = gate_out * (1.0f / (1.0f + expf(-(gate_in * post[s*sp0 + t*sp1]))));
+-    }
+     float4 v[HC][V4];
+     float ss[HC];
+ #pragma unroll
+@@ -590,7 +600,7 @@ static __global__ void __launch_bounds__(BS) kg_ar_hc_post_rms_norm_f32(
+         const float4 xv = xs[k];
+ #pragma unroll
+         for (int s = 0; s < HC; ++s) {
+-            const float4 r = ((const float4 *) (residual + s*sr1 + t*sr2))[i4];
++            const float4 r = rv[s][k];
+             float4 o;
+             o.x = fmaf(xv.x, p[s], r.x); o.y = fmaf(xv.y, p[s], r.y); o.z = fmaf(xv.z, p[s], r.z); o.w = fmaf(xv.w, p[s], r.w);
+             v[s][k] = o;
+@@ -626,7 +636,7 @@ static __global__ void __launch_bounds__(BS) kg_ar_hc_post_rms_norm_f32(
+ #pragma unroll
+         for (int k = 0; k < V4; ++k) {
+             const int i4 = tid + k*BS;
+-            const float4 g = ((const float4 *) (gamma + s*sg1))[i4];
++            const float4 g = gv[s][k];
+             const float4 o = v[s][k];
+             ((float4 *) (dst + s*sd1 + t*sd2))[i4] = o;
+             ((float4 *) (xn + s*sn1 + t*sn2))[i4] = make_float4(o.x*scale*g.x, o.y*scale*g.y, o.z*scale*g.z, o.w*scale*g.w);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 6f7c9ea..1d8bda8 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1144,6 +1144,7 @@ struct ggml_backend_cuda_buffer_context {
+ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+     ggml_cuda_kepler_q8r_forget(ctx->dev_ptr, buffer->size);
++    ggml_cuda_kepler_sketch_forget(ctx->device, ctx->dev_ptr, buffer->size);
+     delete ctx;
+ }
+ 
+@@ -2993,11 +2994,18 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     // is only valid when one is pending now as well, and vice versa
+     if (use_cuda_graph) {
+         ggml_cuda_ar_pending & pd = ggml_cuda_ar_pending_get(cuda_ctx->device);
+-        if (!cuda_graph_update_required && graph->ar_prefix != pd.active) {
++        const void *  ar_data = pd.active ? pd.t->data : nullptr;
++        const int64_t ar_n    = pd.active ? ggml_nelements(pd.t) : 0;
++        const void *  ar_ctr  = pd.active ? (const void *) pd.a.ctr : nullptr;
++        if (!cuda_graph_update_required && (graph->ar_prefix != pd.active || graph->ar_data != ar_data ||
++                graph->ar_n != ar_n || graph->ar_ctr != ar_ctr)) {
+             cuda_graph_update_required = true;
+         }
+         if (cuda_graph_update_required) {
+             graph->ar_prefix = pd.active;
++            graph->ar_data   = ar_data;
++            graph->ar_n      = ar_n;
++            graph->ar_ctr    = ar_ctr;
+         } else {
+             pd.active = false;
+         }
+diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
+index c6dddd3..4699c1d 100644
+--- a/ggml/src/ggml-cuda/graph.cuh
++++ b/ggml/src/ggml-cuda/graph.cuh
+@@ -53,6 +53,9 @@ struct ggml_cuda_graph {
+     bool disable_due_to_gpu_arch = false;
+     bool warmup_complete = false;
+     bool ar_prefix = false; // captured with a deferred AllReduce pending (Kepler, allreduce.cuh)
++    const void * ar_data = nullptr; // ... of this buffer / element count / pipeline counter (replay is only valid for
++    int64_t      ar_n    = 0;       //     the same AR, the captured kernel has them baked in)
++    const void * ar_ctr  = nullptr;
+     uint64_t uid = 0;
+     int64_t last_used_time = 0;
+     struct node_properties {
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 5282527..d1de89c 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -2166,6 +2166,134 @@ static __global__ void __launch_bounds__(KGS_NT) kgs_score(const uint4 * bits, c
+     }
+ }
+ 
++// Bit-plane variant (KG_SKETCH_BP = B planes, default 5, 0 = the nibble table above): x is quantised per
++// 128-column group to signed B-bit integers, x ~= gdel * q (two's complement, symmetric scale), whose bits form B
++// planes of K/32 words. Then sum_{bit=1} x over a 32-column word w is gdel * (sum_{b<B-1} 2^b popc(w & plane_b)
++// - 2^(B-1) popc(w & plane_{B-1})): 4*B integer POPCs per group instead of 32 data-dependent lookups in a 40 KB
++// table (bank conflicts, one block per SM on cc 3.5). POPC is the limit on Kepler (32/clk/SM), so the per-plane
++// counts are kept separate and shifted once per group. Planes are warp-broadcast reads, once per group for RPT rows
++// of a thread. Only the candidate set depends on this: the rescore of the candidates is exact.
++// Outlier channels (max |x| ~13 rms on average) stay inside their 128-column group's scale: an exact tail for the
++// largest |x| per word changed neither the argmax recall on 363 real inputs (bench/sketchbp.cu) nor MTP acceptance.
++template <int B, int RPT>
++static __global__ void __launch_bounds__(KGS_NT) kgs_score_bp(const uint4 * bits, const float * scale, const int nrows, const int K,
++        const float * x, int * cand, float * y) {
++    extern __shared__ float kgs_sm[];
++    float * cs = kgs_sm;                // KGS_NT candidate scores
++    int   * ci = (int *) (cs + KGS_NT); // KGS_NT candidate rows
++    __shared__ uint32_t pl[16][4][B];   // [group][word][plane], K <= 2048
++    __shared__ float gdel[16];
++    __shared__ float red[KGS_NT/32];
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const int nq = K / 128;
++    constexpr int QMAX = (1 << (B - 1)) - 1;
++    if (warp < nq) {
++        const float4 v = *(const float4 *) (x + 128*warp + 4*lane);
++        float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o, 32));
++        }
++        if (lane == 0) {
++            gdel[warp] = mx > 0.f ? mx / (float) QMAX : 1.0f;
++        }
++    }
++    float sx = 0.f;
++    for (int k = tid; k < K; k += KGS_NT) {
++        sx += x[k];
++    }
++    sx = warp_reduce_sum(sx);
++    if (lane == 0) {
++        red[warp] = sx;
++    }
++    __syncthreads();
++    for (int w = warp; w < K/32; w += KGS_NT/32) {
++        const int g = w >> 2;
++        const int q = min(QMAX, max(-QMAX, __float2int_rn(x[32*w + lane] / gdel[g])));
++#pragma unroll
++        for (int b = 0; b < B; ++b) {
++            const uint32_t m = __ballot_sync(0xffffffff, (q >> b) & 1);
++            if (lane == 0) {
++                pl[g][w & 3][b] = m;
++            }
++        }
++    }
++    sx = 0.f;
++    for (int i = 0; i < KGS_NT/32; ++i) {
++        sx += red[i];
++    }
++    __syncthreads();
++    const int r0 = (int) ((int64_t) nrows * blockIdx.x / gridDim.x), r1 = (int) ((int64_t) nrows * (blockIdx.x + 1) / gridDim.x);
++    float b0 = -INFINITY;
++    int   i0 = -1;
++    for (int rb = r0 + tid; rb < r1; rb += RPT*KGS_NT) {
++        float p[RPT];
++#pragma unroll
++        for (int j = 0; j < RPT; ++j) {
++            p[j] = 0.f;
++        }
++        for (int q = 0; q < nq; ++q) {
++            uint4 u[RPT];
++#pragma unroll
++            for (int j = 0; j < RPT; ++j) {
++                const int r = min(rb + j*KGS_NT, r1 - 1);
++                u[j] = __ldg(bits + (int64_t) q*nrows + r);
++            }
++            uint32_t P[4][B];
++#pragma unroll
++            for (int h = 0; h < 4; ++h) {
++#pragma unroll
++                for (int b = 0; b < B; ++b) {
++                    P[h][b] = pl[q][h][b];
++                }
++            }
++            const float gd = gdel[q];
++#pragma unroll
++            for (int j = 0; j < RPT; ++j) {
++                const uint32_t w[4] = {u[j].x, u[j].y, u[j].z, u[j].w};
++                int ip = 0;
++#pragma unroll
++                for (int b = 0; b < B; ++b) {
++                    const int c = __popc(w[0] & P[0][b]) + __popc(w[1] & P[1][b]) + __popc(w[2] & P[2][b]) + __popc(w[3] & P[3][b]);
++                    ip += b == B - 1 ? -(c << b) : c << b;
++                }
++                p[j] = fmaf(gd, (float) ip, p[j]);
++            }
++        }
++#pragma unroll
++        for (int j = 0; j < RPT; ++j) {
++            const int r = rb + j*KGS_NT;
++            if (r < r1) {
++                const float sc = __ldg(scale + r) * (2.f*p[j] - sx);
++                if (sc > b0) {
++                    b0 = sc;
++                    i0 = r;
++                }
++                y[r] = -INFINITY;
++            }
++        }
++    }
++    cs[tid] = b0;
++    ci[tid] = i0;
++    __syncthreads();
++    for (int k = 2; k <= KGS_NT; k <<= 1) {
++        for (int j = k >> 1; j > 0; j >>= 1) {
++            const int l = tid ^ j;
++            if (l > tid) {
++                const bool desc = (tid & k) == 0;
++                if ((cs[tid] < cs[l]) == desc) {
++                    const float t = cs[tid]; cs[tid] = cs[l]; cs[l] = t;
++                    const int   v = ci[tid]; ci[tid] = ci[l]; ci[l] = v;
++                }
++            }
++            __syncthreads();
++        }
++    }
++    if (tid < KGS_T) {
++        cand[blockIdx.x*KGS_T + tid] = ci[tid];
++    }
++}
++
+ static __global__ void __launch_bounds__(256) kgs_rescore(const char * W, const int64_t row_stride, const int nb, const float * x,
+         const int * cand, float * y) {
+     __shared__ float red[8];
+@@ -2196,6 +2324,25 @@ struct kgs_sketch {
+ static std::mutex kgs_mtx;
+ static std::map<std::pair<int, const void *>, kgs_sketch> kgs_cache;
+ 
++// Called when a CUDA buffer is freed: drop the sketches of weights that lived in it (they are keyed by the weight's
++// address, so a later model loaded at the same address would otherwise reuse a stale sketch).
++void ggml_cuda_kepler_sketch_forget(int device, const void * base, size_t size) {
++    std::lock_guard<std::mutex> lk(kgs_mtx);
++    const uintptr_t b = (uintptr_t) base;
++    for (auto it = kgs_cache.begin(); it != kgs_cache.end();) {
++        const uintptr_t p = (uintptr_t) it->first.second;
++        if (it->first.first == device && p >= b && p < b + size) {
++            ggml_cuda_set_device(device);
++            CUDA_CHECK(cudaFree(it->second.bits));
++            CUDA_CHECK(cudaFree(it->second.scale));
++            CUDA_CHECK(cudaFree(it->second.cand));
++            it = kgs_cache.erase(it);
++        } else {
++            ++it;
++        }
++    }
++}
++
+ static bool kgs_wanted(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+     static const bool on = getenv("KG_MTP_SKETCH") && atoi(getenv("KG_MTP_SKETCH")) != 0;
+     if (!on || src0->type != GGML_TYPE_Q6_K || dst->op != GGML_OP_MUL_MAT || src1->ne[1] != 1 || src1->type != GGML_TYPE_F32) {
+@@ -2243,7 +2390,14 @@ static void kgs_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, c
+     cudaStream_t stream = ctx.stream();
+     const float * x = (const float *) src1->data;
+     float * y = (float *) dst->data;
+-    kgs_score<<<sk.nblk, KGS_NT, K*16 + KGS_NT*8, stream>>>((const uint4 *) sk.bits, sk.scale, nrows, K, x, sk.cand, y);
++    static const int bp = getenv("KG_SKETCH_BP") ? atoi(getenv("KG_SKETCH_BP")) : 5;
++    switch (bp) { // 0: original nibble-table scorer
++        case 4:  kgs_score_bp<4, 2><<<sk.nblk, KGS_NT, KGS_NT*8, stream>>>((const uint4 *) sk.bits, sk.scale, nrows, K, x, sk.cand, y); break;
++        case 5:  kgs_score_bp<5, 2><<<sk.nblk, KGS_NT, KGS_NT*8, stream>>>((const uint4 *) sk.bits, sk.scale, nrows, K, x, sk.cand, y); break;
++        case 6:  kgs_score_bp<6, 2><<<sk.nblk, KGS_NT, KGS_NT*8, stream>>>((const uint4 *) sk.bits, sk.scale, nrows, K, x, sk.cand, y); break;
++        case 8:  kgs_score_bp<8, 2><<<sk.nblk, KGS_NT, KGS_NT*8, stream>>>((const uint4 *) sk.bits, sk.scale, nrows, K, x, sk.cand, y); break;
++        default: kgs_score<<<sk.nblk, KGS_NT, K*16 + KGS_NT*8, stream>>>((const uint4 *) sk.bits, sk.scale, nrows, K, x, sk.cand, y); break;
++    }
+     kgs_rescore<<<sk.nblk*KGS_T, 256, 0, stream>>>((const char *) src0->data, rs, nb, x, sk.cand, y);
+     CUDA_CHECK(cudaGetLastError());
+ }
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cuh b/ggml/src/ggml-cuda/kepler-gemv.cuh
+index a21cb35..03bbb78 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cuh
++++ b/ggml/src/ggml-cuda/kepler-gemv.cuh
+@@ -17,6 +17,7 @@ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tenso
+ bool ggml_cuda_kepler_q8r_prepare(int device, const ggml_tensor * src0);
+ bool ggml_cuda_kepler_q8r_is(const ggml_tensor * t);
+ void ggml_cuda_kepler_q8r_forget(const void * base, size_t size);
++void ggml_cuda_kepler_sketch_forget(int device, const void * base, size_t size);
+ void ggml_cuda_kepler_q8r_unpack_host(const ggml_tensor * t, void * data);
+ template <typename T> void ggml_cuda_kepler_q8r_to(const ggml_tensor * src0, T * y, cudaStream_t stream);
+ bool ggml_cuda_kepler_q8r_get_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index 53e3d26..537b211 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -268,6 +268,14 @@ static __global__ void k_top_k_r16_oneblock(const float * __restrict__ src, int
+     const float * row_src = src + (int64_t) blockIdx.x * ncols;
+     int * row_dst = dst + (int64_t) blockIdx.x * k;
+ 
++    if (k >= ncols) {
++        // every column is selected (QSA indexer at short context): the ascending column list, without reading src
++        for (int c = tid; c < ncols; c += BLOCK_SIZE) {
++            row_dst[c] = c;
++        }
++        return;
++    }
++
+     for (int c = tid; c < ncols; c += BLOCK_SIZE) {
+         keys[c] = top_k_float_to_ordered(row_src[c]);
+     }
