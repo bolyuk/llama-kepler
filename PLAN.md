@@ -88,8 +88,12 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        Expert dedup across 3 tokens: only via staging active x columns in smem, <= ~1 ms, later.
 10. [x] **Done via 0061 (item 6)** (`ffn_gate_inp` F32 -> F16 cached in VRAM, 84 -> 42 MB/token mirrored).
 11. [ ] **Shape autotuner**: every real GEMV shape x config per device (sm_35 vs sm_37) at load, cached to a file;
-       replaces hand-written row-count heuristics (configs differ up to 2.2x). Fold in the per-device mmid threshold:
-       `kepler_mmid_gemm` is 2.5x slower on the K40m than on the K40c in prefill - GEMV for all batch sizes on the K40m.
+       replaces hand-written row-count heuristics (configs differ up to 2.2x). Fold in:
+       - per-device `mmid` threshold (`kepler_mmid_gemm` is 2.5x slower on K40m than K40c -> GEMV for all batch sizes on K40m);
+       - **SMX memory knobs**: 8-byte smem bank mode (`cudaSharedMemBankSizeEightByte`, already +8 % on `q6_K` in 0026)
+         and 3 L1/smem splits (`48/16`, `16/48`, `32/32 KB`) for `q8r_t2` and QSA decode;
+       - **selective `sm_37` fatbin** ONLY for register-heavy kernels (`q6_K_kq`, `q8r_t2 NC=3..4`, `flash_attn_tile`)
+         so K40c (`cc 3.7`) uses its 131K regs / 112 KB smem (already verified neutral on MoE GEMV).
 12. [ ] **Prefill**: server `-ub 1024/2048` (grouped MoE GEMM amortizes better; +20-25 % pp on the 8-layer slice), VRAM.
 13. [ ] **KV q8_0 / q4_0 for longer context** (48k is the f16 limit): only the 10 attention layers have a growing KV.
        Note: the QSA sparse FA path (0018) requires F16 K/V - check which path runs, may need a q8_0 rows instance.
@@ -156,25 +160,40 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 22. [ ] **Repack `blk.40` (1-layer MTP head) dense `Q5_K -> Q8_0 (q8r)` at load time**: 17 dense/HC/shexp/`eh_proj`
        weights (38.25 MB total -> ~27 MB/card in `q8r`, lossless) unlock `q8r_t2` + `q8r_narrow_t2` + HC/shexp fusions
        and eliminate the `eh_proj` (`NC=8`) `mmvq` fallback on 80-97 % of draft steps.
-23. [ ] **Gate 2nd MTP draft on `p_1` (not `p_2`) + re-test ngram/prompt-lookup** after 0056-0058 (`pp3` 37.8 ms,
-       `pp4` 45.6 ms, 0 graph rebuilds): launching draft step 2 only when `p_1 >= 0.90-0.95` eliminates wasted 2nd drafts;
-       0-ms ngram substitution/extension on long matches (`>= 6-8` tokens) for code/JSON/RAG.
+23. [ ] **Gate 2nd MTP draft on `p_1` (not `p_2`) + online calibrator + Suffix Automaton (`SAM` / `SuffixDecoding`) hybrid**
+       after 0056-0062 (`pp3` 35.7 ms, `pp4` 42.9 ms, 0 graph rebuilds):
+       - Launch 2nd draft only when `p_1 >= p_next` (`KG_MTP_P_NEXT` in 0063) -> eliminates wasted 2nd drafts; re-test
+         **Dec-7 head (`...-mtp1207.gguf`)** specifically on `n-max 2` (+3-5 % accept -> breakeven `p_accept2 > 61.3 %`).
+       - **Online logistic acceptance calibrator** (vLLM Adaptive Verification 2026: `sigma(w * logit(q_max) + b_i)`
+         updated online from live accept/reject, AUC 0.8336 > SpecDec++ 0.8191 — especially valuable at `temp > 0`);
+         benchmark MTP separately at real assistant `temp > 0` vs greedy.
+       - **Zero-GPU-cost Suffix Automaton (`SAM-Decoding` ACL 2025 / `SuffixDecoding` NeurIPS 2025)**: ~20 us/tok CPU,
+         adaptive `MAX_SPEC = alpha * p` gated strictly on match length `p >= 6-8` (0 ms draft -> 70.6-86.8 t/s on
+         repeated code/JSON/RAG steps without hurting fresh text).
 24. [ ] **Asymmetric Tensor Split for GDN / dense only (`7/9` GDN heads = 43.75/56.25 %, MoE stays 50/50)**: cuts K40m
        critical path across 30 GDN layers, aligns card arrival at all 80 ARs, and unfreezes `KG_AR_FMT=1` (FP16 AR wire).
-25. [ ] **Additional Kepler / format / OS ideas to evaluate**:
+25. [ ] **Additional Kepler microarch, sparsity & format gates**:
+       - **Bit-exact `0x4B000000` int8/int4 -> FP32 dequant**: `u = q ^ 0x80; __uint_as_float(0x4B000000u | u) - 8388736.0f`
+         (and 4-bit `0x4B000000 | n` or `0x43000000 | (v << 19)`): subtracting bias BEFORE FMA avoids `KG_B2F16`'s
+         mantissa loss (0057) with 0 `sum(x)` and replaces 32/clk `I2F` with `PRMT + FADD` (93-186/clk) -> microbench in
+         `bench/q8r.cu` and `bench/moeprod.cu`.
+       - **Hybrid TMU offload (`tex1Dfetch<float4>` `cudaReadModeNormalizedFloat` + `LDG.128 + ALU`)**: put idle 240 TMUs
+         (16/SMX) to work alongside ALU in `bench/q8r.cu` and `bench/moeprod.cu`.
+       - **BC4 (`cudaChannelFormatKindSignedBlockCompressed4` / RGTC1) 4-bit experts**: `TLD4` on `cudaTextureType2DLayered`
+         (`layer=expert_id` avoids 65536-row limit, 2 rows packed in Y for `RPW=2`, 16 TMU/SMX -> ~80-95 GB/s real, 0 ALU
+         unpack); 3-bit linear interpolation over 16 weights is ~3.5-bit SNR -> **CPU KLD simulation first**, drop if KLD > 0.02.
+       - **1-hour KLD sparsity gates**:
+         - **SER** (`ik_llama.cpp` dynamic weak-expert skip, `p_i > t * p_top1`; negative IDs already supported in
+           `kg_channel`, up to +2.5-3 %);
+         - **LaRoSA** (ICML 2025, Top-K activation sparsity — 3.7x lower PPL hit than threshold TEAL at 60 %) on K-major
+           `q8_0` dense (test 20/30/40 % sparsity KLD).
        - **Shared QSA row list across verify tokens** (`d8192+`, alongside item 5): union or reuse token-0 list to skip
          2nd indexer/top-k and load K/V once across verify queries (KLD gate).
        - **GDN state in FP16** (accumulate in FP32 regs, ~-0.25 ms/token, KLD test on long prompts).
-       - **Hybrid unpack pipe balancing** (`PRMT` + `I2F` + normalized `tex1Dfetch<float4>` in `bench/moeprod.cu`).
-       - **BC4 (Signed RGTC1) hardware TMU 4-bit expert decompression** (`TLD4`, 16 TMU/SMX -> ~105 GB/s peak / 80-95 real,
-         `cudaTextureType2DLayered` with `layer=expert_id` avoids 65536-row limit, 2 rows packed in Y for `RPW=2`, 0 ALU
-         unpack; 3-bit linear interpolation over 16 weights is ~3.5-bit SNR -> run CPU KLD simulation first, drop if KLD > 0.02).
-       - **OS/driver/HW (owner-only, not touched without explicit OK):** `/proc/cmdline` currently lacks `mitigations=off`
-         (easy free Ivy Bridge host win); after Xeon E3-1220 v2 swap check `lspci -vv` `LnkSta` (Gen3 8GT/s), `DevCtl`
-         MPS=256B (C206 BIOS often sets 128B), `LnkCtl` ASPM=off; both K40s verified at full `875/3004 MHz` under load;
-         driver 470.256.02 P2P (`CNS` is `clInitPcie`/`chipsetInfos[]` whitelist in `nv-kernel.o_binary` — LGA1155 PEG
-         ports `00:01.0`/`00:06.0` have no HW ACS so P2P posted writes work safely with `intel_iommu=off`, avoid P2P
-         non-posted reads; `AR 18 -> 4-6 us`); VBIOS OC (respecting K40m `cc 3.5` vs K40c `cc 3.7`).
+26. [ ] **Fold 257th `shexp` gate row into `0061` fused F16 router + unblock `0047` MoE-tail epilogue for MTP**:
+       moving `shexp_gate` out of the GLU extra block removes the cause of 0047's MTP regression (-0.6..-1.3 % ->
+       expected -40 launches / ~-0.4 ms/step in MTP + plain); then evaluate Split-Router (128/128 rows hidden behind
+       `shexp_gate_up`, ~-4-5 us/layer).
 - Research list (RESEARCH.md section 4, measurements with existing tools): SER threshold KLD (B), pp512 kernel profile
   (D), two-turn server prefix-cache check (E), opthr LOP variant (J).
 - Wide-draft speculative (DFlash2 / ngram-mod) is blocked by the verify cost on Kepler (4 tokens = 2x one). Measured:
@@ -183,15 +202,29 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
   then. Owner wants it tried. A slot-powered draft card (P4 / T4 / GTX 1650 class, driver 470; GTX 1060 3GB on hand)
   only after that.
 
-## Stage 1 - hardware
-- [ ] Xeon E3-1220 **v2** swap (pending, confirmed v2): board ASUS P8B WS (C206), BIOS 9922 (2019) already runs the
-      Ivy Bridge Celeron G1610, so the v2 boots. G1610 is PCIe 2.0 only; with the v2 the CPU lanes can train gen3 if the
-      board allows it (ASUS sold C206 boards as "PCIe 3.0 ready" with IVB - verify `LnkSta` of both K40s as root after
-      the swap). AR is mostly latency (flags 7.7 of ~21 us at 8 KB): gen3 saves ~0.3-0.5 ms/token; with 4 cores + AVX
-      for the host dispatch +5-10 % in total (upper bound). Then: build with AVX again, redo runtime settings,
-      re-measure host part + MTP.
-- [x] K40c moved from the PCH x4 to CPU 00:06.0 x4 (2026-12-16, +4.4 % tg, +3 % MTP). x8/x8 bifurcation untested
-      (cooling).
+## Stage 1 - hardware, OS & VBIOS (owner-only checklist, never modified autonomously)
+- [ ] **Xeon E3-1220 v2 + 16 GB RAM swap** (ASUS P8B WS C206, BIOS 9922; +5-10 % total, enables `--mlock` on PLE to
+      eliminate ~1.6 % cold `majflt`):
+      - Force PCIe 3.0 in driver 470: add **`nvidia.NVreg_EnablePCIeGen3=1`** to `/etc/modprobe.d/nvidia.conf` or kernel
+        cmdline (C206/IVB often stays stuck at Gen2 without it!) and verify `LnkSta: Speed 8GT/s` via `lspci -vv`.
+      - Kernel/PCIe tuning: add **`mitigations=off`** (missing today in `/proc/cmdline`) and **`pcie_aspm=off`**; verify
+        `DevCtl` `MPS=256B` (C206 BIOS often sets 128B), `MRRS=4096B`, and Relaxed Ordering via `lspci -vv`.
+      - Test **`NVreg_EnableStreamMemOps=1`** on driver 470 (enables `cuStreamWaitValue32` for host-free GPU token loop).
+      - Rebuild binaries with **AVX** after swap (until then keep `-DGGML_AVX=OFF` for Celeron G1610).
+      - Evaluate **x8/x8 bifurcation** (black + blue slots on ASUS P8B WS -> 4x K40c bandwidth vs Gen2 x4) if K40c
+        blower cooling fits.
+      - **470.xx P2P reality:** do NOT rely on `tinygrad` P2P patch (open-kernel Turing+ only; IVB Xeon E3 lacks PCIe
+        Atomics); capture equivalent gain via `Gen3 + 7/9 GDN split + KG_AR_FMT=1 (FP16 AR)`.
+- [ ] **Tesla K40 VBIOS OC / UV** (Kepler BIOS Tweaker v1.27 + `nvflash`, +10-18 % estimated end-to-end; both K40s
+      verified today at full `875/3004 MHz` P0 under load, ~53 C in tensor decode):
+      - **Own ROM per card** (`K40m cc 3.5` vs `K40c cc 3.7`) — NEVER cross-flash or use HP OEM BIOS (breaks Gen3 &
+        corrupts Inforom); put GPU into P08 (`nvidia-smi -ac 324,324`) before flashing.
+      - **BC01 (875 mV) vs BC04 (925 mV):** activate BC04 (`nvidia-smi -i <id> -ac 3004,875`) or bake target clocks into
+        P00 table so GPC + SYS + XBAR + L2C scale together (`875 -> 1025-1100 MHz` core, `+5-8 %` GDDR5 `3150-3250 MHz`;
+        do NOT exceed `+10 %` VRAM).
+      - **Power & thermal limits:** 700 W PSU (`pp512` draws `210-222 W/card` stock -> cap PL `<= 240-250 W`), keep
+        **`T < 70 C`** (GK110 undervolt stability cliff above 70 C), verify zero `SW Power Cap / HW Slowdown`.
+- [x] K40c moved from the PCH x4 to CPU 00:06.0 x4 (2026-12-16, +4.4 % tg, +3 % MTP).
 
 
 ## Done / closed (details in RESULTS.md)
@@ -249,6 +282,8 @@ q8r and experts share the GEMV budget): they do not add up.
 - [ ] Experts iq4_xs -> q4_K for the 24 iq4_xs gate/up layers: q4_K GLU is 21 % faster per call (41.8 vs 52.9 us
       K40m, bench/moeprod.cu) despite +6 % bytes; ~-0.27 ms/token on the K40m (~1 %), +~190 MB VRAM per card (less
       context). Needs the BF16 source (re-quantising iq4_xs -> q4_K compounds the error), then KLD vs the current Mix.
+      If VRAM is tight, apply **DynaExq / MODE** hot-expert mixed precision (convert only frequently-activated experts
+      to `q4_K`).
 - [ ] Experts: lossless repack of q4_K / iq4_xs into a layout with fewer integer ops per weight (same size: VRAM has
       no room for larger experts). ~+1-3 %; earlier kernel-level attempts gave nothing (RESULTS: moe4k V3-V6).
 
@@ -278,21 +313,25 @@ q8r and experts share the GEMV budget): they do not add up.
          per layer) -> one kernel; Q/K norm + M-RoPE + cpy_k / cpy_v + gate in one kernel (basalt qsa_dec_fused idea);
          with queue 5. -230..-350 launches, -0.5 (d0) / -1.5 ms (d8192).
       4. GDN wqkv_z + ssm_beta_alpha_cat (same input) in one launch; PLE glue (~23 micro launches per PLE layer) in
-         1-2 kernels. -50..-100 launches, -0.3..-0.5 ms.
+         1-2 kernels + PLE rows via UVA mapped pinned host memory; GDN state in FP16 (FP32 reg accum, ~-0.25 ms/tok);
+         **GPU-resident token loop (plain decode):** AllReduce disjoint top-128 `{id, logit}` pairs (~8 us) + launch
+         next graph without host wait (`NVreg_EnableStreamMemOps=1`). -50..-100 launches, -0.3..-0.5 ms.
       Kepler has no cooperative launch / grid barrier; safe pattern for a persistent glue kernel (basalt
       `hc_fused_kernel.cuh`, MIT, verified): one monotonic work queue in dependency order (down items, up slices,
       router rows, top-k), CTAs claim items with atomicAdd and wait only on items with lower numbers - those are
       already claimed by resident CTAs, so it cannot deadlock even with one resident block; epoch tag, counters reset
       at exit.
 - [~] **Low priority** (experts are ~3.6 ms/token on the K40m, issue-bound; ctrl bits gave 0 end-to-end; ceiling ~+5-7 %
-      for weeks of fragile two-ISA assembly - after the glue islands). (2026-12-16: KeplerAs fixed + ctrl-only patcher in bench/sass; ctrl bits give +25 % on synthetic int/FFMA loops, +-3 % per real GEMV, 0 end-to-end; hand rewrite not started) SASS for the hottest kernels (MoE GEMV q4_K + iq4_xs, maybe q8r): the remaining ~35 % issue loss is ptxas
-      scheduling / dual-issue / register banks / control words, not reachable from CUDA C or inline PTX.
-      Start by reading the SASS of the current q4_K / iq4_xs GEMV (dependency chains, dual-issue pairs, bank
-      conflicts) before writing any. Tool: KeplerAs (Zhang et al., PPoPP 2017, GK110 / sm_35 SGEMM near peak). First: check it builds and
-      round-trips our cubins on sm_35 AND sm_37 (K40c), else this stage is dead. Expected +2-4 %, weeks of work.
+      for weeks of fragile two-ISA assembly - after the glue islands). Why ctrl-only patching gave 0 % end-to-end
+      (Zhang et al., PPoPP'17 / KeplerAs): raising GK110 FFMA from 127.5 to 186.4 ops/clk/SMX requires phase-shifted
+      dual-issue across 128 private + 64 shared FP32 cores, 8-insn loop alignment (`1-2-2-1` in 7-insn window), and
+      manual register bank coloring (6 operand reads across 4 banks) + ~49/210 insns to hide LDS/LDG latency.
+      Start by reading the SASS of the current q4_K / iq4_xs GEMV before writing any. Tool: KeplerAs (check sm_35 AND
+      sm_37 round-trip first). Expected +2-4 %, weeks of work.
 
 ## Ruled out (details in RESULTS.md)
 - K80 as a 3rd/4th tensor-split device: down_exps K=512 = 2 q4 blocks (no 4-way split), 770 W on cards vs 700 W PSU,
   no fast slot. Better used for auxiliary models elsewhere.
+- GK110 Dynamic Parallelism: child launch from GPU costs ~5-15 us (up to 95 us) vs ~1.7-2.9 us per CUDA Graph node.
 - Experts in 8 bit (no VRAM, no gain); fewer active experts (quality); F16/BF16 AllReduce wire (accuracy).
 - The stock unsloth quant as the serving model (tg 27.5 vs 44.5: its IQ4_XS experts miss our kernels; acceptance same).
