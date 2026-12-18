@@ -4,15 +4,15 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-18, patches up to 0068)
+## Status (2026-12-18, patches up to 0069)
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
   original MTP head (the unsloth Dec-7 head does not help n-max 1). K40m CPU x16, K40c CPU 00:06.0 x4, Celeron G1610.
-- llama-bench tg128 **48.88** (peak **49.06**, d0, 0066 +1.65 %), **47.82** (`d8192`), **45.11** (`d16384`); pp512 ~245-250; pp2/pp3/pp4 29.6 / **34.1** / **40.7** ms (`pp4` **98.27 t/s**).
-  `llama-server` **plain decode (no MTP)** warm r2+r3 mean: **51.99 t/s** (r3 **52.13 t/s**, +1.72 % over 0065).
-  CLI MTP (0066-0068, byte-identical MD5 on `p1`/`p2`): `p2` **61.29 t/s**.
-  `llama-server` **MTP `n-max 1` + SAM (`0068`)**:
-  - Fresh chat (`srvhash` 3x3 warm r2+r3): **61.18–61.95 t/s** mean (p1 `59.94`, p2 `61.15`, p3 `62.45–64.53`, identical accepted counts `107/112/116`).
-  - Verbatim code edit (512 tok, byte-identical MD5): `68.03 ->` **`75.63 t/s` (+11.2 %)**, **`98.5 %` acceptance** (`327/332`), **peak 3s window `tg_3s = 85.15 t/s`!**
+- llama-bench tg128 **49.61** (peak **49.64**, d0, 0069 +1.79 % over 0068's 48.74), **47.42–47.82** (`d8192`), **45.11** (`d16384`); pp512 ~245-250; pp2/pp3/pp4 29.6 / **34.1** / **40.7** ms (`pp4` **98.27 t/s**).
+  `llama-server` **plain decode (no MTP)** warm r2+r3 mean: **53.21 t/s** (peak **53.25 t/s**, +2.35 % over 0068's 51.99).
+  CLI MTP (0069, byte-identical MD5 on `p1`/`p2`): `p1` **60.69 t/s** (+1.62 %), `p2` **62.88 t/s** (+4.31 % over 60.29).
+  `llama-server` **MTP `n-max 1` + SAM (`0068+0069`)**:
+  - Fresh chat (`srvhash` 3x3 warm r2+r3): **62.07 t/s** mean (+1.56 % over 0068's 61.12: p1 `60.89`, p2 `61.95`, p3 `63.38`, identical accepted counts `107/112/116`).
+  - Verbatim code edit (512 tok, byte-identical MD5, 0068): `68.03 ->` **`75.63 t/s` (+11.2 %)**, **`98.5 %` acceptance** (`327/332`), **peak 3s window `tg_3s = 85.15 t/s`!**
 - Stock unsloth UD-IQ4_XS for comparison: tg 27.5 (its IQ4_XS gate/up miss our Kepler GEMV paths).
 
 ## Limits (per token, `-sm tensor -ts 50/50`)
@@ -71,8 +71,14 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        **Follow-up left open:** fold 257th `shexp` gate row to unblock 0047 MoE-tail epilogue for MTP [-0.4 ms/tok], and
        optionally test Split-Router [128/128 rows] hidden behind `shexp_gate_up`.)
        **Fused F16 router + late-softmax top-8**.
-7. [ ] **L2 prefetch during the AR spin**: issue `prefetch.global.L2` for the next big MUL_MAT's first ~1 MB while
-       the fused AR kernel waits (~10 us per AR), large weights only (not hc_*, router, narrow q8r).
+7. [x] (2026-12-18, **NEUTRAL / CLOSED** — implemented idle-SMX L2 prefetch of `hc_down_inject` [2.26 MB `q8r`, immediately
+       after `kg_ar_hc_post_rms_norm_f32`] using 12 extra 512-thread CTAs while CTA 0 spins on AR flags, all 6 kernels
+       `STACK:0 LOCAL:0`. Alternating `llama-bench tg128`: `KB=0` baseline `48.74 / 48.60` [mean `48.67 t/s`] vs
+       `prefetch.global.L2` 768/960/1152 KB `48.44 / 48.63 / 48.51` [-0.1..-0.5 %], `DELAY=500` `48.46`, `ld.global.ca`
+       960 KB `48.63 / 48.80` [mean `48.72`, `+0.10 %` noise]. `hc_down_inject` is only ~11 us so warming 960 KB saves
+       <= 1.5 us, cancelled by 12-CTA launch + DRAM contention; big `attn_qkv_gate` cannot stay in 1.5 MB L2 across
+       4.5 MB of `hc_down_inject + hc_up`. Reverted cleanly.)
+       **L2 prefetch during the AR spin**.
 8. [x] (2026-12-17, **REFUTED / CLOSED** — `KG_MTP_DEV` tested `CUDA1` K40c and `CUDA0` K40m vs `Meta` 2-card;
        `blk.40` pinned to 1 card cleanly [566 MiB, 3 splits CPU->CUDA1->Meta, 0 ARs], but `p1 n-max 1` `dur(g)` went
        `574.7 -> 569.6 ms` [4.02 -> 3.98 ms/step, 52.39 -> 52.55 t/s, +0.3 %; K40m 52.07] and `n-max 2` `839.7 -> 811.8 ms`
@@ -342,9 +348,8 @@ q8r and experts share the GEMV budget): they do not add up.
          -160 launches, -1.2..-1.6 ms.
       2. Router x40: ffn_gate_inp (F16, queue 10) + softmax + top-8 + renorm + shexp gate row (queue 6) in one
          launch, last-CTA-done selection. -240..-280 launches, -1.1..-1.4 ms; unblocks 0047 for MTP.
-      3. QSA x10: `build_qsa_sel` runs a per-kpool loop of ggml_add launches on a 512-byte vector (12-25 micro launches
-         per layer) -> one kernel; Q/K norm + M-RoPE + cpy_k / cpy_v + gate in one kernel (basalt qsa_dec_fused idea);
-         with queue 5. -230..-350 launches, -0.5 (d0) / -1.5 ms (d8192).
+      3. QSA x10 (+1 on MTP `blk.40`): **[x] 0069 DONE for `build_qsa_sel` kpool cluster** (`kepler_qsa_kpool_update_f32_f16<128,4>`,
+         `REG:32 STACK:0 LOCAL:0`, fuses all 25 nodes / 13 compute ops `FILL -> CONCAT -> SET_ROWS -> GET_ROWS -> CONT -> 3*ADD -> SCALE -> RMS_NORM -> MUL -> ROPE -> SET_ROWS` into one 1-CTA kernel: `-110` launches/step, `tg128` `48.74 -> 49.61` [+1.79 %], plain server **53.21 t/s** [+2.35 %], MTP server `61.12 -> 62.07` [+1.56 %], CLI `p2` `60.29 -> 62.88`, 100 % byte-identical MD5). Remaining in QSA: Q/K norm + M-RoPE + cpy_k / cpy_v + gate (`cpy_scalar + unary_gated`, `fill` weights/keep).
       4. **Monolithic 1-kernel GDN decode across 30 layers** (building on `0042` epilogue): (a) fuse `wqkv_z` +
          `ssm_beta_alpha` (shared `x`, -30 launches/tok); (b) fold **prologue** (`4-tap depthwise conv1d + SiLU + warp
          L2-norm Q/K + alpha/beta gates`) straight into `gated_delta_net` (each of the 8 CTAs/head recomputes `q/k`

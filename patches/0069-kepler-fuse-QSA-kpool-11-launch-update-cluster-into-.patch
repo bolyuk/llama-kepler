@@ -1,0 +1,557 @@
+From 835d24b666244054fc7af038555d34e946c51628 Mon Sep 17 00:00:00 2001
+From: Gemini <gemini@bolyuk.org>
+Date: Fri, 18 Dec 2026 16:09:16 +0100
+Subject: [PATCH] kepler: fuse QSA kpool 11-launch update cluster into single
+ 1-CTA kernel
+
+---
+ ggml/src/ggml-cuda/fusion.cu | 277 +++++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/rope.cu   | 218 +++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/rope.cuh  |  13 ++
+ 3 files changed, 508 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 8b901ac..c6afe00 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2644,6 +2644,277 @@ int ggml_cuda_try_fuse_pending_ar(ggml_backend_cuda_context * cuda_ctx, ggml_cgr
+     return enabled ? ggml_cuda_try_fuse_hc_post_norm(cuda_ctx, cgraph, i, true) : 0;
+ }
+ 
++
++// Kepler Stage 4 Island #3a: fuse QSA build_qsa_sel 11-launch kpool update cluster into 1 kernel.
++// KG_QSA_KPOOL_FUSE=0 disables it; KG_QSA_KPOOL_DEBUG=1 logs fusion hits/misses.
++static int ggml_cuda_try_fuse_qsa_kpool(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    static const bool enabled = [] {
++        const char * e = getenv("KG_QSA_KPOOL_FUSE");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    static const bool debug = getenv("KG_QSA_KPOOL_DEBUG") != nullptr;
++
++    if (!enabled || !cuda_ctx->stream_context().concurrent_events.empty()) {
++        return 0;
++    }
++
++    const int n_nodes = cgraph->n_nodes;
++    ggml_tensor * pzero = cgraph->nodes[i];
++    if (pzero->op != GGML_OP_FILL || pzero->type != GGML_TYPE_F32 ||
++        (pzero->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++        ggml_get_op_params_f32(pzero, 0) != 0.0f ||
++        (pzero->ne[0] != 64 && pzero->ne[0] != 128) || pzero->ne[1] < 1 || pzero->ne[1] > 8 ||
++        pzero->ne[2] != 1 || pzero->ne[3] != 1 ||
++        !ggml_node_has_n_uses(cgraph, i, 1)) {
++        return 0;
++    }
++
++    const int64_t idx_dim  = pzero->ne[0];
++    const int64_t n_tokens = pzero->ne[1];
++
++    auto fail = [&](const char * why) -> int {
++        if (debug) {
++            static int fcnt = 0;
++            if (++fcnt <= 10) {
++                fprintf(stderr, "qsa_kpool_fuse MISS dev=%d i=%d why=%s\n", cuda_ctx->device, i, why);
++            }
++        }
++        return 0;
++    };
++
++    auto next_op = [&](int pos) -> int {
++        while (pos < n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[pos])) {
++            ++pos;
++        }
++        return pos;
++    };
++    auto root_of = [](const ggml_tensor * t) -> const ggml_tensor * {
++        while (t != nullptr && ggml_cuda_is_view_or_noop(t) && t->src[0] != nullptr) {
++            t = t->src[0];
++        }
++        return t;
++    };
++
++    // 1. CONCAT(k_raw, pzero, dim=0)
++    const int i_cat = next_op(i + 1);
++    if (i_cat >= n_nodes) return fail("eof_cat");
++    ggml_tensor * cat = cgraph->nodes[i_cat];
++    if (cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cat, 0) != 0 ||
++        cat->src[1] != pzero || (cat->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++        !ggml_node_has_n_uses(cgraph, i_cat, 1)) {
++        return fail("cat");
++    }
++    const ggml_tensor * k_raw = cat->src[0];
++    if (k_raw == nullptr || k_raw->type != GGML_TYPE_F32 ||
++        k_raw->ne[0] != idx_dim || k_raw->ne[1] != n_tokens ||
++        k_raw->ne[2] != 1 || k_raw->ne[3] != 1 ||
++        k_raw->nb[0] != sizeof(float) || k_raw->nb[1] % sizeof(float) != 0) {
++        return fail("k_raw");
++    }
++
++    // 2. SET_ROWS(k_cache, packed_view, k_idxs)
++    const int i_set0 = next_op(i_cat + 1);
++    if (i_set0 >= n_nodes) return fail("eof_set0");
++    ggml_tensor * set0 = cgraph->nodes[i_set0];
++    if (set0->op != GGML_OP_SET_ROWS || (set0->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++        ggml_node_get_use_count(cgraph, i_set0) != 0 ||
++        root_of(set0->src[0]) != cat || set0->src[0]->data != cat->data ||
++        set0->type != GGML_TYPE_F16 || set0->ne[0] != 2 * idx_dim ||
++        set0->ne[2] != 1 || set0->ne[3] != 1 ||
++        set0->nb[0] != sizeof(ggml_fp16_t) || set0->nb[1] % sizeof(ggml_fp16_t) != 0) {
++        return fail("set0");
++    }
++    const ggml_tensor * k_idxs = set0->src[1];
++    if (k_idxs == nullptr || k_idxs->type != GGML_TYPE_I64 ||
++        k_idxs->ne[0] != n_tokens || k_idxs->ne[1] != 1 ||
++        k_idxs->ne[2] != 1 || k_idxs->ne[3] != 1 ||
++        k_idxs->nb[0] != sizeof(int64_t)) {
++        return fail("k_idxs");
++    }
++
++    // 3. GET_ROWS(key_gate, new_pool_flat)
++    const int i_get0 = next_op(i_set0 + 1);
++    if (i_get0 >= n_nodes) return fail("eof_get0");
++    ggml_tensor * get0 = cgraph->nodes[i_get0];
++    if (get0->op != GGML_OP_GET_ROWS || (get0->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++        !ggml_node_has_n_uses(cgraph, i_get0, 1) ||
++        get0->type != GGML_TYPE_F32 || get0->ne[0] != idx_dim ||
++        get0->ne[2] != 1 || get0->ne[3] != 1) {
++        return fail("get0");
++    }
++    const ggml_tensor * key_gate      = get0->src[0];
++    const ggml_tensor * new_pool_flat = get0->src[1];
++    if (key_gate == nullptr || new_pool_flat == nullptr ||
++        key_gate->type != GGML_TYPE_F16 || key_gate->data != set0->data ||
++        key_gate->ne[0] != idx_dim || key_gate->nb[0] != sizeof(ggml_fp16_t) ||
++        key_gate->nb[1] != set0->nb[1] || key_gate->ne[2] != 1 || key_gate->ne[3] != 1 ||
++        new_pool_flat->type != GGML_TYPE_I32 || new_pool_flat->nb[0] != sizeof(int32_t) ||
++        new_pool_flat->ne[1] != 1 || new_pool_flat->ne[2] != 1 || new_pool_flat->ne[3] != 1) {
++        return fail("key_gate");
++    }
++    const int kpool = 4;
++    if (new_pool_flat->ne[0] % kpool != 0) {
++        return fail("kpool_mod");
++    }
++    const int64_t n_new = new_pool_flat->ne[0] / kpool;
++    if (n_new < 1 || n_new > 8 || get0->ne[1] != kpool * n_new) {
++        return fail("n_new");
++    }
++
++    // 4. Optional CONT(slice0) + (kpool - 1) ADDs
++    int cur_pos = next_op(i_get0 + 1);
++    if (cur_pos >= n_nodes) return fail("eof_cont");
++    ggml_tensor * cur_sum = nullptr;
++    if (cgraph->nodes[cur_pos]->op == GGML_OP_CONT) {
++        ggml_tensor * cont0 = cgraph->nodes[cur_pos];
++        if ((cont0->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++            !ggml_node_has_n_uses(cgraph, cur_pos, 1) ||
++            root_of(cont0->src[0]) != get0 || cont0->src[0]->data != get0->data ||
++            cont0->ne[0] != idx_dim || cont0->ne[1] != n_new ||
++            cont0->ne[2] != 1 || cont0->ne[3] != 1) {
++            return fail("cont0");
++        }
++        cur_sum = cont0;
++        cur_pos = next_op(cur_pos + 1);
++    }
++    for (int m = 1; m < kpool; ++m) {
++        if (cur_pos >= n_nodes) return fail("eof_add");
++        ggml_tensor * add_m = cgraph->nodes[cur_pos];
++        if (add_m->op != GGML_OP_ADD || (add_m->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++            !ggml_node_has_n_uses(cgraph, cur_pos, 1)) {
++            return fail("add_op");
++        }
++        if (m == 1 && cur_sum == nullptr) {
++            const ggml_tensor * s0 = add_m->src[0];
++            if (root_of(s0) != get0 || s0->data != get0->data ||
++                s0->ne[0] != idx_dim || s0->ne[1] != n_new ||
++                (n_new > 1 && s0->nb[1] != (size_t) kpool * get0->nb[1])) {
++                return fail("add_s0");
++            }
++        } else if (add_m->src[0] != cur_sum) {
++            return fail("add_chain");
++        }
++        const ggml_tensor * sm = add_m->src[1];
++        if (root_of(sm) != get0 ||
++            (const char *) sm->data != (const char *) get0->data + (size_t) m * get0->nb[1] ||
++            sm->ne[0] != idx_dim || sm->ne[1] != n_new ||
++            (n_new > 1 && sm->nb[1] != (size_t) kpool * get0->nb[1])) {
++            return fail("add_sm");
++        }
++        cur_sum = add_m;
++        cur_pos = next_op(cur_pos + 1);
++    }
++
++    // 5. SCALE(1/kpool, bias=0)
++    if (cur_pos >= n_nodes) return fail("eof_sc");
++    ggml_tensor * sc = cgraph->nodes[cur_pos];
++    if (sc->op != GGML_OP_SCALE || sc->src[0] != cur_sum ||
++        (sc->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++        !ggml_node_has_n_uses(cgraph, cur_pos, 1) ||
++        ggml_get_op_params_f32(sc, 1) != 0.0f) {
++        return fail("scale");
++    }
++    const float scale_kpool = ggml_get_op_params_f32(sc, 0);
++
++    // 6. RMS_NORM(eps)
++    const int i_rn = next_op(cur_pos + 1);
++    if (i_rn >= n_nodes) return fail("eof_rn");
++    ggml_tensor * rn = cgraph->nodes[i_rn];
++    if (rn->op != GGML_OP_RMS_NORM || rn->src[0] != sc ||
++        (rn->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++        !ggml_node_has_n_uses(cgraph, i_rn, 1)) {
++        return fail("rn");
++    }
++    const float eps = ggml_get_op_params_f32(rn, 0);
++
++    // 7. MUL(rn, gamma)
++    const int i_mul = next_op(i_rn + 1);
++    if (i_mul >= n_nodes) return fail("eof_mul");
++    ggml_tensor * mul = cgraph->nodes[i_mul];
++    if (mul->op != GGML_OP_MUL || (mul->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++        !ggml_node_has_n_uses(cgraph, i_mul, 1) ||
++        (mul->src[0] != rn && mul->src[1] != rn)) {
++        return fail("mul");
++    }
++    const ggml_tensor * gamma = mul->src[0] == rn ? mul->src[1] : mul->src[0];
++    if (gamma == nullptr || gamma->type != GGML_TYPE_F32 ||
++        gamma->ne[0] != idx_dim || ggml_nelements(gamma) != idx_dim ||
++        !ggml_is_contiguous(gamma)) {
++        return fail("gamma");
++    }
++
++    // 8. ROPE(reshape3d(mul), new_pool_pos)
++    const int i_rp = next_op(i_mul + 1);
++    if (i_rp >= n_nodes) return fail("eof_rp");
++    ggml_tensor * rp = cgraph->nodes[i_rp];
++    if (rp->op != GGML_OP_ROPE || (rp->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++        !ggml_node_has_n_uses(cgraph, i_rp, 1) ||
++        root_of(rp->src[0]) != mul || rp->src[0]->data != mul->data ||
++        rp->src[0]->ne[0] != idx_dim || rp->src[0]->ne[1] != 1 ||
++        rp->src[0]->ne[2] != n_new || rp->src[0]->ne[3] != 1 ||
++        rp->src[1] == nullptr || rp->src[1]->type != GGML_TYPE_I32 ||
++        !ggml_is_contiguous(rp->src[1]) || rp->src[2] != nullptr) {
++        return fail("rope");
++    }
++
++    // 9. SET_ROWS(pooled, reshape2d(rp), new_pool_rep)
++    const int i_set1 = next_op(i_rp + 1);
++    if (i_set1 >= n_nodes) return fail("eof_set1");
++    ggml_tensor * set1 = cgraph->nodes[i_set1];
++    if (set1->op != GGML_OP_SET_ROWS || (set1->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++        ggml_node_get_use_count(cgraph, i_set1) != 0 ||
++        root_of(set1->src[0]) != rp || set1->src[0]->data != rp->data ||
++        set1->src[0]->ne[0] != idx_dim || set1->src[0]->ne[1] != n_new ||
++        set1->src[0]->ne[2] != 1 || set1->src[0]->ne[3] != 1 ||
++        set1->type != GGML_TYPE_F16 || set1->ne[0] != idx_dim ||
++        set1->ne[2] != 1 || set1->ne[3] != 1 ||
++        set1->nb[0] != sizeof(ggml_fp16_t) || set1->nb[1] != set0->nb[1] ||
++        (const char *) set1->data != (const char *) set0->data + (size_t) idx_dim * sizeof(ggml_fp16_t)) {
++        return fail("set1");
++    }
++    const ggml_tensor * new_pool_rep = set1->src[1];
++    if (new_pool_rep == nullptr || new_pool_rep->type != GGML_TYPE_I64 ||
++        new_pool_rep->ne[0] != n_new || new_pool_rep->ne[1] != 1 ||
++        new_pool_rep->ne[2] != 1 || new_pool_rep->ne[3] != 1 ||
++        new_pool_rep->nb[0] != sizeof(int64_t)) {
++        return fail("rep");
++    }
++
++    // Verify no internal view/reshape of our intermediate compute nodes leaks outside [i, i_set1]
++    for (int k = i + 1; k < i_set1; ++k) {
++        const ggml_tensor * t = cgraph->nodes[k];
++        if (!ggml_cuda_is_view_or_noop(t)) {
++            continue;
++        }
++        const ggml_tensor * rt = root_of(t);
++        if (rt == cat || rt == get0 || rt == mul || rt == rp) {
++            if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
++                return fail("view_out");
++            }
++            const int expected_uses = (rt == get0 && t->ne[1] == kpool && t->ne[2] == n_new) ? kpool : 1;
++            if (ggml_node_get_use_count(cgraph, k) != expected_uses) {
++                return fail("view_uses");
++            }
++        }
++    }
++
++    if (!ggml_cuda_kepler_qsa_kpool_update(
++            *cuda_ctx, k_raw, k_idxs, set0, new_pool_flat, gamma, rp, new_pool_rep, kpool, scale_kpool, eps)) {
++        return fail("launch");
++    }
++
++    if (debug) {
++        static int hits[2] = { 0, 0 };
++        int d = cuda_ctx->device & 1;
++        if (++hits[d] <= 24) {
++            fprintf(stderr, "qsa_kpool_fuse HIT dev=%d hit=%d dim=%lld nt=%lld n_new=%lld skip=%d\n",
++                    cuda_ctx->device, hits[d], (long long) idx_dim, (long long) n_tokens, (long long) n_new, i_set1 - i);
++        }
++    }
++
++    return i_set1 - i;
++}
++
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+         return n;
+@@ -2651,6 +2922,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+ 
+     ggml_tensor * node = cgraph->nodes[i];
+ 
++    if (node->op == GGML_OP_FILL) {
++        if (int n = ggml_cuda_try_fuse_qsa_kpool(cuda_ctx, cgraph, i)) {
++            return n;
++        }
++    }
++
+     if (node->op == GGML_OP_GET_ROWS) {
+         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
+             return n;
+diff --git a/ggml/src/ggml-cuda/rope.cu b/ggml/src/ggml-cuda/rope.cu
+index 09891d0..b198965 100644
+--- a/ggml/src/ggml-cuda/rope.cu
++++ b/ggml/src/ggml-cuda/rope.cu
+@@ -1023,3 +1023,221 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
+         GGML_ABORT("fatal error");
+     }
+ }
++
++// Kepler Stage 4 Island #3a: fuse QSA build_qsa_sel 11-launch kpool update cluster
++// (FILL(0) + CONCAT + SET_ROWS(k_raw) + GET_ROWS(new_pool_flat) + [CONT] + 3*ADD +
++//  SCALE(1/kpool) + RMS_NORM + MUL(gamma) + ROPE + SET_ROWS(pooled_new)) into one 1-CTA kernel.
++template <int IDX_DIM, int KPOOL>
++static __global__ void __launch_bounds__(IDX_DIM, 1) kepler_qsa_kpool_update_f32_f16(
++        const float *   __restrict__ k_raw,
++        const int64_t                k_raw_s1,
++        const int64_t * __restrict__ k_idxs,
++        const int                    n_tokens,
++        half *          __restrict__ k_cache,
++        const int64_t                k_cache_s1,
++        const int32_t * __restrict__ new_pool_flat,
++        const int                    n_new,
++        const float                  scale_kpool,
++        const float                  eps,
++        const float *   __restrict__ gamma,
++        const int32_t * __restrict__ pos,
++        const int64_t * __restrict__ new_pool_rep,
++        const int                    n_dims,
++        const int                    n_offs,
++        const float                  freq_scale,
++        const float                  ext_factor,
++        const float                  attn_factor,
++        const rope_corr_dims         corr_dims,
++        const float                  theta_scale,
++        const mrope_sections         sections,
++        const bool                   is_neox,
++        const bool                   is_mrope,
++        const bool                   is_imrope) {
++    static_assert(IDX_DIM == 64 || IDX_DIM == 128, "IDX_DIM must be 64 or 128");
++    constexpr int NWARPS = IDX_DIM / 32;
++    const int tid = threadIdx.x;
++
++    // Phase 1: scatter raw keys [0..IDX_DIM-1] and zero pooled slots [IDX_DIM..2*IDX_DIM-1]
++    const half hzero = __float2half(0.0f);
++    for (int t = 0; t < n_tokens; ++t) {
++        const int64_t row = k_idxs[t];
++        half * dst_row = k_cache + row * k_cache_s1;
++        dst_row[tid]           = __float2half(k_raw[t * k_raw_s1 + tid]);
++        dst_row[tid + IDX_DIM] = hzero;
++    }
++    __syncthreads();
++
++    // Phase 2: pool KPOOL raw rows -> mean -> RMSNorm -> gamma -> RoPE -> scatter pooled half
++    __shared__ float s_buf[IDX_DIM];
++    __shared__ float s_wsum[NWARPS];
++
++    const float g = gamma[tid];
++
++    for (int p = 0; p < n_new; ++p) {
++        float v = 0.0f;
++#pragma unroll
++        for (int m = 0; m < KPOOL; ++m) {
++            const int32_t idx = new_pool_flat[p * KPOOL + m];
++            v += __half2float(k_cache[(int64_t) idx * k_cache_s1 + tid]);
++        }
++        v *= scale_kpool;
++
++        float sq = v * v;
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) {
++            sq += __shfl_xor_sync(0xffffffff, sq, off);
++        }
++        if ((tid & 31) == 0) {
++            s_wsum[tid >> 5] = sq;
++        }
++        __syncthreads();
++
++        float total_sq = 0.0f;
++#pragma unroll
++        for (int w = 0; w < NWARPS; ++w) {
++            total_sq += s_wsum[w];
++        }
++        const float inv_rms = rsqrtf(total_sq * (1.0f / (float) IDX_DIM) + eps);
++        s_buf[tid] = (v * inv_rms) * g;
++        __syncthreads();
++
++        if (tid < IDX_DIM / 2) {
++            const int i0 = 2 * tid;
++            const int64_t rep = new_pool_rep[p];
++            half * dst_p = k_cache + rep * k_cache_s1 + IDX_DIM;
++
++            if (i0 < n_offs || i0 >= n_offs + n_dims) {
++                dst_p[i0 + 0] = __float2half(s_buf[i0 + 0]);
++                dst_p[i0 + 1] = __float2half(s_buf[i0 + 1]);
++            } else {
++                const int iw = i0 - n_offs;
++                const int pos_idx = is_mrope ? rope_mrope_pos_idx(iw, p, n_new, sections, is_imrope) : p;
++                const float theta_base = (float) pos[pos_idx] * powf(theta_scale, iw / 2.0f);
++
++                float cos_t, sin_t;
++                rope_yarn<true>(theta_base, freq_scale, corr_dims, iw, ext_factor, attn_factor, cos_t, sin_t);
++
++                int c0, c1;
++                if (is_neox || is_mrope) {
++                    c0 = n_offs + iw / 2;
++                    c1 = c0 + n_dims / 2;
++                } else {
++                    c0 = i0 + 0;
++                    c1 = i0 + 1;
++                }
++                const float x0 = s_buf[c0];
++                const float x1 = s_buf[c1];
++                dst_p[c0] = __float2half(x0 * cos_t - x1 * sin_t);
++                dst_p[c1] = __float2half(x0 * sin_t + x1 * cos_t);
++            }
++        }
++        if (p + 1 < n_new) {
++            __syncthreads();
++        }
++    }
++}
++
++bool ggml_cuda_kepler_qsa_kpool_update(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * k_raw,
++        const ggml_tensor * k_idxs,
++        ggml_tensor * k_cache,
++        const ggml_tensor * new_pool_flat,
++        const ggml_tensor * gamma,
++        const ggml_tensor * rope,
++        const ggml_tensor * new_pool_rep,
++        int kpool,
++        float scale_kpool,
++        float eps) {
++    const int idx_dim  = (int) k_raw->ne[0];
++    const int n_tokens = (int) k_raw->ne[1];
++    const int n_new    = (int) new_pool_rep->ne[0];
++
++    if ((idx_dim != 64 && idx_dim != 128) || kpool != 4 || n_tokens < 1 || n_tokens > 8 || n_new < 1 || n_new > 8) {
++        return false;
++    }
++
++    const int n_dims     = ((const int32_t *) rope->op_params)[1];
++    const int mode       = ((const int32_t *) rope->op_params)[2];
++    const int n_ctx_orig = ((const int32_t *) rope->op_params)[4];
++    const int n_offs     = ((const int32_t *) rope->op_params)[15];
++    if (mode == GGML_ROPE_TYPE_VISION || rope->src[2] != nullptr) {
++        return false;
++    }
++
++    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
++    mrope_sections sections;
++    memcpy(&freq_base,   (const int32_t *) rope->op_params +  5, sizeof(float));
++    memcpy(&freq_scale,  (const int32_t *) rope->op_params +  6, sizeof(float));
++    memcpy(&ext_factor,  (const int32_t *) rope->op_params +  7, sizeof(float));
++    memcpy(&attn_factor, (const int32_t *) rope->op_params +  8, sizeof(float));
++    memcpy(&beta_fast,   (const int32_t *) rope->op_params +  9, sizeof(float));
++    memcpy(&beta_slow,   (const int32_t *) rope->op_params + 10, sizeof(float));
++    memcpy(&sections.v,  (const int32_t *) rope->op_params + 11, sizeof(int) * 4);
++
++    const bool is_neox   = (mode & GGML_ROPE_TYPE_NEOX) != 0;
++    const bool is_mrope  = (mode & GGML_ROPE_TYPE_MROPE) != 0;
++    const bool is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
++
++    rope_corr_dims corr_dims;
++    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(rope), corr_dims.v);
++
++    const float theta_scale = powf(freq_base, -2.0f / (float) n_dims);
++    const int64_t k_raw_s1   = k_raw->nb[1] / sizeof(float);
++    const int64_t k_cache_s1 = k_cache->nb[1] / sizeof(half);
++
++    if (idx_dim == 128) {
++        kepler_qsa_kpool_update_f32_f16<128, 4><<<1, 128, 0, ctx.stream()>>>(
++            (const float *)   k_raw->data,
++            k_raw_s1,
++            (const int64_t *) k_idxs->data,
++            n_tokens,
++            (half *)          k_cache->data,
++            k_cache_s1,
++            (const int32_t *) new_pool_flat->data,
++            n_new,
++            scale_kpool,
++            eps,
++            (const float *)   gamma->data,
++            (const int32_t *) rope->src[1]->data,
++            (const int64_t *) new_pool_rep->data,
++            n_dims,
++            n_offs,
++            freq_scale,
++            ext_factor,
++            attn_factor,
++            corr_dims,
++            theta_scale,
++            sections,
++            is_neox,
++            is_mrope,
++            is_imrope);
++    } else {
++        kepler_qsa_kpool_update_f32_f16<64, 4><<<1, 64, 0, ctx.stream()>>>(
++            (const float *)   k_raw->data,
++            k_raw_s1,
++            (const int64_t *) k_idxs->data,
++            n_tokens,
++            (half *)          k_cache->data,
++            k_cache_s1,
++            (const int32_t *) new_pool_flat->data,
++            n_new,
++            scale_kpool,
++            eps,
++            (const float *)   gamma->data,
++            (const int32_t *) rope->src[1]->data,
++            (const int64_t *) new_pool_rep->data,
++            n_dims,
++            n_offs,
++            freq_scale,
++            ext_factor,
++            attn_factor,
++            corr_dims,
++            theta_scale,
++            sections,
++            is_neox,
++            is_mrope,
++            is_imrope);
++    }
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/rope.cuh b/ggml/src/ggml-cuda/rope.cuh
+index 7ce2d71..46ad4ea 100644
+--- a/ggml/src/ggml-cuda/rope.cuh
++++ b/ggml/src/ggml-cuda/rope.cuh
+@@ -9,3 +9,16 @@ void ggml_cuda_op_rope_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ void ggml_cuda_op_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * set_rows);
+ 
+ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * set_rows);
++
++bool ggml_cuda_kepler_qsa_kpool_update(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * k_raw,
++        const ggml_tensor * k_idxs,
++        ggml_tensor * k_cache,
++        const ggml_tensor * new_pool_flat,
++        const ggml_tensor * gamma,
++        const ggml_tensor * rope,
++        const ggml_tensor * new_pool_rep,
++        int kpool,
++        float scale_kpool,
++        float eps);
+-- 
+2.34.1
+

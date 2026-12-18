@@ -1274,4 +1274,27 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   - **Fresh chat prompts (`srvhash.sh` 3x3 warm `r2+r3`):** `p1` `59.75 ->` **`59.94 t/s`** (`107/148`), `p2` `60.75 ->` **`61.15 t/s`** (`112/142`), `p3` `63.78 -> 62.45 t/s` (`116/140`, identical `116` accepted). Note: lower threshold `p_min=9` false-triggered on `p3`'s repeated `assert parse_iso8601("` test lines (`61.01 t/s`); `SAM_MIN=12` eliminated those misses while improving `edit` to `75.63 t/s` (`tg_3s = 85.15 t/s`).
   - **CLI MTP (`mtprun.sh`):** `p1` (`5241ffc4...`), `p2` (`86b6fea4...`), `edit` (`ac3fdc0a...`) 100 % byte-identical MD5.
 
-**Fastest config now (2026-12-18, patches up to 0068):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, `KG_MTP_SAM=1` (default ON), K40m CPU x16 + K40c CPU x4: **`llama-server` MTP + SAM up to 75.63 t/s (peak `tg_3s = 85.15 t/s`!) on code editing** and **61.18–61.95 t/s** on fresh chat prompts, **`llama-server` plain (no MTP) 51.99 t/s** (r3 **52.13**), **CLI MTP `p2` 61.29 t/s** (byte-identical), `llama-bench tg128 @ d0` **48.88** (peak **49.06**), `pp4` **98.27 t/s** (`40.7 ms`), **`@ d8192` 47.82**, **`@ d16384` 45.11**, pp512 ~250. Earlier: 0065 server MTP ~61.3 / plain 51.11; 0064 60.76 / 50.78; 0063 60.24; 0062 59.14 / 50.16; 0061 56.82; 0060 54.94 / 46.37; layer split started at 35.1.
+### Neutral: Idle-SMX L2 prefetch of `hc_down_inject` during 80 AR spins (PLAN item 7, 2026-12-18)
+- Extended `kg_ar_hc_post_rms_norm_f32` + `allreduce.cuh` (`n_ar` explicit AR block count) + `fusion.cu` (forward peek to `MUL_MAT` consuming `mul`) so 12 idle SMXs prefetch `hc_down_inject` (2.26 MB in-place `q8r`, 128 B L2-line stride) while CTA 0 spins on the PCIe AR flags. All 6 instantiations `REG:40/64 STACK:0 LOCAL:0`.
+- Alternating `llama-bench tg128` (`r=3`, tensor 50/50, `0068` base):
+  - `KB=0` (off): `48.74 / 48.60` (mean **`48.67 t/s`**)
+  - `prefetch.global.L2` (`MODE=1`): 768 KB `48.44`, 960 KB `48.71 / 48.56` (`48.63`), 1152 KB `48.51`, 960 KB `DELAY=500` `48.46`
+  - `ld.global.ca` (`MODE=2`, 960 KB): `48.63 / 48.80` (mean `48.72`, `+0.10 %` noise)
+- Why neutral: `hc_down_inject` is only `2.26 MB` (`~11 us`), so warming `960 KB` saves `<= 1.5 us`, cancelled by 12-CTA launch & DRAM contention with `residual`/`gamma` reads; prefetching `attn_qkv_gate` (`13.4 MB`) is impossible because `4.5 MB` of `hc_down_inject + hc_up` immediately evicts the `1.5 MB` L2. Reverted cleanly.
+
+### Patch 0069: fuse QSA `build_qsa_sel` 11-launch kpool update cluster into 1 kernel (Stage 4 Island #3a, 2026-12-18)
+- Fresh `0068` kernel profile (`/tmp/kprof_0068.txt`, 1040 launches/tok/card) exposed `build_qsa_sel` (`src/models/qwen4exp.cpp:1022-1049`) emitting 25 graph nodes / 13 compute ops (`FILL(0)` -> `CONCAT` -> `SET_ROWS(k_raw)` -> `GET_ROWS(new_pool_flat)` -> `CONT` -> 3×`ADD` -> `SCALE(0.25)` -> `RMS_NORM` -> `MUL(gamma)` -> `ROPE` -> `SET_ROWS(pooled_new)`) on tiny `idx_dim = 128` vectors across all 10 QSA layers + 1 MTP `blk.40` layer on both GPUs.
+- Added `kepler_qsa_kpool_update_f32_f16<IDX_DIM, KPOOL>` in `rope.cu` / `rope.cuh` + `ggml_cuda_try_fuse_qsa_kpool` in `fusion.cu` (`KG_QSA_KPOOL_FUSE=1` default ON, `0` disables; `KG_QSA_KPOOL_DEBUG=1` logs hits): single 128-thread CTA (`1` block, `REG:32 STACK:0 SHARED:528 LOCAL:0`) scatters `k_raw` + zero pooled half into `idx_k_cache`, `__syncthreads()`, then loops `p = 0..n_new-1` doing exact F16-rounded gather, sum, `0.25f` scale, 4-warp RMSNorm + `gamma`, exact M-RoPE (`rope_mrope_pos_idx` + `rope_yarn<true>`), and F16 scatter into `pooled`. Fires on 10/10 QSA target layers + 1/1 MTP layer on both GPUs (`-110` launches/step, 0 MB extra VRAM).
+- **Verification & A/B (`KG_QSA_KPOOL_FUSE=0` vs `1`, tensor 50/50, `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `KG_XR=0`, `KG_MTP_SKETCH=1`):**
+  - **`llama-bench tg128` (alternating 2×3):**
+    - `d0`: `48.93 / 48.54` (`48.74` mean) -> **`49.58 / 49.64`** (**`49.61 t/s`**, **`+1.79 %`**)
+    - `d8192`: `46.75 / 46.71` (`46.73` mean) -> **`47.28 / 47.56`** (**`47.42 t/s`**, **`+1.48 %`**)
+  - **CLI MTP (`mtprun.sh`, 100 % byte-identical MD5):**
+    - `p1` (hash table): `59.720 ->` **`60.685 t/s` (`+1.62 %`)**, `117` accepted, `md5=534c34c71bf2945b6eb616c5af50be59`
+    - `p2` (Python LRU): `60.287 ->` **`62.884 t/s` (`+4.31 %`)**, `122` accepted, `md5=387bf7e809a729b2c3d3728e7153dd1d`
+  - **`llama-server` plain (no MTP, warm `r2+r3` mean):** **`53.21 t/s`** (r2 `52.48/53.25/53.24`, r3 `53.19/53.15/53.22`, **`+2.35 %`** over 0068's `51.99`).
+  - **`llama-server` MTP `n-max 1` + SAM (`srvhash.sh` 3×3, warm `r2+r3`):**
+    - `FUSE=0`: `p1 59.87`, `p2 61.13`, `p3 62.36` -> mean `61.12 t/s` (`148/107, 142/112, 140/116`)
+    - **`FUSE=1`:** `p1 60.89` (`+1.70 %`), `p2 61.95` (`+1.34 %`), `p3 63.38` (`+1.64 %`) -> **mean `62.07 t/s` (`+1.56 %`)**, identical `148/107, 142/112, 140/116` on all 9/9 requests!
+
+**Fastest config now (2026-12-18, patches up to 0069):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, `KG_MTP_SAM=1`, `KG_QSA_KPOOL_FUSE=1` (all default ON), K40m CPU x16 + K40c CPU x4: **`llama-server` MTP + SAM up to 75.63+ t/s (peak `tg_3s = 85.15 t/s`!) on code editing** and **62.07 t/s** on fresh chat prompts (p3 **63.38**), **`llama-server` plain (no MTP) 53.21 t/s** (peak **53.25**), **CLI MTP `p2` 62.88 t/s** / `p1` **60.69 t/s** (byte-identical), `llama-bench tg128 @ d0` **49.61** (peak **49.64**), `pp4` **98.27 t/s** (`40.7 ms`), **`@ d8192` 47.42–47.82**, **`@ d16384` 45.11**, pp512 ~250. Earlier: 0068 server MTP 61.12 / plain 51.99; 0065 61.3 / 51.11; 0064 60.76 / 50.78; 0063 60.24; 0062 59.14 / 50.16; 0061 56.82; 0060 54.94 / 46.37; layer split started at 35.1.
