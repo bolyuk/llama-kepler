@@ -4,13 +4,13 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-18, patches up to 0065)
+## Status (2026-12-18, patches up to 0066)
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
   original MTP head (the unsloth Dec-7 head does not help n-max 1). K40m CPU x16, K40c CPU 00:06.0 x4, Celeron G1610.
-- llama-bench tg128 **48.03** (d0, 0065 +1.03 %), 42.85 (d8192, 0048-0050); pp512 ~245-250; pp2/pp3/pp4 29.6 / **35.7** / **41.8** ms (`pp4` **95.63 t/s**).
-  `llama-server` **plain decode (no MTP)** warm r2+r3 mean: **51.11 t/s** (`50.88-51.20`, +0.65 % over 0064).
-  CLI MTP (0065, byte-identical MD5 on `p2`): `p2` 59.95 -> **60.56 t/s** (+1.02 %, first time CLI MTP > 60.5 t/s!).
-  `llama-server` **MTP `n-max 1`** (`srvhash` 3x3 warm r2+r3 after 0065): p2 `59.83 ->` **60.13**, p3 `62.92 ->` **63.05 t/s** peak (-0.52 ms/step on p1/p3; 0064 raw mean 60.76, 0065 step-normalized **~61.3 t/s**).
+- llama-bench tg128 **48.88** (peak **49.06**, d0, 0066 +1.65 %), 42.85 (d8192, 0048-0050); pp512 ~245-250; pp2/pp3/pp4 29.6 / **34.1** / **40.7** ms (`pp4` **98.27 t/s**).
+  `llama-server` **plain decode (no MTP)** warm r2+r3 mean: **51.99 t/s** (r3 **52.13 t/s**, +1.72 % over 0065).
+  CLI MTP (0066, byte-identical MD5 on `p2`): `p2` 60.15 -> **60.93 t/s** (+1.29 %).
+  `llama-server` **MTP `n-max 1`** (`srvhash` 3x3 warm r2+r3 after 0066): **61.95 t/s** mean (p1 `59.88`, p2 `61.44`, p3 **`64.53`** peak **`64.56 t/s`**!).
 - Stock unsloth UD-IQ4_XS for comparison: tg 27.5 (its IQ4_XS gate/up miss our Kepler GEMV paths).
 
 ## Limits (per token, `-sm tensor -ts 50/50`)
@@ -131,8 +131,13 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 19. [ ] **Mirrored hc weights first in the format work**: hc_down_inject (80 x 8192 x 260) + hc_up (80 x 256 x 8192)
        in q8_0 are ~359 MB read by EACH card per token (of ~1.7 GB; RESULTS: hc_down 1.4 + hc_pre 1.0 ms mirrored),
        twice the per-card gain per bit of split weights. They feed the hc gates (sigmoid), maybe tolerant: KLD of
-       q6_K / q5_K for hc_* only (requant from the BF16 source if available). Also audit the ~70 MB of BF16 per token
-       (which 2D tensors; Kepler has no BF16 GEMV path -> q8_0/q8r if KLD allows).
+       q6_K / q5_K / on-the-fly q6r for hc_* only.
+       - **[x] (0066: DONE) BF16 audit (~70.78 MB mirrored):** all 24 BF16 weights (`blk.1.ple_key` 33.55 MB, `blk.1.ple_value`
+         8.39 MB, 11x `indexer.{q,k}_proj` 28.84 MB) previously fell into slow stock `mmvf`. Ablation proved `ple_key`
+         (`KLD 0.0104`) and `ple_value` (`KLD 0.0147`, `Same top-1 96.8 %`) are too sensitive for `q8r`, so `0066`
+         implements an **exact native `kepler_gemv_bf16_t2`** (`K=2048, NC=1..4`, `LDG.128`, exact `SHL/AND`, **0 MB extra VRAM**,
+         all 8 kernels `STACK:0 LOCAL:0`, live `max_diff <= 3.8e-6` vs `mmvf`, **`Same top-1 = 100.000 %`**, byte-identical MD5):
+         `llama-server` MTP **61.95 t/s** (p3 peak **64.56**), plain **51.99 t/s** (r3 **52.13**), `tg128` **48.88** (peak **49.06**).
 20. [ ] Small kernel items from research v3 (checked): (a) CSA / Harley-Seal reduction of the scorer's 20 POPC per
        group to ~10 - POPC 32/clk vs LOP 160/clk, but each CSA costs ~5 LOP issue slots, so expect issue-bound
        break-even to ~-20 %; try in bench/kgsbp.cu. (b) `__expf` / `__fdividef` sigmoid in the hot glue kernels:
@@ -236,6 +241,7 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 
 
 ## Done / closed (details in RESULTS.md)
+- 2026-12-18: **0066** exact native BF16 K-split persistent GEMV (`kepler_gemv_bf16_t2`, `K=2048, NC=1..4`, `KG_BF16_GEMV=1` default ON, `0` disables; 0 MB extra VRAM, all 8 kernels `STACK:0 LOCAL:0`, live `max_diff <= 3.8e-6` vs `mmvf`, `Same top-1 = 100.000 %`, byte-identical CLI MTP & server draft/accept): `llama-bench tg128` `48.09 ->` **`48.88`** (peak **`49.06`**), `pp4` **`98.27 t/s`**, **`llama-server` plain `51.11 -> 51.99 t/s`** (r3 **`52.13`**), **`llama-server` MTP `n-max 1` `61.95 t/s` mean** (p3 peak **`64.56 t/s`**!). (Lossy `BF16 -> q8r` rejected after ablation: `ple_key` KLD `0.0104`, `ple_value` KLD `0.0147` / `96.8 %` top-1.)
 - 2026-12-18: **0065** 257th `shexp_gate` row in `kepler_router_f16_topk8` + coalesced smem MoE-tail epilogue in `kepler_gemv_q8r_narrow_t2` (unblocks `0047` `KG_MOE_TAIL_EPI=1` default ON for `nt=1..4`, all `STACK:0 LOCAL:0`): CLI MTP `p2` `59.95 ->` **`60.56 t/s` (+1.02 %, byte-identical)**, `tg128` `47.54 ->` **`48.03` (+1.03 %)**, `llama-server` plain `50.78 ->` **`51.11 t/s`**, MTP p2 **`60.13`** / p3 **`63.05 t/s`**.
 - 2026-12-18: **0064** bit-exact `0x4B000000` `PRMT+FADD` `int8 -> FP32` dequant (`kg_i8x4_to_f4`) across all `q8r` kernels (`max_diff = 0.00e+00`, 0 VRAM, 0 KLD, 100 % byte-identical): `llama-server` **plain** `50.16 ->` **`50.78 t/s` (+1.24 %)**, **MTP** `60.24 ->` **`60.76 t/s` (+0.86 %, p3 `62.95`)**, `tg128` `47.48 ->` **`47.81`**, `pp4` `93.31 ->` **`95.63 t/s` (+2.49 %)**.
 - 2026-12-17: **0063** repack dense `Q5_K` (`blk.40` MTP head) to `q8r` at first use (`KG_Q5_Q8R=1`, default ON, `STACK:0`, ~27 MB/card) + opt-in `KG_MTP_P_NEXT` (`p_1` gate before launching 2nd draft): draft `dur(g)` `3.97 -> 3.45 ms/call` (`-13.2 %`), byte-identical CLI MTP `p1 56.57` / `p2 59.46`, **`llama-server` MTP warm mean `59.14 -> 60.24 t/s` (+1.86 %, p3 `62.47` — first time > 60 t/s average!)**; `KG_MTP_P_NEXT` lifted `n-max 2` `p1 45.55 -> 53.80` / `p2 49.52 -> 55.16 t/s` (still < `n-max 1` on original head).

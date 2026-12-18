@@ -1184,8 +1184,33 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   - **`llama-server` MTP `n-max 1` (`srvhash.sh`):** cold r1 `52.48/57.30/61.59 ->` **`52.91 / 57.70 / 61.65 t/s`**; warm r2/r3:
     p2 `59.85/59.80 ->` **`60.19 / 60.06`** (identical `111/143`), p3 `62.89/62.95 ->` **`62.89 / 63.05 t/s`** (`118/136`, `-0.52 ms/step`),
     p1 `58.43 / 58.71` (`107/148`, 1 ULP tie flip in `w_shexp` dot, `-0.52 ms/step` per-step!).
-- **BF16 audit (PLAN item 19):** all `70.78 MB` of `BF16` weights in Qwen4 are just 4 mirrored 2D `K=2048` matrices
-  (`ple_key` 33.55 MB, `ple_value` 8.39 MB, `indexer.q_proj` x11 = 23.07 MB, `indexer.k_proj` x11 = 5.77 MB), currently
-  falling into slow stock `mmvf` -> next patch (`0066`) converts them lazily to `q8r` (`37.6 MB/card`).
+- **BF16 audit (PLAN item 19):** all `70.78 MB` of `BF16` weights in Qwen4 are just 24 mirrored 2D `K=2048` matrices
+  (`blk.1.ple_key` 33.55 MB, `blk.1.ple_value` 8.39 MB, 11x `indexer.q_proj` 23.07 MB, 11x `indexer.k_proj` 5.77 MB),
+  previously falling into slow stock `mmvf` in `mm.cu`.
 
-**Fastest config now (2026-12-18, patches up to 0065):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **`llama-server` MTP** p2 **`60.13`** / p3 peak **`63.05 t/s`** (step-normalized mean ~**61.3 t/s**; 0064 raw mean 60.76), **`llama-server` plain (no MTP) 51.11 t/s**, **CLI MTP `p2` 60.56 t/s** (byte-identical), `llama-bench tg128 @ d0` **48.03**, `pp4` **95.63 t/s** (`41.8 ms`), `@ d8192` 42.85, pp512 ~250. Earlier: 0064 server MTP 60.76 / plain 50.78; 0063 60.24; 0062 59.14 / plain 50.16; 0061 56.82; 0060 54.94 / plain 46.37; layer split started at 35.1.
+### Patch 0066: exact native BF16 K-split persistent GEMV (`kepler_gemv_bf16_t2`, `KG_BF16_GEMV=1` default ON, 2026-12-18)
+- **Why native exact BF16 instead of `BF16 -> q8r`:** First tested lazy `BF16 -> q8r` (`37.6 MB/card`): it hit `62.92 t/s`
+  server MTP / `52.23 t/s` plain / `49.02` tg128, **but** KLD check (`llama-perplexity -c 128 --chunks 2 -ub 1`) gave
+  `Mean KLD = 0.012530`, `Max KLD = 0.277`, `Same top-1 = 96.825 %`. Per-tensor ablation isolated the cause to Layer-1 PLE:
+  - `blk.1.ple_key.weight` `[2048x8192]` (`rel_rmse = 0.54 %`): `Mean KLD = 0.010381`, `Same top-1 = 99.206 %`
+  - `blk.1.ple_value.weight` `[2048x2048]` (`rel_rmse = 0.53 %`, 481/8192 subnormal FP16 scales): `Mean KLD = 0.014671`, `Same top-1 = 96.825 %`
+  - `indexer.{q,k}_proj` x11 (`28.84 MB`): `Mean KLD = 0.000002`, `Same top-1 = 100.000 %` (at `d0`)
+  This confirms why `blk.1.ple_*` are kept in BF16 in the Mix quant (Layer-1 `sqrt(|s|)` gate amplifies `0.5 %` quant noise).
+- **Solution (`0066`, `kepler_gemv_bf16_t2`):** Exact native BF16 persistent GEMV for `K=2048, NC=1..4` (`NW=8`, `RPW=2` for
+  `nrows < 1024`, `RPW=4/8` for `nrows >= 1024`, `LDG.128` = 8 BF16 weights/lane, exact `<< 16` / `& 0xFFFF0000u` FP32
+  unpack, `x` permanently in registers across row groups, butterfly warp reduce + double-buffered smem). Dispatched in `mm.cu`
+  before `mmvf`. **0 MB extra VRAM**, zero conversion latency, `KG_BF16_GEMV=0` disables.
+- **Spills & correctness:**
+  - `cuobjdump`: all 8 instantiations (`NC=1..4`, small/big) **`STACK:0 LOCAL:0`** (`REG:30..79`, `SHARED:128..1024`).
+  - Standalone FP64 unit test (`NC=1, 2`, `[8192x2048]`): `max_err = 6.68e-6 / 6.97e-6`, `0` bad.
+  - Live side-by-side comparison vs `mmvf` across all 24 BF16 tensors on both GPUs (`128` tokens): **`max_diff = 2.38e-7 .. 3.81e-6`** (`0` diffs `> 1e-4`!).
+  - `llama-perplexity` KLD (`ub=1` & `ub=2` identical, `KG_TARGET_SKETCH=0`): **`Same top-1 = 100.000 %`**, `Mean PPL 1.610245 vs 1.610879` (`-0.000634`), `Mean KLD = 0.004861` (MoE router-tie ULP floor from Layer-1 FP32 reduction order).
+  - CLI MTP `p2`: **100 % byte-identical MD5 (`62212500bab166a2f1fbb39491b0312e`)**, `n_accept = 122` (`89.706 %`).
+  - `llama-server` MTP (`srvhash.sh` 3x3): **100 % identical draft/accept** (`148/107, 142/112, 138/116`).
+- **End-to-end A/B (`KG_BF16_GEMV=0` vs `1`, tensor 50/50, `KG_XR=0`, `KG_MTP_SKETCH=1`):**
+  - **`llama-bench` (alternating 2x3):** `tg128` `48.08 / 48.09 ->` **`48.69 / 49.06 t/s`** (`+1.65 %`, peak **`49.06`!**), `pp3` `85.66 ->` **`87.85`**, `pp4` `95.95 ->` **`98.27 t/s`** (`40.7 ms`).
+  - **CLI MTP `p2` (byte-identical):** `60.153 ->` **`60.930 t/s` (`+1.29 %`)**.
+  - **`llama-server` PLAIN (NO MTP) warm r2+r3 mean:** `51.11 ->` **`51.99 t/s` (`+1.72 %`, r3 `52.05 / 52.16 / 52.18` = `52.13 t/s`!)**.
+  - **`llama-server` MTP `n-max 1` warm r2+r3 mean:** **`61.95 t/s`!!** (`r2`: `59.92 / 61.48 / 64.56`, `r3`: `59.83 / 61.39 / 64.49` — p3 peak **`64.56 t/s`**!).
+
+**Fastest config now (2026-12-18, patches up to 0066):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **`llama-server` MTP warm mean 61.95 t/s** (p1 59.88 / p2 61.44 / p3 **64.53**, peak **64.56 t/s**!), **`llama-server` plain (no MTP) 51.99 t/s** (r3 **52.13**), **CLI MTP `p2` 60.93 t/s** (byte-identical), `llama-bench tg128 @ d0` **48.88** (peak **49.06**), `pp4` **98.27 t/s** (`40.7 ms`), `@ d8192` 42.85, pp512 ~250. Earlier: 0065 server MTP ~61.3 / plain 51.11; 0064 60.76 / 50.78; 0063 60.24; 0062 59.14 / 50.16; 0061 56.82; 0060 54.94 / 46.37; layer split started at 35.1.
