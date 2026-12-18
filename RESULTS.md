@@ -1213,4 +1213,18 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   - **`llama-server` PLAIN (NO MTP) warm r2+r3 mean:** `51.11 ->` **`51.99 t/s` (`+1.72 %`, r3 `52.05 / 52.16 / 52.18` = `52.13 t/s`!)**.
   - **`llama-server` MTP `n-max 1` warm r2+r3 mean:** **`61.95 t/s`!!** (`r2`: `59.92 / 61.48 / 64.56`, `r3`: `59.83 / 61.39 / 64.49` — p3 peak **`64.56 t/s`**!).
 
-**Fastest config now (2026-12-18, patches up to 0066):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **`llama-server` MTP warm mean 61.95 t/s** (p1 59.88 / p2 61.44 / p3 **64.53**, peak **64.56 t/s**!), **`llama-server` plain (no MTP) 51.99 t/s** (r3 **52.13**), **CLI MTP `p2` 60.93 t/s** (byte-identical), `llama-bench tg128 @ d0` **48.88** (peak **49.06**), `pp4` **98.27 t/s** (`40.7 ms`), `@ d8192` 42.85, pp512 ~250. Earlier: 0065 server MTP ~61.3 / plain 51.11; 0064 60.76 / 50.78; 0063 60.24; 0062 59.14 / 50.16; 0061 56.82; 0060 54.94 / 46.37; layer split started at 35.1.
+### Negative: Asymmetric `7/9` GDN Tensor Split (`KG_GDN_SPLIT=0.4375`, PLAN item 24, 2026-12-18)
+- Hypothesis: K40m (`cc 3.5`) lagged K40c (`cc 3.7`) on dense GDN GEMVs, making K40c wait at the 80 AllReduces and hiding
+  the benefit of `KG_AR_FMT=1` (FP16 AR). Implemented `KG_GDN_SPLIT=0.4375` in `llama-model.cpp` (only when `tc.tensor_axis_0`
+  ends in `ssm_out.weight` — exact 7/9 head split across all 30 GDN layers, MoE & QSA stay `50/50`) plus `PARTIAL=true`
+  `kepler_gemv_q8r_t2` support for `ssm_out` `a.nb == 56` (`NW=4`) and `72` (`NW=5`, all `STACK:0 LOCAL:0`).
+- A/B on `0066` (alternating `llama-bench`, CLI MTP `p2` byte-identical MD5 `62212500...`, `srvhash.sh` 3x3 warm r2+r3):
+  - **`50/50` (`AR_FMT=0`):** `tg128` **`48.77`**, `pp3` `87.41`, `pp4` `98.22`, CLI `p2` **`61.29 t/s`**, server MTP **`61.95`**, plain **`51.99`**.
+  - **`7/9` (`AR_FMT=0`):** `tg128` `47.78` (`-2.03 %`), `pp3` `85.15`, `pp4` `94.60` (`-3.69 %`), CLI `p2` `60.01` (`-2.09 %`), server MTP `59.46` (`-4.0 %`), plain `49.73` (`-4.3 %`).
+  - **`7/9` (`AR_FMT=1` FP16 AR):** `tg128` `48.37` (`-0.82 %`), `pp3` `87.51`, `pp4` `98.57`, CLI `p2` `60.84`, server MTP `61.52` (`p3 64.62`).
+- **Why it lost:** After `0057` (`q8r_t2`) + `0064` (`0x4B000000`) + `0066` (`bf16_t2`), K40m and K40c are already within
+  `~1 %` on dense `q8r` GEMVs (`b2f_bench.cu`: 63.96 vs 64.61 us `NC=1`, 66.90 vs 67.99 us `NC=2`). Giving K40c `9/7 = 1.286x`
+  as much GDN compute made K40c (which also sits on the slow PCIe 2.0 x4 link) arrive late to every GDN AllReduce — confirmed
+  by `KG_AR_FMT=1` suddenly adding `+2.06 t/s` (`59.46 -> 61.52`) on `7/9`, yet still trailing `50/50`. Reverted cleanly.
+
+**Fastest config now (2026-12-18, patches up to 0066):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **`llama-server` MTP warm mean 61.95 t/s** (p1 59.88 / p2 61.44 / p3 **64.53**, peak **64.56 t/s**!), **`llama-server` plain (no MTP) 51.99 t/s** (r3 **52.13**), **CLI MTP `p2` 61.29 t/s** (byte-identical), `llama-bench tg128 @ d0` **48.88** (peak **49.06**), `pp4` **98.27 t/s** (`40.7 ms`), `@ d8192` 42.85, pp512 ~250. Earlier: 0065 server MTP ~61.3 / plain 51.11; 0064 60.76 / 50.78; 0063 60.24; 0062 59.14 / 50.16; 0061 56.82; 0060 54.94 / 46.37; layer split started at 35.1.

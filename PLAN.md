@@ -178,8 +178,13 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        - **Zero-GPU-cost Suffix Automaton (`SAM-Decoding` ACL 2025 / `SuffixDecoding` NeurIPS 2025)**: ~20 us/tok CPU,
          adaptive `MAX_SPEC = alpha * p` gated strictly on match length `p >= 6-8` (0 ms draft -> 70.6-86.8 t/s on
          repeated code/JSON/RAG steps without hurting fresh text).
-24. [ ] **Asymmetric Tensor Split for GDN / dense only (`7/9` GDN heads = 43.75/56.25 %, MoE stays 50/50)**: cuts K40m
-       critical path across 30 GDN layers, aligns card arrival at all 80 ARs, and unfreezes `KG_AR_FMT=1` (FP16 AR wire).
+24. [x] (2026-12-18, **REFUTED / CLOSED** — tested `KG_GDN_SPLIT=0.4375` [`7/9` heads across all 30 GDN layers, MoE/QSA
+       `50/50`, plus `PARTIAL=true` `q8r_t2` for `ssm_out` `nb=56/72`, all `STACK:0`, byte-identical MD5 on `p2`] vs `50/50`:
+       `tg128` `48.77 -> 47.78` (`-2.03 %`), `pp4` `98.22 -> 94.60` (`-3.69 %`), CLI MTP `p2` `61.29 -> 60.01` (`-2.09 %`),
+       `llama-server` MTP `61.95 -> 59.46` (`-4.0 %`), plain `51.99 -> 49.73` (`-4.3 %`). Adding `KG_AR_FMT=1` on `7/9`
+       recovered `+1.2..2.1 t/s` [`tg128 48.37`, `p2 60.84`, server MTP `61.52`] — proving `7/9` shifted the critical path
+       onto K40c [PCIe x4], because after `0057`+`0064`+`0066` K40m and K40c are already within ~1 % on `q8r`! Reverted.)
+       **Asymmetric Tensor Split for GDN / dense only (`7/9` GDN heads = 43.75/56.25 %, MoE stays 50/50)**.
 25. [ ] **Additional Kepler microarch, sparsity & format gates**:
        - **[x] (0064: DONE, 100 % bit-exact `max_diff=0.00e+00`) Bit-exact `0x4B000000` int8 -> FP32 dequant** in all
          `q8r` kernels (`u = q ^ 0x80; __uint_as_float(0x4B000000u | u) - 8388736.0f`): replaces 32/clk `I2F` with
