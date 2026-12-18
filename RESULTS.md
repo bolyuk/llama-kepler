@@ -1151,4 +1151,20 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   - `K40m`: `NC=1` **`61.06 us` (`167.4 GB/s`, `-11.8 %` vs `I2F` `q8r`)**, `NC=2` `70.43 us`, `NC=4` `101.76 us` (`max_err = 8.77e-5`).
   - `K40c`: `NC=1` **`61.71 us` (`165.7 GB/s`)**, `NC=2` `70.60 us`, `NC=4` `102.62 us`.
 
-**Fastest config now (2026-12-17, patches up to 0063):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **`llama-server` MTP 60.24 t/s** (warm 3x3 mean, `58.57-62.47`, **first time > 60 t/s average**, **+9.65 %** over 0060!), **`llama-server` plain (no MTP) 50.16 t/s**, **CLI MTP `p2` 59.46 / `p1` 56.57 t/s** (byte-identical), `llama-bench tg128 @ d0` **47.48**, `pp3` **84.05 t/s** (`35.7 ms`), `@ d8192` 42.85, pp512 ~250. Earlier: 0062 server MTP 59.14; 0061 56.82; 0060 54.94 / plain 46.37; 0058 54.43; 0056 CLI MTP 52.02; 0046 50.0-50.1; layer split started at 35.1.
+### Patch 0064: bit-exact `0x4B000000` `PRMT+FADD` `int8 -> FP32` dequant in all `q8r` kernels (2026-12-18)
+- Replaced `(float) (int8_t)` (`I2F`, 32 ops/clk/SMX on Kepler) with `kg_i8x4_to_f4`: `u = w ^ 0x80808080u;
+  __uint_as_float(__byte_perm(u, 0x4B000000u, sel)) - 8388736.0f` (`PRMT` 93-124/clk + `FADD` 128-186/clk) across
+  `kg_q8r_dot`, `kg_q8r_dot_reg`, `kepler_gemv_q8r (NC=2)`, `kepler_gemv_q8r_narrow`, `kepler_gemv_q8r_narrow_t2`,
+  `kepler_gemv_q8r_t2`, and `kepler_gemv_q8r_hc_pre`. Subtracting bias BEFORE FMA preserves 100 % bit-exact IEEE-754
+  values (`max_diff = 0.00e+00`), 0 VRAM, 0 KLD, zero new spills (`q8r_t2`, `q8r_narrow_t2`, `q8r NC=1..3`, `hc_pre NC=1..2`
+  all `STACK:0 LOCAL:0`).
+- End-to-end A/B (vs 0063, tensor 50/50, `KG_XR=0`, `KG_MTP_SKETCH=1`):
+  - **CLI MTP `n-max 1` (100 % byte-identical MD5 + draft/accept):**
+    - `p1`: `56.57 ->` **`57.11 t/s` (`+0.95 %`)**, `111/146`, MD5 `a425a07c...`
+    - `p2`: `59.46 ->` **`59.88 t/s` (`+0.70 %`)**, `123/134`, MD5 `cd46cead...`
+  - **`llama-bench`:** `tg128` `47.48 ->` **`47.81 ± 0.26 t/s` (`+0.70 %`)**, `pp3` `84.05 ->` **`84.15`**, `pp4` `93.31 ->` **`95.63 ± 0.89 t/s` (`+2.49 %`, `41.8 ms`)**.
+  - **`llama-server` (`srvhash.sh` 3x3 warm r2+r3 mean):**
+    - **MTP `n-max 1`:** `60.24 ->` **`60.76 t/s` (`+0.86 %`)**! Per-prompt warm r2/r3: p1 `59.24 / 59.81`, p2 `59.85 / 59.80`, p3 **`62.89 / 62.95 t/s`** (identical draft/accept `111/143`, `111/143`, `119/135`).
+    - **Plain decode (NO MTP):** `50.16 ->` **`50.78 t/s` (`+1.24 %`)** (`50.81 / 50.81 / 50.83 / 50.76 / 50.72 / 50.77`).
+
+**Fastest config now (2026-12-18, patches up to 0064):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **`llama-server` MTP 60.76 t/s** (warm 3x3 mean, `59.24-62.95`, **+10.59 %** over 0060!), **`llama-server` plain (no MTP) 50.78 t/s**, **CLI MTP `p2` 59.88 / `p1` 57.11 t/s** (byte-identical), `llama-bench tg128 @ d0` **47.81**, `pp3` **84.15** (`35.7 ms`), `pp4` **95.63 t/s** (`41.8 ms`), `@ d8192` 42.85, pp512 ~250. Earlier: 0063 server MTP 60.24; 0062 59.14 / plain 50.16; 0061 56.82; 0060 54.94 / plain 46.37; 0058 54.43; 0056 CLI MTP 52.02; 0046 50.0-50.1; layer split started at 35.1.

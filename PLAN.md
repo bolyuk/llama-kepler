@@ -4,14 +4,13 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-17, patches up to 0063)
+## Status (2026-12-18, patches up to 0064)
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
   original MTP head (the unsloth Dec-7 head does not help n-max 1). K40m CPU x16, K40c CPU 00:06.0 x4, Celeron G1610.
-- llama-bench tg128 **47.48** (d0, 0062 +5.89 %), 42.85 (d8192, 0048-0050); pp512 ~245-250; pp2/pp3/pp4 29.6 / **35.7** / **42.9** ms.
-  `llama-server` **plain decode (no MTP)** warm r2+r3 mean: **50.16 t/s** (`49.70-50.31`, > 50 t/s without speculation!).
-  CLI MTP (0063, byte-identical MD5 vs 0062): `p1` 55.95 -> **56.57 t/s** (`dur(g)` 3.97 -> **3.45 ms/call**, -13.2 %), `p2` 58.67 -> **59.46 t/s** (+1.36 %).
-  `llama-server` **MTP `n-max 1`** (`srvhash` 3x3 warm r2+r3 mean after 0063): **60.24 t/s** (`58.57-62.47`, **+1.86 %** over 0062, **+9.65 %** over 0060; **first time > 60 t/s average on 2x K40!**);
-  `p_1`-gated `n-max 2` (`KG_MTP_P_NEXT=0.90/0.95`): recovered `p1` 45.55 -> **53.80 t/s** (+18.1 % over `p_min`), `p2` 49.52 -> **55.16 t/s** (still behind `n-max 1` on original MTP head; opt-in ready for Dec-7 head).
+- llama-bench tg128 **47.81** (d0, 0064), 42.85 (d8192, 0048-0050); pp512 ~245-250; pp2/pp3/pp4 29.6 / **35.7** / **41.8** ms (`pp4` **95.63 t/s**).
+  `llama-server` **plain decode (no MTP)** warm r2+r3 mean: **50.78 t/s** (`50.72-50.83`, +1.24 % over 0062).
+  CLI MTP (0064, 100 % byte-identical MD5 vs 0063): `p1` 56.57 -> **57.11 t/s** (+0.95 %), `p2` 59.46 -> **59.88 t/s** (+0.70 %).
+  `llama-server` **MTP `n-max 1`** (`srvhash` 3x3 warm r2+r3 mean after 0064): **60.76 t/s** (`59.24-62.95`, **+0.86 %** over 0063, **+10.59 %** over 0060; peak p3 **62.95 t/s**!).
 - Stock unsloth UD-IQ4_XS for comparison: tg 27.5 (its IQ4_XS gate/up miss our Kepler GEMV paths).
 
 ## Limits (per token, `-sm tensor -ts 50/50`)
@@ -177,10 +176,11 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 24. [ ] **Asymmetric Tensor Split for GDN / dense only (`7/9` GDN heads = 43.75/56.25 %, MoE stays 50/50)**: cuts K40m
        critical path across 30 GDN layers, aligns card arrival at all 80 ARs, and unfreezes `KG_AR_FMT=1` (FP16 AR wire).
 25. [ ] **Additional Kepler microarch, sparsity & format gates**:
-       - **Bit-exact `0x4B000000` int8/int4 -> FP32 dequant**: `u = q ^ 0x80; __uint_as_float(0x4B000000u | u) - 8388736.0f`
-         (and 4-bit `0x4B000000 | n` or `0x43000000 | (v << 19)`): subtracting bias BEFORE FMA avoids `KG_B2F16`'s
-         mantissa loss (0057) with 0 `sum(x)` and replaces 32/clk `I2F` with `PRMT + FADD` (93-186/clk) -> microbench in
-         `bench/q8r.cu` and `bench/moeprod.cu`.
+       - **[x] (0064: DONE, 100 % bit-exact `max_diff=0.00e+00`) Bit-exact `0x4B000000` int8 -> FP32 dequant** in all
+         `q8r` kernels (`u = q ^ 0x80; __uint_as_float(0x4B000000u | u) - 8388736.0f`): replaces 32/clk `I2F` with
+         `PRMT + FADD` (93-186/clk) with 0 mantissa loss, 0 VRAM, 0 KLD; `llama-server` plain `50.16 -> 50.78 t/s`
+         (+1.24 %), MTP `60.24 -> 60.76 t/s` (+0.86 %, p3 `62.95`), `pp4 95.63`, 100 % byte-identical. (4-bit `0x4B000000`
+         for `q4_K`/`q5_K` still open to microbench in `bench/moeprod.cu`.)
        - **Hybrid TMU offload (`tex1Dfetch<float4>` `cudaReadModeNormalizedFloat` + `LDG.128 + ALU`)**: put idle 240 TMUs
          (16/SMX) to work alongside ALU in `bench/q8r.cu` and `bench/moeprod.cu`.
        - **BC4 (`cudaChannelFormatKindSignedBlockCompressed4` / RGTC1) 4-bit experts**: `TLD4` on `cudaTextureType2DLayered`
@@ -232,6 +232,7 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 
 
 ## Done / closed (details in RESULTS.md)
+- 2026-12-18: **0064** bit-exact `0x4B000000` `PRMT+FADD` `int8 -> FP32` dequant (`kg_i8x4_to_f4`) across all `q8r` kernels (`max_diff = 0.00e+00`, 0 VRAM, 0 KLD, 100 % byte-identical): `llama-server` **plain** `50.16 ->` **`50.78 t/s` (+1.24 %)**, **MTP** `60.24 ->` **`60.76 t/s` (+0.86 %, p3 `62.95`)**, `tg128` `47.48 ->` **`47.81`**, `pp4` `93.31 ->` **`95.63 t/s` (+2.49 %)**.
 - 2026-12-17: **0063** repack dense `Q5_K` (`blk.40` MTP head) to `q8r` at first use (`KG_Q5_Q8R=1`, default ON, `STACK:0`, ~27 MB/card) + opt-in `KG_MTP_P_NEXT` (`p_1` gate before launching 2nd draft): draft `dur(g)` `3.97 -> 3.45 ms/call` (`-13.2 %`), byte-identical CLI MTP `p1 56.57` / `p2 59.46`, **`llama-server` MTP warm mean `59.14 -> 60.24 t/s` (+1.86 %, p3 `62.47` — first time > 60 t/s average!)**; `KG_MTP_P_NEXT` lifted `n-max 2` `p1 45.55 -> 53.80` / `p2 49.52 -> 55.16 t/s` (still < `n-max 1` on original head).
 - 2026-12-17: **0062** 2-bit Lloyd-Max bit-plane sketch for TARGET `lm_head` (`KG_TARGET_SKETCH=1`, default ON; +31.8 MB/card sharing draft sign plane, 480 exact `q6_K` rescored cands/card = 960 total, calibrated finite tail, all kernels `STACK:0 LOCAL:0`; KLD `Mean ln(PPL/base) = 0.000263`, `Cor 99.98 %`, `Same top-1 = 100.000 %`; 4/4 CLI greedy + `temp=0.8/penalties` byte-identical MD5): `llama-bench tg128` `44.84 ->` **`47.48 t/s` (+5.89 %)**, `llama-server` **plain** **`50.16 t/s`** (>50 t/s without MTP!), **`llama-server` MTP** `56.82 ->` **`59.14 t/s` (+4.08 %, p3 `61.48`)**.
 - 2026-12-17: **0061** fused F16 MoE router `[2048 x 256]` + late-softmax top-8 (`KG_ROUTER_F16=1`, default ON; 42 MB/card F16 cache, all 4 kernels `NC=1..4` `STACK:0 LOCAL:0`, KLD `Same top-1 = 100.000 %` on `ub=1,2`): `llama-server` MTP warm mean `54.94 ->` **`56.82 t/s` (+3.42 %, p3 `59.07`)**; `llama-bench` `tg128` `43.98 ->` **`44.92` (+2.14 %)**, `pp3` **`81.72` (+2.24 %)**, `pp4` **`93.31` (+8.58 %)**; CLI MTP `p1` `52.47 ->` **`55.77 t/s`**.

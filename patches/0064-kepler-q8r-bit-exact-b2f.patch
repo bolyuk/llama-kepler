@@ -1,0 +1,122 @@
+From 53750afa019f4da56cba29725ccf4aeda81d4e94 Mon Sep 17 00:00:00 2001
+From: Gemini <gemini@bolyuk.org>
+Date: Fri, 18 Dec 2026 09:21:59 +0100
+Subject: [PATCH] cuda (kepler): bit-exact 0x4B000000 PRMT+FADD int8->FP32 in
+ q8r kernels
+
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 56 +++++++++++++++++++------------
+ 1 file changed, 34 insertions(+), 22 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index d8af88a..3a93604 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -1764,6 +1764,16 @@ bool ggml_cuda_kepler_q8r_get_rows(ggml_backend_cuda_context & ctx, const ggml_t
+     return true;
+ }
+ 
++// Bit-exact int8x4 -> 4x FP32 via PRMT + FADD (replaces 32/clk I2F with 93-124/clk PRMT + 128-186/clk FADD on Kepler;
++// u = byte ^ 0x80 = q + 128 in [0..255], 0x4B000000 | u = exact float(2^23 + q + 128), minus 8388736.0f = exact float(q)).
++static __device__ __forceinline__ void kg_i8x4_to_f4(const uint32_t w, float & f0, float & f1, float & f2, float & f3) {
++    const uint32_t u = w ^ 0x80808080u;
++    f0 = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7650u)) - 8388736.0f;
++    f1 = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7651u)) - 8388736.0f;
++    f2 = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7652u)) - 8388736.0f;
++    f3 = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7653u)) - 8388736.0f;
++}
++
+ // one block of 32 weights (two 16-byte words) times 32 floats of x
+ static __device__ __forceinline__ float kg_q8r_dot(const uint4 q0, const uint4 q1, const float4 * xp) {
+     const uint32_t w[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+@@ -1771,10 +1781,12 @@ static __device__ __forceinline__ float kg_q8r_dot(const uint4 q0, const uint4 q
+ #pragma unroll
+     for (int i = 0; i < 8; ++i) {
+         const float4 xv = __ldg(xp + i);
+-        s = fmaf((float) (int8_t) (w[i]      ), xv.x, s);
+-        s = fmaf((float) (int8_t) (w[i] >>  8), xv.y, s);
+-        s = fmaf((float) (int8_t) (w[i] >> 16), xv.z, s);
+-        s = fmaf((float) (int8_t) (w[i] >> 24), xv.w, s);
++        float f0, f1, f2, f3;
++        kg_i8x4_to_f4(w[i], f0, f1, f2, f3);
++        s = fmaf(f0, xv.x, s);
++        s = fmaf(f1, xv.y, s);
++        s = fmaf(f2, xv.z, s);
++        s = fmaf(f3, xv.w, s);
+     }
+     return s;
+ }
+@@ -1784,10 +1796,12 @@ static __device__ __forceinline__ float kg_q8r_dot_reg(const uint4 q0, const uin
+     float s = 0.0f;
+ #pragma unroll
+     for (int i = 0; i < 8; ++i) {
+-        s = fmaf((float) (int8_t) (w[i]      ), xv[i].x, s);
+-        s = fmaf((float) (int8_t) (w[i] >>  8), xv[i].y, s);
+-        s = fmaf((float) (int8_t) (w[i] >> 16), xv[i].z, s);
+-        s = fmaf((float) (int8_t) (w[i] >> 24), xv[i].w, s);
++        float f0, f1, f2, f3;
++        kg_i8x4_to_f4(w[i], f0, f1, f2, f3);
++        s = fmaf(f0, xv[i].x, s);
++        s = fmaf(f1, xv[i].y, s);
++        s = fmaf(f2, xv[i].z, s);
++        s = fmaf(f3, xv[i].w, s);
+     }
+     return s;
+ }
+@@ -1866,8 +1880,8 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r(const kg_a
+                 float s0 = 0.0f, s1 = 0.0f;
+ #pragma unroll
+                 for (int i = 0; i < 8; ++i) {
+-                    const float f0 = (float) (int8_t) (w[i]), f1 = (float) (int8_t) (w[i] >> 8);
+-                    const float f2 = (float) (int8_t) (w[i] >> 16), f3 = (float) (int8_t) (w[i] >> 24);
++                    float f0, f1, f2, f3;
++                    kg_i8x4_to_f4(w[i], f0, f1, f2, f3);
+                     s0 = fmaf(f0, xv[0][i].x, s0); s0 = fmaf(f1, xv[0][i].y, s0); s0 = fmaf(f2, xv[0][i].z, s0); s0 = fmaf(f3, xv[0][i].w, s0);
+                     s1 = fmaf(f0, xv[1][i].x, s1); s1 = fmaf(f1, xv[1][i].y, s1); s1 = fmaf(f2, xv[1][i].z, s1); s1 = fmaf(f3, xv[1][i].w, s1);
+                 }
+@@ -1938,10 +1952,12 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_narrow(con
+             float s = 0.0f;
+ #pragma unroll
+             for (int i = 0; i < 8; ++i) {
+-                s = fmaf((float) (int8_t) (w[i]      ), xv[c][i].x, s);
+-                s = fmaf((float) (int8_t) (w[i] >>  8), xv[c][i].y, s);
+-                s = fmaf((float) (int8_t) (w[i] >> 16), xv[c][i].z, s);
+-                s = fmaf((float) (int8_t) (w[i] >> 24), xv[c][i].w, s);
++                float f0, f1, f2, f3;
++                kg_i8x4_to_f4(w[i], f0, f1, f2, f3);
++                s = fmaf(f0, xv[c][i].x, s);
++                s = fmaf(f1, xv[c][i].y, s);
++                s = fmaf(f2, xv[c][i].z, s);
++                s = fmaf(f3, xv[c][i].w, s);
+             }
+             s *= d;
+ #pragma unroll
+@@ -2098,10 +2114,8 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_narrow_t2(
+         }
+ #pragma unroll
+         for (int i = 0; i < 4; ++i) {
+-            const float f0 = (float) (int8_t) (ws[i]      );
+-            const float f1 = (float) (int8_t) (ws[i] >>  8);
+-            const float f2 = (float) (int8_t) (ws[i] >> 16);
+-            const float f3 = (float) (int8_t) (ws[i] >> 24);
++            float f0, f1, f2, f3;
++            kg_i8x4_to_f4(ws[i], f0, f1, f2, f3);
+ #pragma unroll
+             for (int c = 0; c < NC; ++c) {
+                 s[c] = fmaf(f0, xv[c][i].x, s[c]);
+@@ -2249,10 +2263,8 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2(const k
+                 }
+ #pragma unroll
+                 for (int i = 0; i < 4; ++i) {
+-                    const float f0 = (float) (int8_t) (ws[i]      );
+-                    const float f1 = (float) (int8_t) (ws[i] >>  8);
+-                    const float f2 = (float) (int8_t) (ws[i] >> 16);
+-                    const float f3 = (float) (int8_t) (ws[i] >> 24);
++                    float f0, f1, f2, f3;
++                    kg_i8x4_to_f4(ws[i], f0, f1, f2, f3);
+ #pragma unroll
+                     for (int c = 0; c < NC; ++c) {
+                         s[c] = fmaf(f0, xv[c][i].x, s[c]);
+-- 
+2.34.1
+
