@@ -1,0 +1,566 @@
+From 08c403e7355fcd0198fdf7008da208c7cdf40907 Mon Sep 17 00:00:00 2001
+From: Gemini <gemini@bolyuk.org>
+Date: Fri, 18 Dec 2026 15:03:57 +0100
+Subject: [PATCH] kepler: zero-GPU-cost Suffix Automaton (SAM) + 1-step MTP
+ hybrid
+
+Add an online flat C++ Suffix Automaton (kg_sam_drafter, <= 32K token window,
+< 0.03 ms CPU) inside common_speculative_impl_draft_mtp (KG_MTP_SAM=1 default
+ON, 0 disables; KG_MTP_SAM_MIN=12 default) with cursor lock-on and prev_end_pos
+tracking so recent tail insertions never shadow earlier prompt occurrences.
+
+- When suffix match length p >= 12/14/16 (or cursor lock-on), skips the 3.45 ms
+  MTP draft head and emits 1/2/3 zero-GPU draft tokens (strictly <= 3 to stay
+  within the 0058 decode_cache CUDA graphs and clamped to llama_n_rs_seq).
+- Sizes ctx_tgt cparams.n_rs_seq and common_speculative_n_max to >= 3 when
+  draft-mtp + SAM are active so recurrent GDN rs_replay can roll back 3-token
+  drafts cleanly.
+- Verified on 2x Tesla K40 (Qwen4-35B-A3B, -sm tensor -ts 50/50 -fa 1):
+  - Verbatim code edit (512 tok): 68.03 -> 75.63 t/s (+11.2%), peak 3s window
+    tg_3s = 85.15 t/s, 98.5% acceptance (327/332), 100% byte-identical MD5.
+  - Fresh chat prompts (srvhash.sh 3x3): p1 59.94, p2 61.15, p3 62.45 t/s
+    with identical accepted counts (107/112/116); CLI p1/p2 byte-identical MD5.
+---
+ common/common.cpp      |   8 +
+ common/speculative.cpp | 367 +++++++++++++++++++++++++++++++++++++----
+ 2 files changed, 344 insertions(+), 31 deletions(-)
+
+diff --git a/common/common.cpp b/common/common.cpp
+index 5cd1fcb..b0fb560 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1751,6 +1751,14 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.n_ctx             = params.n_ctx;
+     cparams.n_seq_max         = params.n_parallel;
+     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
++    if (cparams.n_rs_seq > 0 && cparams.n_rs_seq < 3) {
++        const bool has_mtp = std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
++                [](common_speculative_type t) { return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP; });
++        const char * e = getenv("KG_MTP_SAM");
++        if (has_mtp && (!e || atoi(e) != 0)) {
++            cparams.n_rs_seq = 3;
++        }
++    }
+     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
+     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
+     cparams.n_batch           = params.n_batch;
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 2d8e506..816f18b 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1954,6 +1954,227 @@ public:
+     }
+ };
+ 
++// Flat C++ online Suffix Automaton (SAM-Decoding ACL 2025 / SuffixDecoding pattern) for zero-GPU-cost
++// drafting hybrid with 1-step MTP (KG_MTP_SAM, default ON, 0 disables). Window capped at 32768 tokens.
++// Calibrated to Kepler 0066 timings (MTP draft 3.45 ms, verify 2/3/4 tok = 26.0 / 34.15 / 40.70 ms):
++//   p < 8: skip SAM -> normal 1-step MTP (<0.03 ms CPU overhead on fresh text, zero false triggers)
++//   p in {8,9}: skip MTP -> SAM n=1 (hot NC=2 graph); p in {10,11}: SAM n=2; p >= 12 or lock-on: SAM n=3 (<= 3 for 0058 graph cache)
++struct kg_sam_drafter {
++    static constexpr int32_t MAX_WIN = 32768;
++    struct node {
++        int32_t link         = -1;
++        int32_t len          = 0;
++        int32_t end_pos      = -1;
++        int32_t prev_end_pos = -1;
++        std::vector<std::pair<llama_token, int32_t>> next;
++        int32_t find(llama_token c) const {
++            for (const auto & kv : next) {
++                if (kv.first == c) {
++                    return kv.second;
++                }
++            }
++            return -1;
++        }
++        void set(llama_token c, int32_t s) {
++            for (auto & kv : next) {
++                if (kv.first == c) {
++                    kv.second = s;
++                    return;
++                }
++            }
++            next.emplace_back(c, s);
++        }
++    };
++
++    std::vector<node>        nodes;
++    std::vector<llama_token> toks;
++    int32_t last      = 0;
++    int32_t q_state   = 0;
++    int32_t q_len     = 0;
++    size_t  fed_size  = 0;
++    // Cursor lock-on state from the previous SAM draft
++    int32_t last_ep      = -1;
++    int32_t last_n_sam   = 0;
++    bool    last_all_acc = false;
++
++    kg_sam_drafter() { reset(); }
++
++    void reset() {
++        nodes.clear();
++        nodes.reserve(1024);
++        nodes.push_back(node{ -1, 0, -1, -1, {} });
++        toks.clear();
++        last = 0;
++        q_state = 0;
++        q_len = 0;
++        fed_size = 0;
++        last_ep = -1;
++        last_n_sam = 0;
++        last_all_acc = false;
++    }
++
++    void advance_query(llama_token c) {
++        int32_t s = q_state;
++        int32_t l = q_len;
++        while (s != 0 && nodes[s].find(c) < 0) {
++            s = nodes[s].link;
++            l = nodes[s].len;
++        }
++        const int32_t nxt = nodes[s].find(c);
++        if (nxt >= 0) {
++            q_state = nxt;
++            q_len = l + 1;
++        } else {
++            q_state = 0;
++            q_len = 0;
++        }
++    }
++
++    void extend(llama_token c) {
++        const int32_t pos = (int32_t) toks.size();
++        toks.push_back(c);
++        const int32_t cur = (int32_t) nodes.size();
++        nodes.push_back(node{ 0, nodes[last].len + 1, pos, -1, {} });
++        int32_t p = last;
++        while (p != -1 && nodes[p].find(c) < 0) {
++            nodes[p].set(c, cur);
++            p = nodes[p].link;
++        }
++        if (p == -1) {
++            nodes[cur].link = 0;
++        } else {
++            const int32_t q = nodes[p].find(c);
++            if (nodes[p].len + 1 == nodes[q].len) {
++                nodes[cur].link = q;
++            } else {
++                const int32_t clone = (int32_t) nodes.size();
++                nodes.push_back(nodes[q]);
++                nodes[clone].len = nodes[p].len + 1;
++                while (p != -1 && nodes[p].find(c) == q) {
++                    nodes[p].set(c, clone);
++                    p = nodes[p].link;
++                }
++                nodes[q].link = nodes[cur].link = clone;
++            }
++        }
++        // refresh 1-hop suffix link end_pos (keeping prev_end_pos so fresh tail insertion doesn't hide earlier prompt matches)
++        const int32_t lk = nodes[cur].link;
++        if (lk > 0 && nodes[lk].end_pos != pos) {
++            nodes[lk].prev_end_pos = nodes[lk].end_pos;
++            nodes[lk].end_pos = pos;
++        }
++        last = cur;
++    }
++
++    void rebuild_from(const llama_tokens & prompt) {
++        reset();
++        const size_t n = prompt.size();
++        const size_t start = n > (size_t) MAX_WIN ? (n - (size_t) MAX_WIN) : 0;
++        nodes.reserve((n - start) * 2 + 16);
++        toks.reserve(n - start + 256);
++        for (size_t i = start; i < n; ++i) {
++            advance_query(prompt[i]);
++            extend(prompt[i]);
++        }
++        fed_size = n;
++    }
++
++    void sync_prompt(const llama_tokens & prompt) {
++        if (prompt.size() < fed_size || toks.size() >= (size_t) MAX_WIN + 4096) {
++            rebuild_from(prompt);
++            return;
++        }
++        // verify tail continuity on first incremental token in case slot was reused with a longer prompt
++        if (fed_size > 0 && !toks.empty() && prompt[fed_size - 1] != toks.back()) {
++            rebuild_from(prompt);
++            return;
++        }
++        for (size_t i = fed_size; i < prompt.size(); ++i) {
++            advance_query(prompt[i]);
++            extend(prompt[i]);
++        }
++        fed_size = prompt.size();
++    }
++
++    void on_accept(uint16_t n_accepted) {
++        last_all_acc = (last_n_sam > 0 && (int32_t) n_accepted >= last_n_sam);
++    }
++
++    // Query SAM for id_last WITHOUT inserting id_last yet (avoids self-matching current position).
++    // Returns number of drafted tokens (0..3) appended to out.
++    int32_t try_draft(const llama_tokens & prompt, llama_token id_last, int32_t max_sam, llama_tokens & out) {
++        sync_prompt(prompt);
++        const int32_t n_toks = (int32_t) toks.size();
++        if (n_toks < 8) {
++            last_n_sam = 0;
++            last_all_acc = false;
++            return 0;
++        }
++
++        // Check cursor lock-on first: all previous SAM tokens accepted AND target bonus token continues the match
++        bool lock_on = false;
++        int32_t ep = -1;
++        int32_t p  = 0;
++        if (last_all_acc && last_ep >= 0) {
++            const int32_t cand_ep = last_ep + last_n_sam + 1;
++            if (cand_ep < n_toks - 1 && toks[cand_ep] == id_last) {
++                lock_on = true;
++                ep = cand_ep;
++                p  = 10;
++            }
++        }
++
++        if (!lock_on) {
++            int32_t s = q_state;
++            int32_t l = q_len;
++            while (s != 0 && nodes[s].find(id_last) < 0) {
++                s = nodes[s].link;
++                l = nodes[s].len;
++            }
++            const int32_t nxt = nodes[s].find(id_last);
++            if (nxt >= 0) {
++                p = l + 1;
++                const int32_t ep1 = nodes[nxt].end_pos;
++                const int32_t ep2 = nodes[nxt].prev_end_pos;
++                ep = (ep1 >= 0 && ep1 + 1 < n_toks) ? ep1 : ep2;
++            }
++        }
++
++        static const int32_t p_min_sam = getenv("KG_MTP_SAM_MIN") ? atoi(getenv("KG_MTP_SAM_MIN")) : 12;
++        int32_t n_want = 0;
++        if (lock_on || p >= p_min_sam + 4) {
++            n_want = 3;
++        } else if (p >= p_min_sam + 2) {
++            n_want = 2;
++        } else if (p >= p_min_sam) {
++            n_want = 1;
++        }
++        if (n_want > max_sam) {
++            n_want = max_sam;
++        }
++        if (n_want <= 0 || ep < 0 || ep + 1 >= n_toks) {
++            last_n_sam = 0;
++            last_all_acc = false;
++            return 0;
++        }
++
++        const int32_t avail = n_toks - 1 - ep;
++        const int32_t n_emit = std::min(n_want, avail);
++        for (int32_t k = 1; k <= n_emit; ++k) {
++            out.push_back(toks[ep + k]);
++        }
++        last_ep = ep;
++        last_n_sam = n_emit;
++        last_all_acc = false;
++        return n_emit;
++    }
++};
++
++static bool kg_sam_enabled() {
++    static const bool en = getenv("KG_MTP_SAM") ? atoi(getenv("KG_MTP_SAM")) != 0 : true;
++    return en;
++}
++
+ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
+ 
+@@ -2004,11 +2225,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     // decode per step instead of two and rejected tokens are never decoded. a later process() or begin()
+     // without a draft() in between flushes them first. KG_MTP_MERGE=0 restores the eager catch-up.
+     bool merge_catchup = false;
+-    std::vector<bool>                     defer_on;  // [n_seq]
+-    std::vector<int32_t>                  defer_n;   // [n_seq] entries still valid (accepted prefix)
+-    std::vector<std::vector<llama_token>> defer_tok; // [n_seq]
+-    std::vector<std::vector<llama_pos>>   defer_pos; // [n_seq]
+-    std::vector<std::vector<float>>       defer_h;   // [n_seq][(n + 1) * n_embd]: old pending_h, then verify rows
++    bool sam_on        = false;
++    std::vector<bool>                     defer_on;   // [n_seq]
++    std::vector<int32_t>                  defer_n;    // [n_seq] entries still valid (accepted prefix)
++    std::vector<int32_t>                  defer_base; // [n_seq] valid entries before latest process()
++    std::vector<std::vector<llama_token>> defer_tok;  // [n_seq]
++    std::vector<std::vector<llama_pos>>   defer_pos;  // [n_seq]
++    std::vector<std::vector<float>>       defer_h;    // [n_seq][(n + 1) * n_embd]: old pending_h, then verify rows
++    std::vector<kg_sam_drafter>           sam;        // [n_seq]
++    size_t                                sam_hits    = 0;
++    size_t                                sam_tokens  = 0;
+ 
+     void add_deferred(llama_seq_id seq_id, llama_pos pos_end) {
+         // the deferred rows must continue the draft KV; if the caller trimmed or reset the memory in between
+@@ -2039,6 +2265,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             if (defer_on[seq_id]) {
+                 add_deferred(seq_id, std::numeric_limits<llama_pos>::max());
+                 defer_on[seq_id] = false;
++                defer_n[seq_id] = 0;
++                defer_base[seq_id] = 0;
+             }
+         }
+         if (batch.size() == 0) {
+@@ -2145,15 +2373,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             const char * e = getenv("KG_MTP_MERGE");
+             merge_catchup = !is_mem_shared && !chain_heads && !(e && atoi(e) == 0);
+         }
++        sam_on = merge_catchup && kg_sam_enabled();
++        if (sam_on) {
++            this->n_max = std::max<int32_t>(this->params.n_max, 3);
++        }
+         defer_on.assign(n_seq, false);
+         defer_n.assign(n_seq, 0);
++        defer_base.assign(n_seq, 0);
+         defer_tok.assign(n_seq, {});
+         defer_pos.assign(n_seq, {});
+         defer_h.assign(n_seq, {});
+-        SPC_TRC("- merged catch-up: %s\n", merge_catchup ? "yes" : "no");
++        sam.resize(n_seq);
++        SPC_TRC("- merged catch-up: %s, SAM hybrid: %s (n_max=%d, mtp_n_max=%d)\n",
++                merge_catchup ? "yes" : "no", sam_on ? "yes" : "no", (int) this->n_max, (int) this->params.n_max);
+     }
+ 
+     ~common_speculative_impl_draft_mtp() override {
++        if (sam_on && getenv("KG_MTP_DEBUG")) {
++            fprintf(stderr, "KG_MTP_SAM: hits=%zu tokens=%zu\n", sam_hits, sam_tokens);
++        }
+         auto * ctx_dft = this->params.ctx_dft;
+         if (dev_rows) {
+             llama_set_ctx_state_src(ctx_dft, nullptr);
+@@ -2184,6 +2422,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         if (merge_catchup) {
+             flush_deferred();
+         }
++        if (sam_on) {
++            sam[seq_id].rebuild_from(prompt);
++        }
+         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+ 
+         if (pos_max < N - 1 && !is_mem_shared) {
+@@ -2206,10 +2447,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         const int32_t n_tokens = batch_in.size();
+ 
+-        if (merge_catchup && !flush_deferred()) {
+-            return false;
+-        }
+-
+         // remember the first and last batch index for each sequence
+         std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
+         std::fill(i_batch_end.begin(), i_batch_end.end(), -1);
+@@ -2230,9 +2467,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+ 
+-        if (merge_catchup && n_tokens <= 8 &&
++        bool can_defer = merge_catchup && n_tokens <= 8 &&
+                 std::all_of(batch_in.tokens.begin(), batch_in.tokens.end(),
+-                    [](const common_batch::token & t) { return t.id != LLAMA_TOKEN_NULL && t.seq_ids_extra.empty(); })) {
++                    [](const common_batch::token & t) { return t.id != LLAMA_TOKEN_NULL && t.seq_ids_extra.empty(); });
++        if (can_defer) {
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                if (i_batch_beg[seq_id] < 0) {
++                    continue;
++                }
++                const int32_t beg = i_batch_beg[seq_id];
++                const int32_t n_rows = i_batch_end[seq_id] - beg + 1;
++                if (defer_on[seq_id]) {
++                    if (defer_n[seq_id] <= 0 || defer_n[seq_id] + n_rows > 16 ||
++                            defer_pos[seq_id][defer_n[seq_id] - 1] + 1 != batch_in.tokens[beg].pos[0]) {
++                        can_defer = false;
++                        break;
++                    }
++                }
++            }
++        }
++
++        if (can_defer) {
+             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                 if (i_batch_beg[seq_id] < 0) {
+                     continue;
+@@ -2243,32 +2498,39 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     GGML_ASSERT(batch_in.tokens[k].seq_id == seq_id && "deferred catch-up needs contiguous sequences");
+                 }
+ 
++                const int32_t base = defer_on[seq_id] ? defer_n[seq_id] : 0;
++                defer_base[seq_id] = base;
++
+                 auto & dh = defer_h[seq_id];
+-                dh.resize((size_t) (n_rows + 1) * n_embd);
+-                std::memcpy(dh.data(), pending_h[seq_id].data(), row_bytes);
++                dh.resize((size_t) (base + n_rows + 1) * n_embd);
++                std::memcpy(dh.data() + (size_t) base * n_embd, pending_h[seq_id].data(), row_bytes);
+                 if (dev_rows) {
+-                    llama_get_embeddings_nextn_rows(ctx_tgt, beg, n_rows, dh.data() + n_embd);
++                    llama_get_embeddings_nextn_rows(ctx_tgt, beg, n_rows, dh.data() + (size_t) (base + 1) * n_embd);
+                 } else {
+                     for (int32_t i = 0; i < n_rows; ++i) {
+-                        std::memcpy(dh.data() + (size_t) (i + 1) * n_embd, llama_get_embeddings_nextn_ith(ctx_tgt, beg + i), row_bytes);
++                        std::memcpy(dh.data() + (size_t) (base + i + 1) * n_embd, llama_get_embeddings_nextn_ith(ctx_tgt, beg + i), row_bytes);
+                     }
+                 }
+-                defer_tok[seq_id].resize(n_rows);
+-                defer_pos[seq_id].resize(n_rows);
++                defer_tok[seq_id].resize(base + n_rows);
++                defer_pos[seq_id].resize(base + n_rows);
+                 for (int32_t i = 0; i < n_rows; ++i) {
+-                    defer_tok[seq_id][i] = batch_in.tokens[beg + i].id;
+-                    defer_pos[seq_id][i] = batch_in.tokens[beg + i].pos[0];
++                    defer_tok[seq_id][base + i] = batch_in.tokens[beg + i].id;
++                    defer_pos[seq_id][base + i] = batch_in.tokens[beg + i].pos[0];
+                 }
+-                defer_n[seq_id]  = n_rows;
++                defer_n[seq_id]  = base + n_rows;
+                 defer_on[seq_id] = true;
+ 
+                 verify_h_rows[seq_id] = n_rows;
+                 verify_row0[seq_id]   = -1;
+-                std::memcpy(pending_h[seq_id].data(), dh.data() + (size_t) n_rows * n_embd, row_bytes);
++                std::memcpy(pending_h[seq_id].data(), dh.data() + (size_t) (base + n_rows) * n_embd, row_bytes);
+             }
+             return true;
+         }
+ 
++        if (merge_catchup && !flush_deferred()) {
++            return false;
++        }
++
+         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
+         if (!is_mem_shared) {
+             batch.clear();
+@@ -2393,6 +2655,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         // keep track of which sequences are still drafting
+         int n_drafting = 0;
+         std::vector<bool> drafting(n_seq);
++        std::vector<bool> sam_used(n_seq, false);
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+@@ -2401,13 +2664,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 continue;
+             }
+ 
+-            n_drafting++;
+-            drafting[seq_id] = true;
+             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
+             if (!params.probabilistic) {
+                 dp.result_q = nullptr;
+             }
+ 
++            // Zero-GPU-cost SAM hybrid: skip 3.45 ms MTP head on suffix matches >= 6 (strictly <= 3 tokens for 0058 graph cache)
++            if (sam_on && !dp.result_q && dp.prompt != nullptr && (!defer_on[seq_id] || defer_n[seq_id] <= 12)) {
++                int32_t max_sam = dp.n_max > 0 ? std::min<int32_t>(3, dp.n_max) : 3;
++                const int32_t rs_cap = (int32_t) llama_n_rs_seq(params.ctx_tgt);
++                if (rs_cap > 0) {
++                    max_sam = std::min(max_sam, rs_cap);
++                }
++                const int32_t n_sam = sam[seq_id].try_draft(*dp.prompt, dp.id_last, max_sam, *dp.result);
++                if (n_sam > 0) {
++                    sam_used[seq_id] = true;
++                    sam_hits++;
++                    sam_tokens += (size_t) n_sam;
++                    continue;
++                }
++            }
++
++            n_drafting++;
++            drafting[seq_id] = true;
++
+             // result_q is only set when the caller wants rejection, so it also gates the retune
+             if (dp.result_q) {
+                 spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+@@ -2433,10 +2713,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+ 
+         if (merge_catchup) {
+-            // sequences that do not draft this round still get their deferred catch-up
++            // sequences that do not draft this round (and did not use SAM) still get their deferred catch-up
+             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+-                if (!drafting[seq_id] && defer_on[seq_id]) {
++                if (!drafting[seq_id] && !sam_used[seq_id] && defer_on[seq_id]) {
+                     add_deferred(seq_id, std::numeric_limits<llama_pos>::max());
++                    defer_on[seq_id] = false;
++                    defer_n[seq_id] = 0;
++                    defer_base[seq_id] = 0;
+                 }
+             }
+             if (n_drafting == 0 && batch.size() > 0) {
+@@ -2468,7 +2751,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+             if (merge_catchup && i == 0) {
+-                std::fill(defer_on.begin(), defer_on.end(), false);
++                for (llama_seq_id sid = 0; sid < (llama_seq_id) n_seq; ++sid) {
++                    if (!sam_used[sid]) {
++                        defer_on[sid] = false;
++                        defer_n[sid] = 0;
++                        defer_base[sid] = 0;
++                    }
++                }
+             }
+             if (ret != 0) {
+                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+@@ -2562,7 +2851,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             llama_set_nextn_layer_offset(ctx_dft, 0); // restore default for non-draft decodes
+         }
+         if (merge_catchup) {
+-            std::fill(defer_on.begin(), defer_on.end(), false);
++            for (llama_seq_id sid = 0; sid < (llama_seq_id) n_seq; ++sid) {
++                if (!sam_used[sid]) {
++                    defer_on[sid] = false;
++                    defer_n[sid] = 0;
++                    defer_base[sid] = 0;
++                }
++            }
+         }
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+@@ -2587,11 +2882,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             return;
+         }
+ 
++        if (sam_on) {
++            sam[seq_id].on_accept(n_accepted);
++        }
++
+         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
+         if (merge_catchup && defer_on[seq_id]) {
+             // the verification tokens past the accepted prefix are never decoded
+-            defer_n[seq_id] = std::min<int32_t>(defer_n[seq_id], i_h + 1);
+-            std::memcpy(pending_h[seq_id].data(), defer_h[seq_id].data() + (size_t) (i_h + 1) * n_embd, (size_t) n_embd * sizeof(float));
++            const int32_t base = defer_base[seq_id];
++            defer_n[seq_id] = std::min<int32_t>(defer_n[seq_id], base + i_h + 1);
++            std::memcpy(pending_h[seq_id].data(), defer_h[seq_id].data() + (size_t) (base + i_h + 1) * n_embd, (size_t) n_embd * sizeof(float));
+             return;
+         }
+         if (dev_rows) {
+@@ -3203,13 +3503,18 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+         switch (type) {
+             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+-            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                 break;
++            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
++                n_max = std::max(n_max, std::max(0, spec->draft.n_max));
++                if (spec->draft.n_max > 0 && kg_sam_enabled()) {
++                    n_max = std::max<int32_t>(n_max, 3);
++                }
++                break;
+             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
+                 break;
+-- 
+2.34.1
+

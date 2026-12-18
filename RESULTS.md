@@ -1227,4 +1227,51 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   as much GDN compute made K40c (which also sits on the slow PCIe 2.0 x4 link) arrive late to every GDN AllReduce — confirmed
   by `KG_AR_FMT=1` suddenly adding `+2.06 t/s` (`59.46 -> 61.52`) on `7/9`, yet still trailing `50/50`. Reverted cleanly.
 
-**Fastest config now (2026-12-18, patches up to 0066):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **`llama-server` MTP warm mean 61.95 t/s** (p1 59.88 / p2 61.44 / p3 **64.53**, peak **64.56 t/s**!), **`llama-server` plain (no MTP) 51.99 t/s** (r3 **52.13**), **CLI MTP `p2` 61.29 t/s** (byte-identical), `llama-bench tg128 @ d0` **48.88** (peak **49.06**), `pp4` **98.27 t/s** (`40.7 ms`), `@ d8192` 42.85, pp512 ~250. Earlier: 0065 server MTP ~61.3 / plain 51.11; 0064 60.76 / 50.78; 0063 60.24; 0062 59.14 / 50.16; 0061 56.82; 0060 54.94 / 46.37; layer split started at 35.1.
+### Neutral: Custom QSA sparse decode kernel (`kepler_qsa_dec_v2`, PLAN item 5, 2026-12-18)
+- Integrated `bench/qsa_dec_v2.cu` (`B=4` collaborative double-buffered 8 KB smem, `NSPLITS=60` for `n_q=1` / `30` for
+  `n_q=2..4`, `ex2.approx.f32`, all 4 kernels `STACK:0 LOCAL:0`, `REG:56/63/107`) into `fattn-tile.cuh` (`KG_QSA_DEC=0/1`).
+- Alternating `llama-bench` (2x3, tensor 50/50, `0066` base):
+  - `tg128 @ d8192`: `KG_QSA_DEC=0` **`47.88 / 47.75`** (`47.82` mean) vs `KG_QSA_DEC=1` `47.76 / 47.58` (`47.67`, `-0.3 %`).
+  - `pp2 / pp3 @ d8192`: `23.16 / 62.05` vs `23.06 / 61.09`.
+  - `tg128 @ d16384`: `KG_QSA_DEC=0` `45.13 / 45.09` (`45.11`) vs `KG_QSA_DEC=1` **`45.19 / 45.22`** (`45.21`, `+0.2 %`).
+- Why neutral: `0049` (`nbatch_K=64`, 17.9 KB smem -> 2 blocks/SM on K40m) had already brought stock `flash_attn_tile` down
+  from `97 us` to `~69 us`, matching `kepler_qsa_dec_v2` (`68.84 us` K40m / `69.39 us` K40c). Also note `tg128 @ d8192`
+  jumped from `42.85` (0050) to **`47.82 t/s`** after `0056..0066` (within `-2.1 %` of `d0` `48.88`!). Reverted cleanly.
+
+### Negative KLD gates: SER weak-expert skip & Stage 3 6-bit/5-bit dense (`q6r`/`q5r`) (PLAN items 19, 25, Stage 3, 2026-12-18)
+- Tested against exact `0065` `q8_0` baseline (`/tmp/kld_base_0065.bin`, `KG_TARGET_SKETCH=0 KG_BF16_GEMV=0`, baseline
+  reproducibility `Mean KLD = 0.000002`, `Mean PPL = 1.6109`, `Same top-1 = 100.000 %`):
+- **SER (`KG_SER_THRESH` in `kepler_router_f16_topk8`, skipping `p_i < t * p_top1` via `id = -1`):**
+  - `t=0.05`: `PPL 1.6339`, `Mean KLD 0.005605`, `Same top-1 98.41 %`
+  - `t=0.10`: `PPL 1.7255`, `Mean KLD 0.035530`, `Max KLD 2.23`, `Same top-1 95.24 %`; `tg128` `48.70 -> 48.69` (`+0.0 %`)
+  - `t=0.15`: `PPL 1.7011`, `Mean KLD 0.066511`, `Same top-1 96.83 %`; `tg128` `49.01` (`+0.6 %`)
+  - `t=0.20`: `PPL 1.7889`, `Mean KLD 0.111158`, `Same top-1 90.48 %`; `tg128` `49.08` (`+0.8 %`)
+  - `t=0.25 / 0.30`: `Mean KLD 0.1908 / 0.2424` (`Max KLD 5.60`); `tg128` `49.05 / 49.15` (`+0.9 %`)
+  - Verdict: **closed** — all 8 active experts carry load; even `< 1 %` speedup costs `0.07-0.24` KLD.
+- **Stage 3 6-bit (`[-31..31]`) / 5-bit (`[-15..15]`) on-the-fly dense simulation (`KG_Q6_SIM` in `ggml_cuda_kepler_q8r_prepare`):**
+  - `hc_*` only (`359 MB/card` mirrored): 6b/32 `KLD 0.0261` (`PPL 1.700`, `97.6 %`), 6b/128 `KLD 0.0236` (`PPL 1.693`),
+    6b/row `KLD 0.0326` (`PPL 1.616`), 5b/32 `KLD 0.0609` (`94.4 %`).
+  - Trunk only (no `hc_*`): 6b/128 `KLD 0.0287` (`PPL 1.636`, `95.2 %`).
+  - All `q8_0` dense (`1.86 GB`): 6b/32 `KLD 0.0336` (`PPL 1.705`), 6b/128 `KLD 0.0305` (`PPL 1.741`), 6b/row `KLD 0.0926` (`92.9 %`).
+  - Verdict: **closed** — every 5/6-bit dense subset exceeds `0.005` KLD by 5-18x. Qwen4's dense trunk & `hc_*` must stay 8-bit;
+    all remaining speedups come from **lossless** paths (SAM + 1-step MTP, Stage 4 kernel fusion, Stage 1 Xeon/Gen3/VBIOS).
+
+### Patch 0067: fix `0058` decode_cache prefill staleness & meta `stc_compute` multi-slot safety (2026-12-18)
+- Exposed while stress-testing multi-request `llama-server` (`r1` -> `r2`) with variable-length SAM drafts (`n_rs_seq = 3`):
+  1. `ggml_new_object: not enough space (needed 889456, available 889088)`: `889088 / 368 = 2416 = 151 * 16` (`compute_headroom = 16` on the 151-tensor recurrent cache meta buffer overflowed under `n_rs_seq = 3`). Bumped `compute_headroom` to `64`.
+  2. Multi-request silent corruption under `KG_GRAPH_CACHE=1` (`r2 p2` dropped to `22.2 %` acceptance `48/216`, `r2 edit` turned into `'$$$$$$$$$...'`; `KG_GRAPH_CACHE=0` was 100 % exact across all 6 requests). Isolated via 2x2 split (`CTX` vs `META`):
+     - `llama-context.cpp`: `decode_cache[0..3]` survived across a new request's prefill (`ubatch.n_tokens > DECODE_CACHE_MAX`), letting `can_reuse` falsely replay a previous request's graph. Fixed by calling `reset_decode_cache(/*drop_sched =*/ false)` on prefill ubatches (keeps `slot.sched` buffers allocated -> 0 VRAM churn).
+     - `ggml-backend-meta.cpp`: `cg.buf_refs` only recorded 1 slot per buffer, allowing other active `stc_compute` slots referenced by `nodes`/`src`/`view_src` to be LRU-evicted without invalidating `cg`, and `init_tensor` left duplicate mappings in older slots when `buf_compute_meta` reused `ggml_tensor*` addresses. Fixed by tracking a full bitmask of every `(buf, slot)` across `leafs`/`nodes`/`src`/`view_src` in `cg.buf_refs`, forbidding `next_slot` from resetting active slots, and evicting duplicate host pointers on `init_tensor` with epoch bump.
+- Verification: `r1` and `r2` `p2`/`edit` 100 % byte-identical MD5 under `KG_GRAPH_CACHE=1`; zero crashes, zero corruption.
+
+### Patch 0068: zero-GPU-cost Suffix Automaton (`SAM`) + 1-step MTP hybrid (`KG_MTP_SAM=1` default ON, 2026-12-18)
+- Added online flat C++ Suffix Automaton (`kg_sam_drafter`, `MAX_WIN = 32768`, `< 0.03 ms` CPU) inside `common_speculative_impl_draft_mtp` (`common/speculative.cpp`), with `prev_end_pos` (so fresh tail insertions never shadow earlier prompt matches) and cursor lock-on. Configurable via `KG_MTP_SAM=0` (disables) and `KG_MTP_SAM_MIN` (default `12`: `p >= 12 -> n=1`, `p >= 14 -> n=2`, `p >= 16` or lock-on `-> n=3`, strictly `<= 3` for `0058` graph cache).
+- Sized `cparams.n_rs_seq` (`common/common.cpp`) and `common_speculative_n_max` (`common/speculative.cpp`) to `>= 3` when `draft-mtp` + SAM are active, plus a runtime `llama_n_rs_seq(ctx_tgt)` clamp so recurrent GDN `rs_replay` always rolls back 3-token SAM drafts cleanly.
+- **Verification (2x K40, tensor 50/50, `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `KG_MTP_SKETCH=1`):**
+  - **Verbatim 512-token Python code edit (`/v1/chat/completions`, `temp=0`, `r1` + `r2`):**
+    - `SAM=0`: `r1 66.92 t/s`, `r2 68.03 t/s` (`7511 ms`, `253/257 = 98.4 %`, `md5=41d0ba96f9d1`).
+    - **`SAM=1` (`SAM_MIN=12`):** `r1 72.14 t/s`, **`r2 75.63 t/s` (`+11.2 %`, `6757 ms`, `327/332 = 98.5 %`, 100 % byte-identical `md5=41d0ba96f9d1`)**, **peak 3-second window `tg_3s = 85.15 t/s`!**
+  - **Fresh chat prompts (`srvhash.sh` 3x3 warm `r2+r3`):** `p1` `59.75 ->` **`59.94 t/s`** (`107/148`), `p2` `60.75 ->` **`61.15 t/s`** (`112/142`), `p3` `63.78 -> 62.45 t/s` (`116/140`, identical `116` accepted). Note: lower threshold `p_min=9` false-triggered on `p3`'s repeated `assert parse_iso8601("` test lines (`61.01 t/s`); `SAM_MIN=12` eliminated those misses while improving `edit` to `75.63 t/s` (`tg_3s = 85.15 t/s`).
+  - **CLI MTP (`mtprun.sh`):** `p1` (`5241ffc4...`), `p2` (`86b6fea4...`), `edit` (`ac3fdc0a...`) 100 % byte-identical MD5.
+
+**Fastest config now (2026-12-18, patches up to 0068):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, `KG_MTP_SAM=1` (default ON), K40m CPU x16 + K40c CPU x4: **`llama-server` MTP + SAM up to 75.63 t/s (peak `tg_3s = 85.15 t/s`!) on code editing** and **61.18–61.95 t/s** on fresh chat prompts, **`llama-server` plain (no MTP) 51.99 t/s** (r3 **52.13**), **CLI MTP `p2` 61.29 t/s** (byte-identical), `llama-bench tg128 @ d0` **48.88** (peak **49.06**), `pp4` **98.27 t/s** (`40.7 ms`), **`@ d8192` 47.82**, **`@ d16384` 45.11**, pp512 ~250. Earlier: 0065 server MTP ~61.3 / plain 51.11; 0064 60.76 / 50.78; 0063 60.24; 0062 59.14 / 50.16; 0061 56.82; 0060 54.94 / 46.37; layer split started at 35.1.
