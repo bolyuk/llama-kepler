@@ -1,0 +1,580 @@
+From 289ee59428f38b954259ec8d90340a16f33c2024 Mon Sep 17 00:00:00 2001
+From: Gemini <gemini@bolyuk.org>
+Date: Fri, 18 Dec 2026 18:21:36 +0100
+Subject: [PATCH] kepler: fuse sibling K=2048 q8r/q5_q8r GEMVs sharing x
+ (q8r_multi, -52 launches/step)
+
+---
+ ggml/src/ggml-cuda/fusion.cu       | 144 +++++++++++
+ ggml/src/ggml-cuda/kepler-gemv.cu  | 374 +++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/kepler-gemv.cuh |   3 +
+ 3 files changed, 521 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index c6afe00..1acd132 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2915,6 +2915,100 @@ static int ggml_cuda_try_fuse_qsa_kpool(ggml_backend_cuda_context * cuda_ctx, gg
+     return i_set1 - i;
+ }
+ 
++
++// Kepler Stage 4: fuse 2 or 3 adjacent K=2048 q8r/q5_q8r MUL_MATs sharing the same src1 (x)
++// (GDN wqkv_z + beta_alpha, QSA Q + K + V). KG_Q8R_MULTI=0 disables; KG_Q8R_MULTI_DEBUG=1 logs hits.
++static int ggml_cuda_try_fuse_kepler_q8r_multi(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    static const bool enabled = [] {
++        const char * e = getenv("KG_Q8R_MULTI");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    if (!enabled || !cuda_ctx->stream_context().concurrent_events.empty()) {
++        return 0;
++    }
++    ggml_tensor * mm0 = cgraph->nodes[i];
++    if (mm0->op != GGML_OP_MUL_MAT || mm0->src[0] == nullptr || mm0->src[1] == nullptr) {
++        return 0;
++    }
++    if ((mm0->src[0]->type != GGML_TYPE_Q8_0 && mm0->src[0]->type != GGML_TYPE_Q5_K) ||
++        mm0->src[0]->ne[0] != 2048 || mm0->src[0]->ne[1] < 1024 ||
++        mm0->src[1]->ne[1] < 1 || mm0->src[1]->ne[1] > 4) {
++        return 0;
++    }
++
++    ggml_tensor * mms[3] = { mm0, nullptr, nullptr };
++    int idxs[3] = { i, -1, -1 };
++    int n_mats = 1;
++    int j = i + 1;
++    while (n_mats < 3 && j < cgraph->n_nodes) {
++        if (ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
++            ++j;
++            continue;
++        }
++        ggml_tensor * cand = cgraph->nodes[j];
++        if (cand->op != GGML_OP_MUL_MAT || cand->src[0] == nullptr || cand->src[1] == nullptr) {
++            break;
++        }
++        if ((cand->src[0]->type != GGML_TYPE_Q8_0 && cand->src[0]->type != GGML_TYPE_Q5_K) ||
++            cand->src[0]->ne[0] != 2048 || cand->src[0]->ne[1] > 512 ||
++            cand->src[1]->data != mm0->src[1]->data ||
++            !ggml_are_same_shape(cand->src[1], mm0->src[1]) ||
++            !ggml_are_same_stride(cand->src[1], mm0->src[1]) ||
++            ggml_get_src_scale(cand, 0) != nullptr) {
++            break;
++        }
++        if (ggml_cuda_tensors_overlap(cand, mm0->src[1])) {
++            break;
++        }
++        bool ov = false;
++        for (int k = 0; k < n_mats; ++k) {
++            if (ggml_cuda_tensors_overlap(cand, mms[k])) {
++                ov = true;
++                break;
++            }
++        }
++        if (ov) {
++            break;
++        }
++        mms[n_mats]  = cand;
++        idxs[n_mats] = j;
++        ++n_mats;
++        ++j;
++    }
++
++    if (n_mats < 2) {
++        return 0;
++    }
++    if (ggml_cuda_tensors_overlap(mm0, mm0->src[1])) {
++        return 0;
++    }
++    int after = idxs[n_mats - 1] + 1;
++    while (after < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[after])) {
++        ++after;
++    }
++    if (after < cgraph->n_nodes && (cgraph->nodes[after]->op == GGML_OP_GLU || cgraph->nodes[after]->op == GGML_OP_DSV4_HC_PRE)) {
++        return 0;
++    }
++
++    if (!ggml_cuda_kepler_gemv_q8r_multi(*cuda_ctx, mms, n_mats)) {
++        return 0;
++    }
++
++    static const bool dbg = getenv("KG_Q8R_MULTI_DEBUG") != nullptr;
++    if (dbg) {
++        static int hits[2] = { 0, 0 };
++        int d = cuda_ctx->device & 1;
++        if (++hits[d] <= 45) {
++            fprintf(stderr, "q8r_multi HIT dev=%d hit=%d n=%d nt=%lld rows=[%lld,%lld,%lld] names=%s+%s\n",
++                    cuda_ctx->device, hits[d], n_mats, (long long) mm0->src[1]->ne[1],
++                    (long long) mms[0]->ne[0], (long long) mms[1]->ne[0],
++                    n_mats > 2 ? (long long) mms[2]->ne[0] : 0LL,
++                    mms[0]->name, mms[1]->name);
++        }
++    }
++    return idxs[n_mats - 1] - i;
++}
++
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+         return n;
+@@ -2979,6 +3073,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         if (int n = ggml_cuda_try_fuse_kepler_mm_scale_silu(cuda_ctx, cgraph, i)) {
+             return n;
+         }
++        if (int n = ggml_cuda_try_fuse_kepler_q8r_multi(cuda_ctx, cgraph, i)) {
++            return n;
++        }
+     }
+ 
+     if (node->op == GGML_OP_MUL) {
+@@ -3599,6 +3696,53 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
+         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+     }
++    // Kepler Stage 4: group small K=2048 q8r/q5_q8r MUL_MATs (<= 512 rows: GDN beta_alpha, QSA K/V)
++    // right after their big sibling MUL_MAT (>= 1024 rows: wqkv_z, Qcur_full) sharing the same src1.
++    // Batch-size independent so graph topology is identical for every ubatch size.
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        ggml_tensor * mm0 = cgraph->nodes[i];
++        if (mm0->op != GGML_OP_MUL_MAT || mm0->src[0] == nullptr || mm0->src[1] == nullptr) {
++            continue;
++        }
++        if ((mm0->src[0]->type != GGML_TYPE_Q8_0 && mm0->src[0]->type != GGML_TYPE_Q5_K) ||
++            mm0->src[0]->ne[0] != 2048 || mm0->src[0]->ne[1] < 1024) {
++            continue;
++        }
++        int insert_pos = i + 1;
++        int grouped = 0;
++        const int limit = std::min(cgraph->n_nodes, i + 96);
++        for (int j = insert_pos; j < limit && grouped < 2; ++j) {
++            ggml_tensor * t = cgraph->nodes[j];
++            if (t->op == GGML_OP_GATED_DELTA_NET || t->op == GGML_OP_FLASH_ATTN_EXT) {
++                break;
++            }
++            if (t->op != GGML_OP_MUL_MAT || t->src[0] == nullptr || t->src[1] != mm0->src[1]) {
++                continue;
++            }
++            if ((t->src[0]->type != GGML_TYPE_Q8_0 && t->src[0]->type != GGML_TYPE_Q5_K) ||
++                t->src[0]->ne[0] != 2048 || t->src[0]->ne[1] > 512) {
++                continue;
++            }
++            bool bad = false;
++            for (int m = insert_pos; m < j; ++m) {
++                if (cgraph->nodes[m] == t->src[0] || cgraph->nodes[m] == t->src[1]) {
++                    bad = true;
++                    break;
++                }
++            }
++            if (bad) {
++                continue;
++            }
++            if (j > insert_pos) {
++                std::rotate(cgraph->nodes + insert_pos, cgraph->nodes + j, cgraph->nodes + j + 1);
++            }
++            ++insert_pos;
++            ++grouped;
++        }
++        if (grouped > 0) {
++            i = insert_pos - 1;
++        }
++    }
+     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
+         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
+             continue;
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 69bba2f..c85685f 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -4152,6 +4152,380 @@ int ggml_cuda_kepler_sketch_cands(const void * host, size_t size, int32_t * ids,
+     return covered == size && n > 0 ? n : -1;
+ }
+ 
++
++// ---------------------------------------------------------------------------
++// Kepler Stage 4: multi-output q8r GEMV sharing the same x (K = 2048, nb = 64, 2 or 3 matrices).
++// Pure scalar struct fields (no runtime array indexing) -> STACK:0 LOCAL:0 on Kepler!
++// 100% bit-exact with running kepler_gemv_q8r / kepler_gemv_q8r_t2 separately.
++// ---------------------------------------------------------------------------
++struct kg_multi_args {
++    const float * x;
++    int64_t       row_stride;
++    int64_t       s_x_tok;
++    int           nb;
++    int           n_mats;
++    const char *  W0;
++    const char *  W1;
++    const char *  W2;
++    float *       y0;
++    float *       y1;
++    float *       y2;
++    int           nr0, nr1, nr2;
++    int           ng0, ng1, ng2; // prefix sum of block/group counts
++    int64_t       sy0, sy1, sy2;
++};
++
++template <int NW, int RB, int MINB, int NC>
++static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_multi(const kg_multi_args a) {
++    static_assert(NW == 2, "kepler_gemv_q8r_multi expects NW == 2 for K == 2048 (nb == 64)");
++    constexpr int NB = 64;
++    constexpr int64_t ROW_STRIDE = NB * 34;
++
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int b    = threadIdx.x; // 0..63 covers all NB == 64 blocks in a single pass
++
++    const char * rp[RB];
++    {
++        const int bid  = blockIdx.x;
++        const bool is0 = bid < a.ng0;
++        const bool is1 = !is0 && (a.n_mats == 2 || bid < a.ng1);
++        const int row0 = (is0 ? bid : (is1 ? bid - a.ng0 : bid - a.ng1)) * RB;
++        const int nr   = is0 ? a.nr0 : (is1 ? a.nr1 : a.nr2);
++        const char * W = is0 ? a.W0  : (is1 ? a.W1  : a.W2);
++#pragma unroll
++        for (int r = 0; r < RB; ++r) {
++            rp[r] = W + (int64_t) min(row0 + r, nr - 1) * ROW_STRIDE;
++        }
++    }
++
++    uint4 q[RB][2];
++    float d[RB];
++#pragma unroll
++    for (int r = 0; r < RB; ++r) {
++        d[r] = __half2float(__ldg((const half *) rp[r] + b));
++        const uint4 * qp = (const uint4 *) (rp[r] + 2*NB + 32*b);
++        q[r][0] = __ldg(qp);
++        q[r][1] = __ldg(qp + 1);
++    }
++
++    float acc[RB][NC];
++    if constexpr (NC == 1) {
++        const float4 * xp = (const float4 *) (a.x + 32*b);
++#pragma unroll
++        for (int r = 0; r < RB; ++r) {
++            acc[r][0] = d[r] * kg_q8r_dot(q[r][0], q[r][1], xp);
++        }
++    } else if constexpr (NC == 2) {
++        float4 xv[2][8];
++#pragma unroll
++        for (int c = 0; c < 2; ++c) {
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                xv[c][i] = __ldg((const float4 *) (a.x + c*a.s_x_tok + 32*b) + i);
++            }
++        }
++#pragma unroll
++        for (int r = 0; r < RB; ++r) {
++            const uint32_t w[8] = {q[r][0].x, q[r][0].y, q[r][0].z, q[r][0].w, q[r][1].x, q[r][1].y, q[r][1].z, q[r][1].w};
++            float s0 = 0.0f, s1 = 0.0f;
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                float f0, f1, f2, f3;
++                kg_i8x4_to_f4(w[i], f0, f1, f2, f3);
++                s0 = fmaf(f0, xv[0][i].x, s0); s0 = fmaf(f1, xv[0][i].y, s0); s0 = fmaf(f2, xv[0][i].z, s0); s0 = fmaf(f3, xv[0][i].w, s0);
++                s1 = fmaf(f0, xv[1][i].x, s1); s1 = fmaf(f1, xv[1][i].y, s1); s1 = fmaf(f2, xv[1][i].z, s1); s1 = fmaf(f3, xv[1][i].w, s1);
++            }
++            acc[r][0] = d[r] * s0;
++            acc[r][1] = d[r] * s1;
++        }
++    }
++
++    __shared__ float red[NW][RB][NC];
++#pragma unroll
++    for (int r = 0; r < RB; ++r) {
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            const float v = warp_reduce_sum(acc[r][c]);
++            if (lane == 0) {
++                red[warp][r][c] = v;
++            }
++        }
++    }
++    __syncthreads();
++    if (threadIdx.x < RB*NC) {
++        const int bid         = blockIdx.x;
++        const bool is0        = bid < a.ng0;
++        const bool is1        = !is0 && (a.n_mats == 2 || bid < a.ng1);
++        const int row0        = (is0 ? bid : (is1 ? bid - a.ng0 : bid - a.ng1)) * RB;
++        const int nrows       = is0 ? a.nr0 : (is1 ? a.nr1 : a.nr2);
++        const int r           = threadIdx.x % RB;
++        const int c           = threadIdx.x / RB;
++        if (row0 + r < nrows) {
++            float v = 0.0f;
++#pragma unroll
++            for (int w = 0; w < NW; ++w) {
++                v += red[w][r][c];
++            }
++            float * y_base        = is0 ? a.y0  : (is1 ? a.y1  : a.y2);
++            const int64_t s_y_tok = is0 ? a.sy0 : (is1 ? a.sy1 : a.sy2);
++            y_base[c*s_y_tok + row0 + r] = v;
++        }
++    }
++}
++
++template <int NW, int RPW, int RB, int MINB, int NC, bool PF>
++static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2_multi(const kg_multi_args a) {
++    constexpr int NVAL = RPW * NC;
++    constexpr int VP   = NVAL <= 8 ? 8 : NVAL <= 16 ? 16 : 32;
++    static_assert(NVAL <= 32, "RPW*NC must be <= 32");
++    static_assert(RPW % RB == 0, "RPW must be divisible by RB");
++
++    const int tid      = threadIdx.x;
++    const int warp     = tid >> 5;
++    const int lane     = tid & 31;
++    const int b        = warp * 16 + (lane >> 1);
++    const int half_blk = lane & 1;
++
++    float4 xv[NC][4];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        const float4 * xp = (const float4 *) (a.x + c*a.s_x_tok + 32*b + 16*half_blk);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            xv[c][i] = __ldg(xp + i);
++        }
++    }
++
++    __shared__ float red[2][NW][VP];
++    const int ngroups = a.n_mats == 2 ? a.ng1 : a.ng2;
++    const int ngrid   = gridDim.x;
++    const int64_t rs  = a.row_stride;
++    const int qoff    = 2*a.nb + 32*b + 16*half_blk;
++    int buf = 0;
++
++    uint4 pfq[RB];
++    half  pfd[RB];
++    auto load_rt = [&](const int g_idx, const int r0) {
++        const bool is0 = g_idx < a.ng0;
++        const bool is1 = !is0 && (a.n_mats == 2 || g_idx < a.ng1);
++        const char * Wp = is0 ? a.W0  : (is1 ? a.W1  : a.W2);
++        const int nr    = is0 ? a.nr0 : (is1 ? a.nr1 : a.nr2);
++        const int rbase = (is0 ? g_idx : (is1 ? g_idx - a.ng0 : g_idx - a.ng1)) * RPW;
++#pragma unroll
++        for (int j = 0; j < RB; ++j) {
++            const char * rp = Wp + (int64_t) min(rbase + r0 + j, nr - 1) * rs;
++            pfd[j] = __ldg((const half *) rp + b);
++            pfq[j] = __ldg((const uint4 *) (rp + qoff));
++        }
++    };
++    if constexpr (PF) {
++        if (blockIdx.x < ngroups) {
++            load_rt(blockIdx.x, 0);
++        }
++    }
++
++    for (int g = blockIdx.x; g < ngroups; g += ngrid) {
++        const bool is0    = g < a.ng0;
++        const bool is1    = !is0 && (a.n_mats == 2 || g < a.ng1);
++        const char * Wp   = is0 ? a.W0  : (is1 ? a.W1  : a.W2);
++        const int nrows   = is0 ? a.nr0 : (is1 ? a.nr1 : a.nr2);
++        const int row0    = (is0 ? g : (is1 ? g - a.ng0 : g - a.ng1)) * RPW;
++
++        float acc[VP];
++#pragma unroll
++        for (int v = 0; v < VP; ++v) {
++            acc[v] = 0.0f;
++        }
++
++#pragma unroll
++        for (int r = 0; r < RPW; r += RB) {
++            uint4 q[RB];
++            float d[RB];
++            if constexpr (PF) {
++#pragma unroll
++                for (int j = 0; j < RB; ++j) {
++                    q[j] = pfq[j];
++                    d[j] = __half2float(pfd[j]);
++                }
++                if (r + RB < RPW) {
++                    load_rt(g, r + RB);
++                } else if (g + ngrid < ngroups) {
++                    load_rt(g + ngrid, 0);
++                }
++            } else {
++#pragma unroll
++                for (int j = 0; j < RB; ++j) {
++                    const char * rp = Wp + (int64_t) min(row0 + r + j, nrows - 1) * rs;
++                    d[j] = __half2float(__ldg((const half *) rp + b));
++                    q[j] = __ldg((const uint4 *) (rp + qoff));
++                }
++            }
++#pragma unroll
++            for (int j = 0; j < RB; ++j) {
++                const uint32_t ws[4] = {q[j].x, q[j].y, q[j].z, q[j].w};
++                float s[NC];
++#pragma unroll
++                for (int c = 0; c < NC; ++c) {
++                    s[c] = 0.0f;
++                }
++#pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    float f0, f1, f2, f3;
++                    kg_i8x4_to_f4(ws[i], f0, f1, f2, f3);
++#pragma unroll
++                    for (int c = 0; c < NC; ++c) {
++                        s[c] = fmaf(f0, xv[c][i].x, s[c]);
++                        s[c] = fmaf(f1, xv[c][i].y, s[c]);
++                        s[c] = fmaf(f2, xv[c][i].z, s[c]);
++                        s[c] = fmaf(f3, xv[c][i].w, s[c]);
++                    }
++                }
++#pragma unroll
++                for (int c = 0; c < NC; ++c) {
++                    acc[(r + j)*NC + c] = d[j] * s[c];
++                }
++            }
++        }
++
++        int len = VP;
++#pragma unroll
++        for (int o = 16; o >= 1; o >>= 1) {
++            if (len > 1) {
++                const bool up = lane & o;
++                const int h = len >> 1;
++#pragma unroll
++                for (int i = 0; i < 16; ++i) {
++                    if (i < h) {
++                        const float send = up ? acc[i] : acc[i + h];
++                        const float keep = up ? acc[i + h] : acc[i];
++                        acc[i] = keep + __shfl_xor_sync(0xffffffff, send, o, 32);
++                    }
++                }
++                len = h;
++            } else {
++                acc[0] += __shfl_xor_sync(0xffffffff, acc[0], o, 32);
++            }
++        }
++        constexpr int SP = 32 / VP;
++        if (lane % SP == 0) {
++            red[buf][warp][lane / SP] = acc[0];
++        }
++        __syncthreads();
++        if (tid < RPW*NC) {
++            const int rr = tid / NC, cc = tid % NC;
++            if (row0 + rr < nrows) {
++                float u = 0.0f;
++#pragma unroll
++                for (int w = 0; w < NW; ++w) {
++                    u += red[buf][w][tid];
++                }
++                float * yp      = is0 ? a.y0  : (is1 ? a.y1  : a.y2);
++                const int64_t s = is0 ? a.sy0 : (is1 ? a.sy1 : a.sy2);
++                yp[cc*s + row0 + rr] = u;
++            }
++        }
++        buf ^= 1;
++    }
++}
++
++bool ggml_cuda_kepler_gemv_q8r_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats) {
++    if (n_mats < 2 || n_mats > 3) {
++        return false;
++    }
++    const int cc  = ggml_cuda_info().devices[ctx.device].cc;
++    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
++    if (cc >= 500) {
++        return false;
++    }
++    const ggml_tensor * x = mms[0]->src[1];
++    const int64_t K  = mms[0]->src[0]->ne[0];
++    const int64_t nt = x->ne[1];
++    if (K != 2048 || nt < 1 || nt > 4 || x->type != GGML_TYPE_F32 ||
++        x->ne[2] != 1 || x->ne[3] != 1 || x->nb[0] != sizeof(float) ||
++        x->nb[1] % 16 != 0 || (uintptr_t) x->data % 16 != 0) {
++        return false;
++    }
++
++    const char * Ws[3] = {};
++    float      * ys[3] = {};
++    int          nrs[3] = {};
++    int64_t      sys[3] = {};
++    for (int m = 0; m < n_mats; ++m) {
++        const ggml_tensor * w = mms[m]->src[0];
++        const ggml_tensor * y = mms[m];
++        if ((w->type != GGML_TYPE_Q8_0 && w->type != GGML_TYPE_Q5_K) ||
++            w->ne[0] != K || w->ne[2] != 1 || w->ne[3] != 1 ||
++            y->type != GGML_TYPE_F32 || y->ne[0] != w->ne[1] || y->ne[1] != nt ||
++            y->ne[2] != 1 || y->ne[3] != 1 || y->nb[0] != sizeof(float) || y->nb[1] % sizeof(float) != 0) {
++            return false;
++        }
++        const char * W_ptr = nullptr;
++        if (w->type == GGML_TYPE_Q8_0) {
++            if (!ggml_cuda_kepler_q8r_prepare(ctx.device, w)) {
++                return false;
++            }
++            W_ptr = (const char *) w->data;
++        } else {
++            if (!kg_q5_q8r_prepare(ctx.device, w, &W_ptr)) {
++                return false;
++            }
++        }
++        Ws[m]  = W_ptr;
++        ys[m]  = (float *) y->data;
++        nrs[m] = (int) w->ne[1];
++        sys[m] = (int64_t) (y->nb[1] / sizeof(float));
++    }
++
++    kg_multi_args a = {};
++    a.x          = (const float *) x->data;
++    a.row_stride = 64 * 34;
++    a.s_x_tok    = (int64_t) (x->nb[1] / sizeof(float));
++    a.nb         = 64;
++    a.n_mats     = n_mats;
++    a.W0 = Ws[0]; a.W1 = Ws[1]; a.W2 = Ws[2];
++    a.y0 = ys[0]; a.y1 = ys[1]; a.y2 = ys[2];
++    a.nr0 = nrs[0]; a.nr1 = nrs[1]; a.nr2 = nrs[2];
++    a.sy0 = sys[0]; a.sy1 = sys[1]; a.sy2 = sys[2];
++
++    cudaStream_t stream = ctx.stream();
++    const bool use_t2 = kg_q8r_t2_enabled() && ((nt == 2 && cc == 350) || nt >= 3);
++    if (use_t2) {
++        constexpr int RPW = 8;
++        a.ng0 = (a.nr0 + RPW - 1) / RPW;
++        a.ng1 = a.ng0 + (a.nr1 + RPW - 1) / RPW;
++        a.ng2 = a.ng1 + (n_mats > 2 ? (a.nr2 + RPW - 1) / RPW : 0);
++        const int total = n_mats == 2 ? a.ng1 : a.ng2;
++        if (nt == 2) {
++            const int grid = std::min(total, nsm * 6);
++            kepler_gemv_q8r_t2_multi<4, 8, 2, 6, 2, false><<<grid, 4*32, 0, stream>>>(a);
++        } else if (nt == 3) {
++            const int grid = std::min(total, nsm * 4);
++            kepler_gemv_q8r_t2_multi<4, 8, 2, 4, 3, true><<<grid, 4*32, 0, stream>>>(a);
++        } else {
++            const int grid = std::min(total, nsm * 4);
++            kepler_gemv_q8r_t2_multi<4, 8, 2, 4, 4, false><<<grid, 4*32, 0, stream>>>(a);
++        }
++    } else {
++        const int rb = (nt == 1 && cc != 350 && a.nr0 >= 2048) ? 4 : 2;
++        a.ng0 = (a.nr0 + rb - 1) / rb;
++        a.ng1 = a.ng0 + (a.nr1 + rb - 1) / rb;
++        a.ng2 = a.ng1 + (n_mats > 2 ? (a.nr2 + rb - 1) / rb : 0);
++        const int total = n_mats == 2 ? a.ng1 : a.ng2;
++        if (nt == 1) {
++            if (rb == 4) {
++                kepler_gemv_q8r_multi<2, 4, 8, 1><<<total, 64, 0, stream>>>(a);
++            } else {
++                kepler_gemv_q8r_multi<2, 2, 8, 1><<<total, 64, 0, stream>>>(a);
++            }
++        } else {
++            kepler_gemv_q8r_multi<2, 2, 8, 2><<<total, 64, 0, stream>>>(a);
++        }
++    }
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++
+ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+         const float out_scale, float * y_silu, const int n_silu, const int64_t s_silu_tok) {
+     kg_moe_tail_req & tr = g_kg_moe_tail_req[ctx.device];
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cuh b/ggml/src/ggml-cuda/kepler-gemv.cuh
+index 8caec0a..a75f28d 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cuh
++++ b/ggml/src/ggml-cuda/kepler-gemv.cuh
+@@ -80,3 +80,6 @@ bool ggml_cuda_kepler_router_f16_topk8(ggml_backend_cuda_context & ctx, const gg
+         ggml_tensor * weights, ggml_tensor * ids, float scale_val,
+         const float * w_shexp = nullptr, float * g_shexp = nullptr);
+ void ggml_cuda_kepler_router_forget(int device, const void * base, size_t size);
++
++// Kepler Stage 4: fuse 2 or 3 q8r/q5_q8r K=2048 MUL_MATs sharing the same x (e.g. GDN wqkv_z+beta_alpha, QSA Q+K+V)
++bool ggml_cuda_kepler_gemv_q8r_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats);
+-- 
+2.34.1
+

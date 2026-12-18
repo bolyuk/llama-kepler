@@ -4,14 +4,14 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-18, patches up to 0069)
+## Status (2026-12-18, patches up to 0070)
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
   original MTP head (the unsloth Dec-7 head does not help n-max 1). K40m CPU x16, K40c CPU 00:06.0 x4, Celeron G1610.
-- llama-bench tg128 **49.61** (peak **49.64**, d0, 0069 +1.79 % over 0068's 48.74), **47.42–47.82** (`d8192`), **45.11** (`d16384`); pp512 ~245-250; pp2/pp3/pp4 29.6 / **34.1** / **40.7** ms (`pp4` **98.27 t/s**).
-  `llama-server` **plain decode (no MTP)** warm r2+r3 mean: **53.21 t/s** (peak **53.25 t/s**, +2.35 % over 0068's 51.99).
-  CLI MTP (0069, byte-identical MD5 on `p1`/`p2`): `p1` **60.69 t/s** (+1.62 %), `p2` **62.88 t/s** (+4.31 % over 60.29).
-  `llama-server` **MTP `n-max 1` + SAM (`0068+0069`)**:
-  - Fresh chat (`srvhash` 3x3 warm r2+r3): **62.07 t/s** mean (+1.56 % over 0068's 61.12: p1 `60.89`, p2 `61.95`, p3 `63.38`, identical accepted counts `107/112/116`).
+- llama-bench tg128 **50.26** (0070 +1.23 % over 0069's 49.65 — first time > 50 t/s in `llama-bench`!), **47.42–47.82** (`d8192`), **45.11** (`d16384`); pp512 ~245-250; pp3/pp4 **33.71** / **39.89** ms (`pp3` **88.98**, `pp4` **100.27 t/s** — first time > 100 t/s!).
+  `llama-server` **plain decode (no MTP)** warm r2+r3 mean: **53.71 t/s** (peak **53.85 t/s**, +1.43 % over 0069's 52.95).
+  CLI MTP (0070): `p2` **64.22 t/s** (byte-identical MD5 `0dc2d21a...`, `93.2 %` accept); `p1` **60.69 t/s** (0069).
+  `llama-server` **MTP `n-max 1` + SAM (`0068..0070`)**:
+  - Fresh chat (`srvhash` 3x3 warm r2+r3): **61.7–62.1 t/s** mean (p2 `61.63 -> 61.94 t/s` [+0.50 %, identical `142/112`], p3 `63.1–63.4 t/s`).
   - Verbatim code edit (512 tok, byte-identical MD5, 0068): `68.03 ->` **`75.63 t/s` (+11.2 %)**, **`98.5 %` acceptance** (`327/332`), **peak 3s window `tg_3s = 85.15 t/s`!**
 - Stock unsloth UD-IQ4_XS for comparison: tg 27.5 (its IQ4_XS gate/up miss our Kepler GEMV paths).
 
@@ -262,6 +262,8 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 
 
 ## Done / closed (details in RESULTS.md)
+- 2026-12-18: **0070** fuse sibling `K=2048` `q8r`/`q5_q8r` `MUL_MAT`s sharing `x` (`kepler_gemv_q8r_multi` + `kepler_gemv_q8r_t2_multi`, pure scalar `kg_multi_args`, `KG_Q8R_MULTI=1` default ON, `0` disables; fires on all 41/41 groups/GPU = 30 GDN `wqkv_z + beta_alpha` + 11 QSA/MTP `Qcur_full + Vcur + Kcur` = `-52` launches/step; all 6 kernels `STACK:0 LOCAL:0`, K40m `<2,2,8,1>` `REG:61` = 16 blocks/SM): `llama-bench tg128` `49.65 ->` **`50.26 t/s` (+1.23 %, first > 50 t/s!)**, `pp3` `88.34 ->` **`88.98`**, `pp4` `98.64 ->` **`100.27 t/s` (+1.65 %, first > 100 t/s!)**, `llama-server` plain `52.95 ->` **`53.71 t/s` (+1.43 %, peak `53.85`)**, CLI MTP `p2` `64.04 ->` **`64.22 t/s`** (byte-identical), server MTP `p2` `61.63 ->` **`61.94 t/s` (+0.50 %)**; also documented 3 closed Stage 4 experiments (`hc_up+hc_pre` `add_alloc_dep` neutral, `conv1d+GDN` fusion `-0.3..-0.7 %` negative, low-reg streaming GDN mixed `+0.72 %` plain / `-0.24 %` MTP).
+- 2026-12-18: **0069** fuse QSA `build_qsa_sel` 11-launch kpool update cluster into 1 kernel (`kepler_qsa_kpool_update_f32_f16<128,4>`, `REG:32 STACK:0`, `-110` launches/step, `KG_QSA_KPOOL_FUSE=1` default ON): `tg128` `48.74 -> 49.61` (+1.79 %), `d8192` `46.73 -> 47.42` (+1.48 %), plain server `53.21 t/s` (+2.35 %), MTP server `61.12 -> 62.07 t/s` (+1.56 %), 100 % byte-identical MD5.
 - 2026-12-18: **0068** zero-GPU-cost flat C++ Suffix Automaton (`kg_sam_drafter`) + 1-step MTP hybrid (`KG_MTP_SAM=1` default ON, `KG_MTP_SAM_MIN=12`, `prev_end_pos` + cursor lock-on + `n_rs_seq >= 3` + runtime `rs_cap` clamp): verbatim 512-tok code edit `68.03 ->` **`75.63 t/s` (+11.2 %, peak `tg_3s = 85.15 t/s`!, `327/332 = 98.5 %` acceptance, 100 % byte-identical MD5)**; fresh `srvhash` `p1 59.94`, `p2 61.15`, `p3 62.45` (identical `107/112/116` accepted); CLI `p1`/`p2` byte-identical MD5.
 - 2026-12-18: **0067** fix critical `0058` multi-request graph-cache corruption (`src/llama-context.cpp` + `ggml/src/ggml-backend-meta.cpp`): reset `decode_cache` (keeping `slot.sched` buffers allocated) on prefill (`ubatch.n_tokens > 4`) so stale graphs from earlier prompts are never falsely reused (eliminated `r2 p2` 22 % acceptance collapse and `r2 edit` `'$$$$$'` garbage); bump `compute_headroom` `16 -> 64` for `n_rs_seq=3` (`151*16 = 2416` pool overflow); track full bitmask of all `(buf, slot)` in `cg.buf_refs` and evict reused host pointers across `stc_compute` slots.
 - 2026-12-18: **0066** exact native BF16 K-split persistent GEMV (`kepler_gemv_bf16_t2`, `K=2048, NC=1..4`, `KG_BF16_GEMV=1` default ON, `0` disables; 0 MB extra VRAM, all 8 kernels `STACK:0 LOCAL:0`, live `max_diff <= 3.8e-6` vs `mmvf`, `Same top-1 = 100.000 %`, byte-identical CLI MTP & server draft/accept): `llama-bench tg128` `48.09 ->` **`48.88`** (peak **`49.06`**), `pp4` **`98.27 t/s`**, **`llama-server` plain `51.11 -> 51.99 t/s`** (r3 **`52.13`**), **`llama-server` MTP `n-max 1` `61.95 t/s` mean** (p3 peak **`64.56 t/s`**!). (Lossy `BF16 -> q8r` rejected after ablation: `ple_key` KLD `0.0104`, `ple_value` KLD `0.0147` / `96.8 %` top-1.)
@@ -350,12 +352,10 @@ q8r and experts share the GEMV budget): they do not add up.
          launch, last-CTA-done selection. -240..-280 launches, -1.1..-1.4 ms; unblocks 0047 for MTP.
       3. QSA x10 (+1 on MTP `blk.40`): **[x] 0069 DONE for `build_qsa_sel` kpool cluster** (`kepler_qsa_kpool_update_f32_f16<128,4>`,
          `REG:32 STACK:0 LOCAL:0`, fuses all 25 nodes / 13 compute ops `FILL -> CONCAT -> SET_ROWS -> GET_ROWS -> CONT -> 3*ADD -> SCALE -> RMS_NORM -> MUL -> ROPE -> SET_ROWS` into one 1-CTA kernel: `-110` launches/step, `tg128` `48.74 -> 49.61` [+1.79 %], plain server **53.21 t/s** [+2.35 %], MTP server `61.12 -> 62.07` [+1.56 %], CLI `p2` `60.29 -> 62.88`, 100 % byte-identical MD5). Remaining in QSA: Q/K norm + M-RoPE + cpy_k / cpy_v + gate (`cpy_scalar + unary_gated`, `fill` weights/keep).
-      4. **Monolithic 1-kernel GDN decode across 30 layers** (building on `0042` epilogue): (a) fuse `wqkv_z` +
-         `ssm_beta_alpha` (shared `x`, -30 launches/tok); (b) fold **prologue** (`4-tap depthwise conv1d + SiLU + warp
-         L2-norm Q/K + alpha/beta gates`) straight into `gated_delta_net` (each of the 8 CTAs/head recomputes `q/k`
-         locally from 512 B L2-cached `conv_state`; CTA 0 writes back updated `conv_state`), eliminating ~180-210
-         launches/tok (-0.4..-0.8 ms/tok, 100 % lossless!); plus PLE glue (~23 micro launches) + UVA PLE rows +
-         GPU-resident plain token loop (`NVreg_EnableStreamMemOps=1`). (GDN state FP16 ONLY with integer-hash SR, after fusion.)
+      4. **GDN decode across 30 layers** (building on `0042` epilogue):
+         - **[x] 0070 DONE for (a):** fused `wqkv_z + ssm_beta_alpha` (30 GDN layers) AND QSA/MTP `Qcur_full + Vcur + Kcur` (11 layers) sharing `x` (`-52` launches/step, `REG:61 STACK:0`, `tg128` `49.65 ->` **`50.26 t/s`**, plain server **`53.71 t/s`**, `pp4` **`100.27 t/s`**).
+         - **[x] (2026-12-18, REFUTED / CLOSED) (b) folding `ssm_conv_state`/`ssm_conv_hist` into `gated_delta_net`:** implemented `gdn_conv1d_silu_scalar` + 4.35 KB smem + `conv_cnt` last-CTA writeback (`REG:54..80 STACK:0`, 30/30 hits), but `tg128` regressed `49.65 -> 49.27..49.49` (`-0.3..-0.7 %`) due to 16x redundant SFU `expf` across CTAs sharing `iq1` + `__threadfence()` + `atomicAdd` costing more than the standalone `11.8 us` `ssm_conv_state_f32` kernel. Also tested low-reg streaming GDN (`KG_GDN_OPT`, `REG:56..84 STACK:0`): `+0.72 %` plain (`50.02 t/s`) but `-0.24 %` MTP (`61.82 vs 61.97`) -> reverted.
+         - Remaining in Island #4: PLE glue (~23 micro launches) + UVA PLE rows + GPU-resident plain token loop (`NVreg_EnableStreamMemOps=1`). (GDN state FP16 ONLY with integer-hash SR.)
       Kepler has no cooperative launch / grid barrier; safe pattern for a persistent glue kernel (basalt
       `hc_fused_kernel.cuh`, MIT, verified): one monotonic work queue in dependency order (down items, up slices,
       router rows, top-k), CTAs claim items with atomicAdd and wait only on items with lower numbers - those are
