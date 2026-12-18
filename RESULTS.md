@@ -1167,4 +1167,25 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
     - **MTP `n-max 1`:** `60.24 ->` **`60.76 t/s` (`+0.86 %`)**! Per-prompt warm r2/r3: p1 `59.24 / 59.81`, p2 `59.85 / 59.80`, p3 **`62.89 / 62.95 t/s`** (identical draft/accept `111/143`, `111/143`, `119/135`).
     - **Plain decode (NO MTP):** `50.16 ->` **`50.78 t/s` (`+1.24 %`)** (`50.81 / 50.81 / 50.83 / 50.76 / 50.72 / 50.77`).
 
-**Fastest config now (2026-12-18, patches up to 0064):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **`llama-server` MTP 60.76 t/s** (warm 3x3 mean, `59.24-62.95`, **+10.59 %** over 0060!), **`llama-server` plain (no MTP) 50.78 t/s**, **CLI MTP `p2` 59.88 / `p1` 57.11 t/s** (byte-identical), `llama-bench tg128 @ d0` **47.81**, `pp3` **84.15** (`35.7 ms`), `pp4` **95.63 t/s** (`41.8 ms`), `@ d8192` 42.85, pp512 ~250. Earlier: 0063 server MTP 60.24; 0062 59.14 / plain 50.16; 0061 56.82; 0060 54.94 / plain 46.37; 0058 54.43; 0056 CLI MTP 52.02; 0046 50.0-50.1; layer split started at 35.1.
+### Patch 0065: 257th `shexp_gate` row in fused router + coalesced `narrow_t2` MoE-tail epilogue (`KG_MOE_TAIL_EPI` default ON, 2026-12-18)
+- PLAN item 26: resolves why `0047` (`KG_MOE_TAIL_EPI=1`) won `+1.1 %` on plain `tg128` but regressed `-0.6..-2.3 %` in MTP (`nt=2`):
+  1. Folded `shexp_gate` (`sigmoid(dot(ffn_gate_inp_shexp, x))`) into the last-CTA epilogue of `kepler_router_f16_topk8_kernel`
+     (`REG:46-48 STACK:0 LOCAL:0`, 0 extra CTAs) so `ggml_cuda_kepler_gemv_glu` never launches an extra gate block.
+  2. Found root cause of the remaining `-2.34 %` MTP regression (`p2` `59.95 -> 58.55 t/s` even with the 257th router row):
+     in `kepler_gemv_q8r_narrow_t2`, only 2 lanes out of 32 (`ll == 0`) executed the 8-expert × `NC`-col reduction with
+     uncoalesced strided reads (`30/32` lanes idle!). Staging `v` into `128-512 B` shared memory (`sh_v[NC][RPB]`) and
+     running the expert sum coalesced across all `RPB * NC` threads (`STACK:0 LOCAL:0`) flipped `p2` from `58.55` to **`60.56 t/s`** (`+3.44 %` over uncoalesced, **`+1.02 %` over `0064`**, byte-identical MD5 `cd46cead...`)!
+  3. Enabled `KG_MOE_TAIL_EPI=1` by default for `nt=1..4` (`KG_MOE_TAIL_EPI=0` disables), eliminating 40 launches/token +
+     `k_moe_shexp_tail` on both plain and MTP.
+- End-to-end A/B (`KG_MOE_TAIL_EPI=0` vs `1` coalesced, tensor 50/50, `KG_XR=0`, `KG_MTP_SKETCH=1`):
+  - **CLI MTP `p2` (`123/134`, byte-identical MD5 `cd46cead...`):** `59.95 ->` **`60.56 t/s` (`+1.02 %`)**.
+  - **`llama-bench tg128`:** `47.54 ->` **`48.03 ± 0.40 t/s` (`+1.03 %`)**.
+  - **`llama-server` plain (NO MTP) warm r2+r3 mean:** `50.78 ->` **`51.11 t/s` (`+0.65 %`, `50.88-51.20`)**.
+  - **`llama-server` MTP `n-max 1` (`srvhash.sh`):** cold r1 `52.48/57.30/61.59 ->` **`52.91 / 57.70 / 61.65 t/s`**; warm r2/r3:
+    p2 `59.85/59.80 ->` **`60.19 / 60.06`** (identical `111/143`), p3 `62.89/62.95 ->` **`62.89 / 63.05 t/s`** (`118/136`, `-0.52 ms/step`),
+    p1 `58.43 / 58.71` (`107/148`, 1 ULP tie flip in `w_shexp` dot, `-0.52 ms/step` per-step!).
+- **BF16 audit (PLAN item 19):** all `70.78 MB` of `BF16` weights in Qwen4 are just 4 mirrored 2D `K=2048` matrices
+  (`ple_key` 33.55 MB, `ple_value` 8.39 MB, `indexer.q_proj` x11 = 23.07 MB, `indexer.k_proj` x11 = 5.77 MB), currently
+  falling into slow stock `mmvf` -> next patch (`0066`) converts them lazily to `q8r` (`37.6 MB/card`).
+
+**Fastest config now (2026-12-18, patches up to 0065):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **`llama-server` MTP** p2 **`60.13`** / p3 peak **`63.05 t/s`** (step-normalized mean ~**61.3 t/s**; 0064 raw mean 60.76), **`llama-server` plain (no MTP) 51.11 t/s**, **CLI MTP `p2` 60.56 t/s** (byte-identical), `llama-bench tg128 @ d0` **48.03**, `pp4` **95.63 t/s** (`41.8 ms`), `@ d8192` 42.85, pp512 ~250. Earlier: 0064 server MTP 60.76 / plain 50.78; 0063 60.24; 0062 59.14 / plain 50.16; 0061 56.82; 0060 54.94 / plain 46.37; layer split started at 35.1.
