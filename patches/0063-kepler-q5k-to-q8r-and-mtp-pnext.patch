@@ -1,0 +1,367 @@
+From 5312f14c9127e051df2dae7bce7529ad54a4a742 Mon Sep 17 00:00:00 2001
+From: Gemini <gemini@bolyuk.org>
+Date: Thu, 17 Dec 2026 22:02:21 +0100
+Subject: [PATCH] cuda (kepler): repack dense Q5_K (blk.40) to q8r +
+ KG_MTP_P_NEXT draft gate
+
+---
+ common/speculative.cpp             |   6 +-
+ ggml/src/ggml-cuda/fusion.cu       |   3 +-
+ ggml/src/ggml-cuda/ggml-cuda.cu    |   1 +
+ ggml/src/ggml-cuda/kepler-gemv.cu  | 223 +++++++++++++++++++++++++++--
+ ggml/src/ggml-cuda/kepler-gemv.cuh |   2 +
+ 5 files changed, 224 insertions(+), 11 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index d0716fc..2d8e506 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -885,7 +885,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+ 
+                 result.push_back(id);
+ 
+-                if (params.n_max <= (int) result.size()) {
++                static const float p_next = getenv("KG_MTP_P_NEXT") ? (float) atof(getenv("KG_MTP_P_NEXT")) : 0.0f;
++                if (params.n_max <= (int) result.size() || (p_next > 0.0f && cur_p->data[0].p < p_next)) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2519,7 +2520,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                static const float p_next = getenv("KG_MTP_P_NEXT") ? (float) atof(getenv("KG_MTP_P_NEXT")) : 0.0f;
++                if (params.n_max <= (int) result.size() || (p_next > 0.0f && cur_p->data[0].p < p_next)) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 58d4521..8eb1472 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2141,7 +2141,8 @@ static int ggml_cuda_try_fuse_kepler_mm_scale_silu(ggml_backend_cuda_context * c
+     const ggml_tensor * src0 = mm->src[0];
+     const ggml_tensor * src1 = mm->src[1];
+     const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+-    if (src0->type != GGML_TYPE_Q8_0 || src1->ne[1] > 4 || src1->ne[2] != 1 || ggml_get_src_scale(mm, 0) != nullptr ||
++    const bool q5_as_q8r = src0->type == GGML_TYPE_Q5_K && ggml_cuda_kepler_q5_q8r_eligible(src0);
++    if ((src0->type != GGML_TYPE_Q8_0 && !q5_as_q8r) || src1->ne[1] > 4 || src1->ne[2] != 1 || ggml_get_src_scale(mm, 0) != nullptr ||
+             !ggml_cuda_kepler_gemv_supported(src0, src1, mm, cc)) {
+         return 0;
+     }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index e3e0b60..d919e14 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1144,6 +1144,7 @@ struct ggml_backend_cuda_buffer_context {
+ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+     ggml_cuda_kepler_q8r_forget(ctx->dev_ptr, buffer->size);
++    ggml_cuda_kepler_q5_q8r_forget(ctx->device, ctx->dev_ptr, buffer->size);
+     ggml_cuda_kepler_sketch_forget(ctx->device, ctx->dev_ptr, buffer->size);
+     ggml_cuda_kepler_logits_forget(ctx->device, ctx->dev_ptr, buffer->size);
+     ggml_cuda_kepler_router_forget(ctx->device, ctx->dev_ptr, buffer->size);
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 6c6bbbb..d8af88a 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -1557,6 +1557,143 @@ bool ggml_cuda_kepler_q8r_prepare(int device, const ggml_tensor * src0) {
+     return true;
+ }
+ 
++// ---- Q5_K -> q8r cached repack for dense MUL_MAT weights (KG_Q5_Q8R, default on) ----
++// Converts dense Q5_K weights (Qwen4 blk.40 MTP head: 17 mats = 38.25 MB total -> ~27 MB/card in q8r, lossless)
++// lazily once on first use into q8r layout so all blk.40 dense/HC/shexp/eh_proj matmuls (including NC=8 eh_proj)
++// use q8r / q8r_t2 / q8r_narrow_t2 / q8r_glu / q8r_hc_pre instead of 1-col Q5_K loops or slow mmvq.
++static std::mutex kg_q5_q8r_mtx;
++static std::map<std::pair<int, const void *>, char *> kg_q5_q8r_cache;
++
++static bool kg_q5_q8r_enabled() {
++    static const bool on = !getenv("KG_Q5_Q8R") || atoi(getenv("KG_Q5_Q8R")) != 0;
++    return on && kg_q8r_enabled() && kepler_gemv_enabled();
++}
++
++bool ggml_cuda_kepler_q5_q8r_eligible(const ggml_tensor * src0) {
++    if (!kg_q5_q8r_enabled() || src0->type != GGML_TYPE_Q5_K) {
++        return false;
++    }
++    const ggml_tensor * w = src0->view_src ? src0->view_src : src0;
++    if (w->buffer == nullptr || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
++            w->view_src != nullptr || w->ne[0] % QK_K != 0 || (w->ne[0] / QK8_0) > 1024 ||
++            w->ne[2] != 1 || w->ne[3] != 1 ||
++            w->nb[1] != (size_t) (w->ne[0] / QK_K) * sizeof(block_q5_K) || (uintptr_t) w->data % 16 != 0) {
++        return false;
++    }
++    if (src0 != w && (((const char *) src0->data - (const char *) w->data) % w->nb[1] != 0 ||
++            src0->nb[1] != w->nb[1] || src0->ne[0] != w->ne[0])) {
++        return false;
++    }
++    return true;
++}
++
++void ggml_cuda_kepler_q5_q8r_forget(int device, const void * base, size_t size) {
++    std::lock_guard<std::mutex> lk(kg_q5_q8r_mtx);
++    const uintptr_t b = (uintptr_t) base;
++    int prev = -1;
++    for (auto it = kg_q5_q8r_cache.begin(); it != kg_q5_q8r_cache.end();) {
++        const uintptr_t p = (uintptr_t) it->first.second;
++        if (it->first.first == device && p >= b && p < b + size) {
++            if (prev < 0) {
++                CUDA_CHECK(cudaGetDevice(&prev));
++                ggml_cuda_set_device(device);
++            }
++            CUDA_CHECK(cudaFree(it->second));
++            it = kg_q5_q8r_cache.erase(it);
++        } else {
++            ++it;
++        }
++    }
++    if (prev >= 0) {
++        ggml_cuda_set_device(prev);
++    }
++}
++
++static __global__ void kg_q5_to_q8r_rows(const char * __restrict__ src, const int64_t src_rs,
++        char * __restrict__ dst, const int64_t nrows, const int nb_q5) {
++    const int nb_q8 = nb_q5 * 8;
++    const int64_t dst_rs = (int64_t) nb_q8 * 34;
++    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
++    const int lane = threadIdx.x & 31;
++    const int nwarps = (gridDim.x * blockDim.x) >> 5;
++    const int64_t total_sb = nrows * nb_q8;
++
++    for (int64_t idx = warp; idx < total_sb; idx += nwarps) {
++        const int64_t r  = idx / nb_q8;
++        const int     sb = (int) (idx % nb_q8);
++        const int     ib = sb >> 3;
++        const int     is = sb & 7;
++        const block_q5_K * blk = (const block_q5_K *) (src + r * src_rs) + ib;
++
++        const float2 dm = __half22float2(*(const half2 *) &blk->dm);
++        uint8_t sc, m;
++        if (is < 4) {
++            sc = blk->scales[is] & 63;
++            m  = blk->scales[is + 4] & 63;
++        } else {
++            sc = (blk->scales[is + 4] & 0x0F) | ((blk->scales[is - 4] >> 6) << 4);
++            m  = (blk->scales[is + 4] >> 4)   | ((blk->scales[is]     >> 6) << 4);
++        }
++        const float d1 = dm.x * sc;
++        const float m1 = dm.y * m;
++        const int g = is >> 1;
++        const uint8_t ql = blk->qs[32 * g + lane];
++        const int q4 = (is & 1) ? (ql >> 4) : (ql & 0x0F);
++        const int qh = ((blk->qh[lane] >> is) & 1) << 4;
++        const float val = d1 * (float) (q4 + qh) - m1;
++
++        float amax = fabsf(val);
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o));
++        }
++        const half dh = __float2half_rn(amax / 127.0f);
++        const float df = __half2float(dh);
++        const float inv = df > 0.0f ? (1.0f / df) : 0.0f;
++        const int q8 = max(-127, min(127, __float2int_rn(val * inv)));
++
++        char * drow = dst + r * dst_rs;
++        if (lane == 0) {
++            ((half *) drow)[sb] = dh;
++        }
++        ((int8_t *) (drow + 2 * nb_q8))[sb * 32 + lane] = (int8_t) q8;
++    }
++}
++
++static bool kg_q5_q8r_prepare(int device, const ggml_tensor * src0, const char ** out_ptr) {
++    const int cc = ggml_cuda_info().devices[device].cc;
++    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= 500 || !ggml_cuda_kepler_q5_q8r_eligible(src0)) {
++        return false;
++    }
++    const ggml_tensor * w = src0->view_src ? src0->view_src : src0;
++    if (ggml_backend_buffer_get_type(w->buffer) != ggml_backend_cuda_buffer_type(device)) {
++        return false;
++    }
++    const int nb_q5 = (int) (w->ne[0] / QK_K);
++    const int nb_q8 = nb_q5 * 8;
++    const int64_t dst_rs = (int64_t) nb_q8 * 34;
++    char * base_q8r = nullptr;
++    {
++        std::lock_guard<std::mutex> lk(kg_q5_q8r_mtx);
++        auto it = kg_q5_q8r_cache.find({device, w->data});
++        if (it != kg_q5_q8r_cache.end()) {
++            base_q8r = it->second;
++        } else {
++            ggml_cuda_set_device(device);
++            const size_t nbytes = (size_t) w->ne[1] * dst_rs;
++            CUDA_CHECK(cudaMalloc(&base_q8r, nbytes));
++            const int grid = (int) std::min<int64_t>((w->ne[1] * nb_q8 + 7) / 8, 4096);
++            kg_q5_to_q8r_rows<<<grid, 256, 0, cudaStreamPerThread>>>((const char *) w->data, (int64_t) w->nb[1], base_q8r, w->ne[1], nb_q5);
++            CUDA_CHECK(cudaGetLastError());
++            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++            kg_q5_q8r_cache[{device, w->data}] = base_q8r;
++        }
++    }
++    const int64_t row_off = src0 == w ? 0 : ((const char *) src0->data - (const char *) w->data) / (int64_t) w->nb[1];
++    *out_ptr = base_q8r + row_off * dst_rs;
++    return true;
++}
++
+ // host-side inverse for reads of a whole repacked tensor (get_tensor)
+ void ggml_cuda_kepler_q8r_unpack_host(const ggml_tensor * t, void * data) {
+     const int64_t nb = t->ne[0] / QK8_0, nrows = ggml_nrows(t);
+@@ -1875,18 +2012,29 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_hc_pre(con
+ bool ggml_cuda_kepler_q8r_hc_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+         const ggml_tensor * xn, ggml_tensor * dst, const float scale) {
+     const int64_t n_embd = xn->ne[0], hc = xn->ne[1], nt = xn->ne[2];
+-    if (src0->type != GGML_TYPE_Q8_0 || src0->ne[0] != 256 || hc != 4 || src0->ne[1] != n_embd*hc ||
++    if ((src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q5_K) || src0->ne[0] != 256 || hc != 4 || src0->ne[1] != n_embd*hc ||
+         src1->type != GGML_TYPE_F32 || src1->ne[0] != 256 || src1->ne[1] != nt || src1->ne[2] != 1 ||
+         src1->nb[0] != sizeof(float) || src1->nb[1] % 16 != 0 || nt < 1 || nt > 4 || xn->ne[3] != 1 ||
+         xn->type != GGML_TYPE_F32 || xn->nb[0] != sizeof(float) ||
+         dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float) || dst->ne[0] != n_embd || dst->ne[1] != nt ||
+-        (uintptr_t) src1->data % 16 != 0 || !ggml_cuda_kepler_q8r_prepare(ctx.device, src0)) {
++        (uintptr_t) src1->data % 16 != 0) {
+         return false;
+     }
++    const char * W_ptr = nullptr;
++    if (src0->type == GGML_TYPE_Q8_0) {
++        if (!ggml_cuda_kepler_q8r_prepare(ctx.device, src0)) {
++            return false;
++        }
++        W_ptr = (const char *) src0->data;
++    } else {
++        if (!kg_q5_q8r_prepare(ctx.device, src0, &W_ptr)) {
++            return false;
++        }
++    }
+     kg_args a = {};
+-    a.W = (const char *) src0->data;
++    a.W = W_ptr;
+     a.x = (const float *) src1->data;
+-    a.row_stride = (int64_t) src0->nb[1];
++    a.row_stride = 8 * 34;
+     a.nrows = (int) src0->ne[1];
+     a.nb = 8;
+     a.s_x_tok = (int64_t) (src1->nb[1] / sizeof(float));
+@@ -2488,6 +2636,11 @@ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor
+             src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && (uintptr_t) src1->data % 16 == 0 &&
+             ggml_is_contiguous(dst) && ggml_get_src_scale(dst, 0) == nullptr;
+     }
++    if (src0->type == GGML_TYPE_Q5_K && dst->op == GGML_OP_MUL_MAT && ggml_cuda_kepler_q5_q8r_eligible(src0)) {
++        return src1->ne[1] >= 1 && src1->ne[1] <= 8 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
++            src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && (uintptr_t) src1->data % 16 == 0 &&
++            ggml_is_contiguous(dst) && ggml_get_src_scale(dst, 0) == nullptr;
++    }
+     if (src0->type == GGML_TYPE_Q8_0) {
+         // whole 64-block chunks: rows of 64k blocks, or 8/16/32-block rows packed contiguously (no padding between rows)
+         const int64_t nb = src0->ne[0] / QK8_0;
+@@ -3837,6 +3990,35 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+     a.y_silu     = y_silu;
+     a.n_silu     = n_silu;
+     a.s_silu_tok = s_silu_tok;
++    if (src0->type == GGML_TYPE_Q5_K && dst->op == GGML_OP_MUL_MAT) {
++        const char * W_q8r = nullptr;
++        if (kg_q5_q8r_prepare(ctx.device, src0, &W_q8r)) {
++            GGML_ASSERT(!a.fused_out || src1->ne[1] <= 4);
++            a.W = W_q8r;
++            a.x = (const float *) src1->data;
++            a.y = (float *) dst->data;
++            a.nb = (int) (src0->ne[0] / QK8_0);
++            a.row_stride = (int64_t) a.nb * 34;
++            a.nrows = (int) src0->ne[1];
++            a.n_used = 1;
++            a.ne11 = 1;
++            a.s_x_tok = (int64_t) (src1->nb[1] / sizeof(float));
++            a.s_y_tok = (int64_t) (dst->nb[1] / sizeof(float));
++            if (tail) {
++                a.t_experts = tr.experts;
++                a.t_escale  = tr.escale;
++                a.t_weights = tr.weights;
++                a.t_g       = tr.g;
++                a.t_dst     = (float *) tr.dst->data;
++                a.t_ne      = tr.ne;
++                a.t_sd      = (int64_t) (tr.dst->nb[1] / sizeof(float));
++                tr.down_done = true;
++            }
++            const auto & dev = ggml_cuda_info().devices[ctx.device];
++            kg_launch_q8r(a, (int) src1->ne[1], dev.cc, dev.nsm, ctx.stream());
++            return;
++        }
++    }
+     if (dst->op == GGML_OP_MUL_MAT && src1->ne[1] > 1 &&
+             (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_IQ4_XS)) {
+         GGML_ASSERT(!a.fused_out);
+@@ -4169,20 +4351,23 @@ bool ggml_cuda_kepler_gemv_glu_supported(const ggml_tensor * up, const ggml_tens
+         return false;
+     }
+     const ggml_tensor * w = up->src[0], * wg = gate->src[0];
++    const bool q5_q8r_glu = up->op == GGML_OP_MUL_MAT && w->type == GGML_TYPE_Q5_K && wg->type == GGML_TYPE_Q5_K &&
++        ggml_cuda_kepler_q5_q8r_eligible(w) && ggml_cuda_kepler_q5_q8r_eligible(wg);
+     if (w->type != wg->type || !ggml_are_same_shape(w, wg) || !ggml_are_same_stride(w, wg) ||
+-            (w->type != GGML_TYPE_IQ4_XS && w->type != GGML_TYPE_Q8_0 && w->type != GGML_TYPE_Q4_K)) {
++            (w->type != GGML_TYPE_IQ4_XS && w->type != GGML_TYPE_Q8_0 && w->type != GGML_TYPE_Q4_K && !q5_q8r_glu)) {
+         return false;
+     }
+     if (!ggml_cuda_kepler_gemv_supported(w, up->src[1], up, cc) || !ggml_cuda_kepler_gemv_supported(wg, gate->src[1], gate, cc)) {
+         return false;
+     }
+     // several columns (speculative verification): only the q8r kernel takes them, up to 4
+-    if (up->op == GGML_OP_MUL_MAT && (up->src[1]->ne[1] > (w->type == GGML_TYPE_Q8_0 && kg_q8r_enabled() ? 4 : 1) ||
++    const bool as_q8r = (w->type == GGML_TYPE_Q8_0 && kg_q8r_enabled()) || q5_q8r_glu;
++    if (up->op == GGML_OP_MUL_MAT && (up->src[1]->ne[1] > (as_q8r ? 4 : 1) ||
+             up->src[1]->ne[2] != 1 || !ggml_is_contiguous(glu))) {
+         return false;
+     }
+-    const int64_t nb = w->ne[0] / (w->type == GGML_TYPE_Q8_0 ? QK8_0 : QK_K);
+-    if ((w->type == GGML_TYPE_Q8_0 && nb % 64 != 0) || (w->type == GGML_TYPE_Q4_K && nb < kg_narrow_nb())) {
++    const int64_t nb = w->ne[0] / ((w->type == GGML_TYPE_Q8_0 || q5_q8r_glu) ? QK8_0 : QK_K);
++    if (((w->type == GGML_TYPE_Q8_0 || q5_q8r_glu) && nb % 64 != 0) || (w->type == GGML_TYPE_Q4_K && nb < kg_narrow_nb())) {
+         return false; // wide-row kernels only
+     }
+     return ggml_are_same_shape(glu, up) && glu->nb[0] == sizeof(float) && glu->nb[1] % sizeof(float) == 0 &&
+@@ -4217,6 +4402,28 @@ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tenso
+         a.ne11     = (int) src1->ne[1];
+         channels   = (int) (ids->ne[0] * src1->ne[2]);
+     }
++    if (src0->type == GGML_TYPE_Q5_K && up->op == GGML_OP_MUL_MAT) {
++        const char * w_up = nullptr, * w_gate = nullptr;
++        const bool r_up = kg_q5_q8r_prepare(ctx.device, src0, &w_up);
++        const bool r_gate = kg_q5_q8r_prepare(ctx.device, gate->src[0], &w_gate);
++        GGML_ASSERT(r_up && r_gate && "q5->q8r GLU: both weights must repack");
++        a.W  = w_up;
++        a.W2 = w_gate;
++        a.nb = (int) (src0->ne[0] / QK8_0);
++        a.row_stride = (int64_t) a.nb * 34;
++        a.s_x_tok = (int64_t) (src1->nb[1] / sizeof(float));
++        a.s_y_tok = (int64_t) (glu->nb[1] / sizeof(float));
++        kg_moe_tail_req & tr = g_kg_moe_tail_req[ctx.device];
++        if (tr.active && !tr.gd_done && tr.gd_x == src1->data && src1->ne[0] == tr.gd_n && src1->ne[1] <= 4 &&
++                (src1->ne[1] == 1 || a.s_x_tok == tr.gd_sx)) {
++            a.gd_w   = tr.gd_w;
++            a.gd_n   = tr.gd_n;
++            a.gd_out = tr.g;
++            tr.gd_done = true;
++        }
++        kg_launch_q8r_glu(a, (int) src1->ne[1], ggml_cuda_info().devices[ctx.device].nsm, ctx.stream());
++        return;
++    }
+     if (src0->type == GGML_TYPE_Q8_0 && up->op == GGML_OP_MUL_MAT) {
+         const bool r_up = ggml_cuda_kepler_q8r_prepare(ctx.device, src0);
+         const bool r_gate = ggml_cuda_kepler_q8r_prepare(ctx.device, gate->src[0]);
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cuh b/ggml/src/ggml-cuda/kepler-gemv.cuh
+index e1fbb33..143a69b 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cuh
++++ b/ggml/src/ggml-cuda/kepler-gemv.cuh
+@@ -17,6 +17,8 @@ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tenso
+ bool ggml_cuda_kepler_q8r_prepare(int device, const ggml_tensor * src0);
+ bool ggml_cuda_kepler_q8r_is(const ggml_tensor * t);
+ void ggml_cuda_kepler_q8r_forget(const void * base, size_t size);
++bool ggml_cuda_kepler_q5_q8r_eligible(const ggml_tensor * src0);
++void ggml_cuda_kepler_q5_q8r_forget(int device, const void * base, size_t size);
+ void ggml_cuda_kepler_sketch_forget(int device, const void * base, size_t size);
+ void ggml_cuda_kepler_sketch_host_free(const void * base, size_t size);
+ bool ggml_cuda_kepler_sketch_get(int device, cudaStream_t stream, const void * src, size_t offset, size_t size,
+-- 
+2.34.1
+

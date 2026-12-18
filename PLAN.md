@@ -4,14 +4,14 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-17, patches up to 0062)
+## Status (2026-12-17, patches up to 0063)
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
   original MTP head (the unsloth Dec-7 head does not help n-max 1). K40m CPU x16, K40c CPU 00:06.0 x4, Celeron G1610.
-- llama-bench tg128 **47.48** (d0, 0062 +5.89 % over 0061), 42.85 (d8192, 0048-0050); pp512 ~245-250; pp2/pp3/pp4 29.6 / **35.7** / **42.9** ms (0062: `pp3` **84.05 t/s**).
-  `llama-server` **plain decode (no MTP)** warm r2+r3 mean: **50.16 t/s** (`49.70-50.31`, first time > 50 t/s WITHOUT speculation!).
-  CLI MTP (0062, byte-identical MD5 vs 0061): `p1` 53.73 -> **55.93 t/s** (+4.10 %), `p2` 56.07 -> **58.57 t/s** (+4.46 %).
-  `llama-server` MTP (`srvhash` 3x3 warm r2+r3 mean after 0062): **59.14 t/s** (`57.62-61.48`, **+4.08 %** over 0061, **+7.64 %** over 0060; KLD `Mean ln(PPL/base) = 0.000263`, `Cor 99.98 %`, `Same top-1 = 100.000 %`, 4/4 CLI greedy + `temp=0.8/top-k/top-p/min-p/penalties` byte-identical);
-  variable-length `p_min`-gated n-max 2 recovered from 19.55 -> **45.55 t/s** (2.33x, 0058+0059).
+- llama-bench tg128 **47.48** (d0, 0062 +5.89 %), 42.85 (d8192, 0048-0050); pp512 ~245-250; pp2/pp3/pp4 29.6 / **35.7** / **42.9** ms.
+  `llama-server` **plain decode (no MTP)** warm r2+r3 mean: **50.16 t/s** (`49.70-50.31`, > 50 t/s without speculation!).
+  CLI MTP (0063, byte-identical MD5 vs 0062): `p1` 55.95 -> **56.57 t/s** (`dur(g)` 3.97 -> **3.45 ms/call**, -13.2 %), `p2` 58.67 -> **59.46 t/s** (+1.36 %).
+  `llama-server` **MTP `n-max 1`** (`srvhash` 3x3 warm r2+r3 mean after 0063): **60.24 t/s** (`58.57-62.47`, **+1.86 %** over 0062, **+9.65 %** over 0060; **first time > 60 t/s average on 2x K40!**);
+  `p_1`-gated `n-max 2` (`KG_MTP_P_NEXT=0.90/0.95`): recovered `p1` 45.55 -> **53.80 t/s** (+18.1 % over `p_min`), `p2` 49.52 -> **55.16 t/s** (still behind `n-max 1` on original MTP head; opt-in ready for Dec-7 head).
 - Stock unsloth UD-IQ4_XS for comparison: tg 27.5 (its IQ4_XS gate/up miss our Kepler GEMV paths).
 
 ## Limits (per token, `-sm tensor -ts 50/50`)
@@ -157,9 +157,13 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
        `llama-server` **MTP `n-max 1`** warm mean `56.82 ->` **`59.14 t/s` (+4.08 %, p3 `61.48`)**;
        CLI MTP `p1` `53.73 ->` **`55.93` (+4.10 %)**, `p2` `56.07 ->` **`58.57 t/s` (+4.46 %)**.)
        **2-bit bit-plane sketch for TARGET `lm_head`**.
-22. [ ] **Repack `blk.40` (1-layer MTP head) dense `Q5_K -> Q8_0 (q8r)` at load time**: 17 dense/HC/shexp/`eh_proj`
-       weights (38.25 MB total -> ~27 MB/card in `q8r`, lossless) unlock `q8r_t2` + `q8r_narrow_t2` + HC/shexp fusions
-       and eliminate the `eh_proj` (`NC=8`) `mmvq` fallback on 80-97 % of draft steps.
+22. [x] (0063: **DONE**, default ON, `KG_Q5_Q8R=0` disables — lazily converts dense `Q5_K` `MUL_MAT` weights [the 17 `blk.40`
+       mats = 38.25 MB -> ~27 MB/card in `q8r`, freed in `buffer_free_buffer`, `kg_q5_to_q8r_rows` `REG:29 STACK:0`]
+       unlocking `q8r`/`q8r_t2`/`q8r_narrow_t2`/`q8r_glu`/`q8r_hc_pre`/`hc_down_inject` fusions and `eh_proj` `NC=8`.
+       **Speed (100 % byte-identical MD5):** `p1` `55.95 ->` **`56.57 t/s`** [`dur(g)` `3.97 -> 3.45 ms/call`, `-13.2 %`],
+       `p2` `58.67 ->` **`59.46 t/s` (+1.36 %)**; **`llama-server` MTP `n-max 1` warm mean `59.14 -> 60.24 t/s` (+1.86 %,
+       p3 `62.47` — first time > 60 t/s average on 2x K40!)**.)
+       **Repack `blk.40` (1-layer MTP head) dense `Q5_K -> Q8_0 (q8r)` at load time**.
 23. [ ] **Gate 2nd MTP draft on `p_1` (not `p_2`) + online calibrator + Suffix Automaton (`SAM` / `SuffixDecoding`) hybrid**
        after 0056-0062 (`pp3` 35.7 ms, `pp4` 42.9 ms, 0 graph rebuilds):
        - Launch 2nd draft only when `p_1 >= p_next` (`KG_MTP_P_NEXT` in 0063) -> eliminates wasted 2nd drafts; re-test
@@ -228,6 +232,7 @@ RESULTS.md. Work through the queue without asking between items (owner); push af
 
 
 ## Done / closed (details in RESULTS.md)
+- 2026-12-17: **0063** repack dense `Q5_K` (`blk.40` MTP head) to `q8r` at first use (`KG_Q5_Q8R=1`, default ON, `STACK:0`, ~27 MB/card) + opt-in `KG_MTP_P_NEXT` (`p_1` gate before launching 2nd draft): draft `dur(g)` `3.97 -> 3.45 ms/call` (`-13.2 %`), byte-identical CLI MTP `p1 56.57` / `p2 59.46`, **`llama-server` MTP warm mean `59.14 -> 60.24 t/s` (+1.86 %, p3 `62.47` — first time > 60 t/s average!)**; `KG_MTP_P_NEXT` lifted `n-max 2` `p1 45.55 -> 53.80` / `p2 49.52 -> 55.16 t/s` (still < `n-max 1` on original head).
 - 2026-12-17: **0062** 2-bit Lloyd-Max bit-plane sketch for TARGET `lm_head` (`KG_TARGET_SKETCH=1`, default ON; +31.8 MB/card sharing draft sign plane, 480 exact `q6_K` rescored cands/card = 960 total, calibrated finite tail, all kernels `STACK:0 LOCAL:0`; KLD `Mean ln(PPL/base) = 0.000263`, `Cor 99.98 %`, `Same top-1 = 100.000 %`; 4/4 CLI greedy + `temp=0.8/penalties` byte-identical MD5): `llama-bench tg128` `44.84 ->` **`47.48 t/s` (+5.89 %)**, `llama-server` **plain** **`50.16 t/s`** (>50 t/s without MTP!), **`llama-server` MTP** `56.82 ->` **`59.14 t/s` (+4.08 %, p3 `61.48`)**.
 - 2026-12-17: **0061** fused F16 MoE router `[2048 x 256]` + late-softmax top-8 (`KG_ROUTER_F16=1`, default ON; 42 MB/card F16 cache, all 4 kernels `NC=1..4` `STACK:0 LOCAL:0`, KLD `Same top-1 = 100.000 %` on `ub=1,2`): `llama-server` MTP warm mean `54.94 ->` **`56.82 t/s` (+3.42 %, p3 `59.07`)**; `llama-bench` `tg128` `43.98 ->` **`44.92` (+2.14 %)**, `pp3` **`81.72` (+2.24 %)**, `pp4` **`93.31` (+8.58 %)**; CLI MTP `p1` `52.47 ->` **`55.77 t/s`**.
 - 2026-12-17: **0060** deferred AllReduce `ld.cv` acquire (drops 3rd system fence) + 4 flags + opt-in `KG_AR_FMT=1/2` (LL-64 negative on K40c x4; FP16/BF16 half-wire +0.3-0.5 % end-to-end so default exact F32): `llama-server` MTP warm mean 54.43 -> **54.94 t/s (+0.94 %)**, plain server **46.37 t/s**; all 9 `kg_ar_*` kernels `STACK:0 LOCAL:0`.

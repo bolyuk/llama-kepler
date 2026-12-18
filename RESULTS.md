@@ -1118,4 +1118,37 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
     - **MTP `n-max 1`:** `56.82 ->` **`59.14 t/s` (`+4.08 %`)**! Per-prompt warm r2/r3: p1 `57.62 / 58.35`, p2 `58.04 / 57.93`, p3 **`61.48 / 61.41 t/s`**.
     - **Plain decode (NO MTP):** `46.37 (0060) ->` **`50.16 t/s`** (`50.31 / 50.18 / 50.30 / 49.70 / 50.24 / 50.25` — **first time breaking 50 t/s without speculative decoding!**).
 
-**Fastest config now (2026-12-17, patches up to 0062):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **`llama-server` MTP 59.14 t/s** (warm 3x3 mean, `57.62-61.48`, **+4.08 %** over 0061, **+7.64 %** over 0060), **`llama-server` plain (no MTP) 50.16 t/s** (> 50 t/s without speculation!), **CLI MTP `p2` 58.57 / `p1` 55.93 t/s** (byte-identical), `llama-bench tg128 @ d0` **47.48**, `pp3` **84.05 t/s** (`35.7 ms`), `@ d8192` 42.85, pp512 ~250. Earlier: 0061 server MTP 56.82; 0060 server MTP 54.94 / plain 46.37; 0058 server MTP 54.43; 0056 CLI MTP 52.02; 0046 CLI MTP 50.0-50.1; 0034-0037 MTP 46.0-46.6; layer split started at 35.1.
+### Patch 0063: repack dense `Q5_K` (`blk.40` MTP head) to `q8r` + `KG_MTP_P_NEXT` (`p_1` gate) (2026-12-17)
+- PLAN items 22 & 23:
+  - **`KG_Q5_Q8R=1` (default ON, `0` disables):** lazily converts dense `Q5_K` `MUL_MAT` weights (Qwen4 `blk.40` MTP
+    head: 17 mats = 38.25 MB total -> ~27 MB/card in `q8r`, freed in `buffer_free_buffer`; `kg_q5_to_q8r_rows`
+    `REG:29 STACK:0 LOCAL:0`) into `q8r` layout on first use, unlocking `q8r` / `q8r_t2` / `q8r_narrow_t2` / `q8r_glu` /
+    `q8r_hc_pre` / `hc_down_inject` fusions and handling `eh_proj` (`NC=8`) via `q8r_t2` instead of slow `mmvq`.
+  - **`KG_MTP_P_NEXT` (opt-in, default `0.0`):** in `common/speculative.cpp`, checks `cur_p->data[0].p < p_next` BEFORE
+    launching the next draft step so uncertain `p_1` skips draft step 2 completely (0 wasted 2nd drafts).
+- End-to-end A/B (`KG_Q5_Q8R=0` vs `1`, tensor 50/50, `KG_XR=0`, `KG_MTP_SKETCH=1`):
+  - **CLI MTP `n-max 1` (100 % byte-identical MD5):**
+    - `p1`: `55.95 ->` **`56.57 t/s`** (`dur(g)` draft head `575.8 ->` **`503.2 ms`**, **`3.97 -> 3.45 ms/call`, `-13.2 %`**), MD5 `a425a07c...`
+    - `p2`: `58.67 ->` **`59.46 t/s` (`+1.36 %`, `-0.44 ms/step`)**, `123/134`, MD5 `cd46cead...`
+  - **`llama-server` MTP `n-max 1` (`srvhash.sh` 3x3 warm r2+r3 mean):** `59.14 ->` **`60.24 t/s` (`+1.86 %`)** —
+    **first time breaking 60 t/s average on 2x K40!** Per-prompt warm r2/r3: p1 `58.57 / 59.31`, p2 `59.37 / 59.28`,
+    p3 **`62.45 / 62.47 t/s`** (cold r1: `52.15 / 56.97 / 61.18`).
+  - **`n-max 2` + `KG_MTP_P_NEXT` sweep (original MTP head, `KG_Q5_Q8R=1`):**
+    - `p1`: `p_min=0.70` (0059) `45.55` -> `KG_MTP_P_NEXT=0.90` **`53.80 t/s` (`+18.1 %`)**, `0.95` `52.71 t/s`.
+    - `p2`: `p_next=0.0` `56.00` (`71.0 %` acc), `0.85` `54.61` (`78.6 %`), `0.90` `54.51` (`78.4 %`), `0.95` `55.16` (`80.0 %`).
+    - Verdict: `p_1` gating is far better than `p_min`, but on the original MTP head 2nd-draft conditional accept (~53-63 %)
+      sits at/below breakeven vs `n-max 1` (`59.46` / `56.57 t/s`), so `n-max 1` remains fastest; `KG_MTP_P_NEXT` kept opt-in
+      for Dec-7 head evaluation.
+
+### Microbenches: bit-exact `0x4B000000` dequant, `qsa_dec_v2`, 6-bit `q6r` (2026-12-17)
+- **`bench/b2f_bench.cu` (`0x4B000000 | (q ^ 0x80) - 8388736.0f` vs `I2F` on `[6144 x 2048]` `q8r_t2`):**
+  - **100 % bit-exact (`max_diff = 0.00e+00`)!**
+  - `K40m`: `NC=1` `69.25 ->` **`63.96 us` (`-7.6 %`)**, `NC=2` `75.53 ->` **`66.90 us` (`-11.4 %`)**!
+  - `K40c`: `NC=1` `70.62 ->` **`64.61 us` (`-8.5 %`)**, `NC=2` `76.31 ->` **`67.99 us` (`-10.9 %`)**!
+- **`bench/qsa_dec_v2.cu` (`B=4` double-buffered QSA sparse decode, `D=256 GQA=8 n_rows=2112` = 2.16 MB):**
+  - `NSPLITS=60`: `68.84 us` K40m / `69.39 us` K40c (`REG:46 STACK:0`, `max_err = 1.86e-8`) vs `97 us` stock `flash_attn_tile` on K40m.
+- **`bench/q6r_bench.cu` (6-bit linear dense `ql` 4-bit + `qh` 2-bit + `PRMT`, 6.5 bpw, 10.22 vs 13.37 MB, all `STACK:0`):**
+  - `K40m`: `NC=1` **`61.06 us` (`167.4 GB/s`, `-11.8 %` vs `I2F` `q8r`)**, `NC=2` `70.43 us`, `NC=4` `101.76 us` (`max_err = 8.77e-5`).
+  - `K40c`: `NC=1` **`61.71 us` (`165.7 GB/s`)**, `NC=2` `70.60 us`, `NC=4` `102.62 us`.
+
+**Fastest config now (2026-12-17, patches up to 0063):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, K40m CPU x16 + K40c CPU x4: **`llama-server` MTP 60.24 t/s** (warm 3x3 mean, `58.57-62.47`, **first time > 60 t/s average**, **+9.65 %** over 0060!), **`llama-server` plain (no MTP) 50.16 t/s**, **CLI MTP `p2` 59.46 / `p1` 56.57 t/s** (byte-identical), `llama-bench tg128 @ d0` **47.48**, `pp3` **84.05 t/s** (`35.7 ms`), `@ d8192` 42.85, pp512 ~250. Earlier: 0062 server MTP 59.14; 0061 56.82; 0060 54.94 / plain 46.37; 0058 54.43; 0056 CLI MTP 52.02; 0046 50.0-50.1; layer split started at 35.1.
