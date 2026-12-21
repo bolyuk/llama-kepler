@@ -1,0 +1,412 @@
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index c85685f..5804b20 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -2508,6 +2508,204 @@ static void kg_launch_q8r_t2_cfg(const kg_args & a, const int nsm, cudaStream_t
+ 
+ // launch configs from bench/q8r.cu (us, K40c / K40m): [2048 x 12288] NW2 RB4 109 / NW1 RB4 125, [4096 x 2048] NW2 RB4 44 /
+ // NW2 RB2 47, [8192 x 260] NW2 RB2 17 / 17, [2048 x 512] NW2 RB2 8.8 / 8.8, [256 x 8192] narrow NW4 RPW1 14.5 / 15.7
++
++// ---------------------------------------------------------------------------
++// Kepler Patch 0071: single-pass x-reuse q8r GEMV kernels (NB=64 & NB=256)
++//   - kepler_gemv_q8r_exact_xr<2,4,8>     : K=2048, NC=1, xv[8] loaded once per 4 rows, 2-row batched LDGs (230 GB/s!)
++//   - kepler_gemv_q8r_exact_t2<16,10,2>   : K=8192, NC=1, 1-wave 26x512 for hc_down_inject [8192x260] (80x/tok)
++//   - kepler_gemv_q8r_exact_t2_nc2<8,6>   : K=2048, NC=2, non-persistent 2 thr/q8-blk (183/200 GB/s K40m/K40c)
++// KG_Q8R_EXACT=0 disables all three (plus multi-matrix variants below).
++// ---------------------------------------------------------------------------
++static bool kg_q8r_exact_enabled() {
++    static const bool en = [] {
++        const char * e = getenv("KG_Q8R_EXACT");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return en;
++}
++
++template <int NW, int RB, int MINB>
++static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_exact_xr(const kg_args a) {
++    static_assert(NW == 2 && (RB % 2) == 0, "exact_xr expects NW==2 and even RB");
++    constexpr int NB = 64;
++    constexpr int64_t RS = NB * 34;
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int b    = threadIdx.x;
++    const int row0 = blockIdx.x * RB;
++    const int nrows = a.nrows;
++
++    float4 xv[8];
++    const float4 * xp = (const float4 *) (a.x + 32*b);
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        xv[i] = __ldg(xp + i);
++    }
++
++    __shared__ float red[NW][RB];
++#pragma unroll
++    for (int r = 0; r < RB; r += 2) {
++        uint4 q[2][2];
++        float d[2];
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const char * rp = a.W + (int64_t) min(row0 + r + j, nrows - 1) * RS;
++            d[j] = __half2float(__ldg((const half *) rp + b));
++            const uint4 * qp = (const uint4 *) (rp + 2*NB + 32*b);
++            q[j][0] = __ldg(qp);
++            q[j][1] = __ldg(qp + 1);
++        }
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const uint32_t w[8] = {q[j][0].x, q[j][0].y, q[j][0].z, q[j][0].w, q[j][1].x, q[j][1].y, q[j][1].z, q[j][1].w};
++            float s = 0.0f;
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                float f0, f1, f2, f3;
++                kg_i8x4_to_f4(w[i], f0, f1, f2, f3);
++                s = fmaf(f0, xv[i].x, s); s = fmaf(f1, xv[i].y, s); s = fmaf(f2, xv[i].z, s); s = fmaf(f3, xv[i].w, s);
++            }
++            const float v = warp_reduce_sum(d[j] * s);
++            if (lane == 0) {
++                red[warp][r + j] = v;
++            }
++        }
++    }
++    __syncthreads();
++    if (threadIdx.x < RB) {
++        const int r = threadIdx.x;
++        if (row0 + r < nrows) {
++            const float v = red[0][r] + red[1][r];
++            kg_store(a, a.y, row0 + r, v, 0);
++        }
++    }
++}
++
++template <int NW, int RB, int MINB>
++static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_exact_t2(const kg_args a) {
++    static_assert(NW == 16 && (RB % 2) == 0, "exact_t2 expects NW==16 (NB=256) and even RB");
++    constexpr int NB = NW * 16;
++    constexpr int64_t RS = NB * 34;
++    const int tid  = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int b    = warp * 16 + (lane >> 1);
++    const int hb   = lane & 1;
++    const int row0 = blockIdx.x * RB;
++    const int nrows = a.nrows;
++    const int qoff = 2*NB + 32*b + 16*hb;
++
++    float4 xv[4];
++    const float4 * xp = (const float4 *) (a.x + 32*b + 16*hb);
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        xv[i] = __ldg(xp + i);
++    }
++
++    __shared__ float red[NW][RB];
++#pragma unroll
++    for (int r = 0; r < RB; r += 2) {
++        uint4 q[2];
++        float d[2];
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const char * rp = a.W + (int64_t) min(row0 + r + j, nrows - 1) * RS;
++            d[j] = __half2float(__ldg((const half *) rp + b));
++            q[j] = __ldg((const uint4 *) (rp + qoff));
++        }
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const uint32_t w[4] = {q[j].x, q[j].y, q[j].z, q[j].w};
++            float s = 0.0f;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                float f0, f1, f2, f3;
++                kg_i8x4_to_f4(w[i], f0, f1, f2, f3);
++                s = fmaf(f0, xv[i].x, s); s = fmaf(f1, xv[i].y, s); s = fmaf(f2, xv[i].z, s); s = fmaf(f3, xv[i].w, s);
++            }
++            const float v = warp_reduce_sum(d[j] * s);
++            if (lane == 0) {
++                red[warp][r + j] = v;
++            }
++        }
++    }
++    __syncthreads();
++    if (tid < RB) {
++        if (row0 + tid < nrows) {
++            float v = 0.0f;
++#pragma unroll
++            for (int w = 0; w < NW; ++w) {
++                v += red[w][tid];
++            }
++            kg_store(a, a.y, row0 + tid, v, 0);
++        }
++    }
++}
++
++template <int RB, int MINB>
++static __global__ void __launch_bounds__(128, MINB) kepler_gemv_q8r_exact_t2_nc2(const kg_args a) {
++    static_assert((RB % 2) == 0, "exact_t2_nc2 expects even RB");
++    constexpr int NW = 4, NB = 64;
++    constexpr int64_t RS = NB * 34;
++    const int tid  = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int b    = warp * 16 + (lane >> 1);
++    const int hb   = lane & 1;
++    const int row0 = blockIdx.x * RB;
++    const int nrows = a.nrows;
++    const int qoff = 2*NB + 32*b + 16*hb;
++
++    float4 xv0[4], xv1[4];
++    const float4 * xp0 = (const float4 *) (a.x + 32*b + 16*hb);
++    const float4 * xp1 = (const float4 *) (a.x + a.s_x_tok + 32*b + 16*hb);
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        xv0[i] = __ldg(xp0 + i);
++        xv1[i] = __ldg(xp1 + i);
++    }
++
++    __shared__ float red[NW][RB][2];
++#pragma unroll
++    for (int r = 0; r < RB; r += 2) {
++        uint4 q[2];
++        float d[2];
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const char * rp = a.W + (int64_t) min(row0 + r + j, nrows - 1) * RS;
++            d[j] = __half2float(__ldg((const half *) rp + b));
++            q[j] = __ldg((const uint4 *) (rp + qoff));
++        }
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const uint32_t w[4] = {q[j].x, q[j].y, q[j].z, q[j].w};
++            float s0 = 0.0f, s1 = 0.0f;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                float f0, f1, f2, f3;
++                kg_i8x4_to_f4(w[i], f0, f1, f2, f3);
++                s0 = fmaf(f0, xv0[i].x, s0); s0 = fmaf(f1, xv0[i].y, s0); s0 = fmaf(f2, xv0[i].z, s0); s0 = fmaf(f3, xv0[i].w, s0);
++                s1 = fmaf(f0, xv1[i].x, s1); s1 = fmaf(f1, xv1[i].y, s1); s1 = fmaf(f2, xv1[i].z, s1); s1 = fmaf(f3, xv1[i].w, s1);
++            }
++            const float v0 = warp_reduce_sum(d[j] * s0);
++            const float v1 = warp_reduce_sum(d[j] * s1);
++            if (lane == 0) {
++                red[warp][r + j][0] = v0;
++                red[warp][r + j][1] = v1;
++            }
++        }
++    }
++    __syncthreads();
++    if (tid < RB * 2) {
++        const int r = tid % RB;
++        const int c = tid / RB;
++        if (row0 + r < nrows) {
++            const float v = red[0][r][c] + red[1][r][c] + red[2][r][c] + red[3][r][c];
++            kg_store(a, a.y + c * a.s_y_tok, row0 + r, v, c);
++        }
++    }
++}
++
+ template <int NC>
+ static void kg_launch_q8r_nc(const kg_args & a, const int cc, const int nsm, cudaStream_t stream) {
+     if (a.nb == 8 || a.nb == 16) {
+@@ -2539,6 +2737,23 @@ static void kg_launch_q8r_nc(const kg_args & a, const int cc, const int nsm, cud
+     static const int cfg_env = getenv("KG_Q8R_CFG") ? atoi(getenv("KG_Q8R_CFG")) : -1; // tuning override
+     static const int cfg_mc_env = getenv("KG_Q8R_MC_CFG") ? atoi(getenv("KG_Q8R_MC_CFG")) : -1; // tuning override, NC > 1
+     int cfg = NC > 1 && cfg_mc_env >= 0 ? cfg_mc_env : cfg_env;
++    if (cfg < 0 && kg_q8r_exact_enabled()) {
++        if constexpr (NC == 1) {
++            if (a.nb == 64 && !a.fused_out && a.nrows >= 1024) {
++                kepler_gemv_q8r_exact_xr<2, 4, 8><<<(a.nrows + 3)/4, 64, 0, stream>>>(a);
++                return;
++            }
++            if (a.nb == 256 && a.nrows >= 128 && a.nrows <= 300) {
++                kepler_gemv_q8r_exact_t2<16, 10, 2><<<(a.nrows + 9)/10, 512, 0, stream>>>(a);
++                return;
++            }
++        } else if constexpr (NC == 2) {
++            if (a.nb == 64 && !a.fused_out && a.nrows >= 1024) {
++                kepler_gemv_q8r_exact_t2_nc2<8, 6><<<(a.nrows + 7)/8, 128, 0, stream>>>(a);
++                return;
++            }
++        }
++    }
+     if (cfg < 0 && kg_q8r_t2_enabled()) {
+         if (a.nb == 64 && !a.fused_out) {
+             if constexpr (NC == 2) {
+@@ -4429,6 +4644,149 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2_multi(c
+     }
+ }
+ 
++
++template <int RB, int MINB>
++static __global__ void __launch_bounds__(64, MINB) kepler_gemv_q8r_multi_xr(const kg_multi_args a) {
++    static_assert((RB % 2) == 0, "multi_xr expects even RB");
++    constexpr int NW = 2, NB = 64;
++    constexpr int64_t RS = NB * 34;
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int b    = threadIdx.x;
++
++    float4 xv[8];
++    const float4 * xp = (const float4 *) (a.x + 32*b);
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        xv[i] = __ldg(xp + i);
++    }
++
++    const int bid  = blockIdx.x;
++    const bool is0 = bid < a.ng0;
++    const bool is1 = !is0 && (a.n_mats == 2 || bid < a.ng1);
++    const int row0 = (is0 ? bid : (is1 ? bid - a.ng0 : bid - a.ng1)) * RB;
++    const int nr   = is0 ? a.nr0 : (is1 ? a.nr1 : a.nr2);
++    const char * W = is0 ? a.W0  : (is1 ? a.W1  : a.W2);
++
++    __shared__ float red[NW][RB];
++#pragma unroll
++    for (int r = 0; r < RB; r += 2) {
++        uint4 q[2][2];
++        float d[2];
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const char * rp = W + (int64_t) min(row0 + r + j, nr - 1) * RS;
++            d[j] = __half2float(__ldg((const half *) rp + b));
++            const uint4 * qp = (const uint4 *) (rp + 2*NB + 32*b);
++            q[j][0] = __ldg(qp);
++            q[j][1] = __ldg(qp + 1);
++        }
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const uint32_t w[8] = {q[j][0].x, q[j][0].y, q[j][0].z, q[j][0].w, q[j][1].x, q[j][1].y, q[j][1].z, q[j][1].w};
++            float s = 0.0f;
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                float f0, f1, f2, f3;
++                kg_i8x4_to_f4(w[i], f0, f1, f2, f3);
++                s = fmaf(f0, xv[i].x, s); s = fmaf(f1, xv[i].y, s); s = fmaf(f2, xv[i].z, s); s = fmaf(f3, xv[i].w, s);
++            }
++            const float v = warp_reduce_sum(d[j] * s);
++            if (lane == 0) {
++                red[warp][r + j] = v;
++            }
++        }
++    }
++    __syncthreads();
++    if (threadIdx.x < RB) {
++        const int r = threadIdx.x;
++        const int bid2  = blockIdx.x;
++        const bool j0   = bid2 < a.ng0;
++        const bool j1   = !j0 && (a.n_mats == 2 || bid2 < a.ng1);
++        const int rr0   = (j0 ? bid2 : (j1 ? bid2 - a.ng0 : bid2 - a.ng1)) * RB;
++        const int nnr   = j0 ? a.nr0 : (j1 ? a.nr1 : a.nr2);
++        if (rr0 + r < nnr) {
++            float * y_base = j0 ? a.y0 : (j1 ? a.y1 : a.y2);
++            y_base[rr0 + r] = red[0][r] + red[1][r];
++        }
++    }
++}
++
++template <int RB, int MINB>
++static __global__ void __launch_bounds__(128, MINB) kepler_gemv_q8r_multi_t2_nc2(const kg_multi_args a) {
++    static_assert((RB % 2) == 0, "multi_t2_nc2 expects even RB");
++    constexpr int NW = 4, NB = 64;
++    constexpr int64_t RS = NB * 34;
++    const int tid  = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int b    = warp * 16 + (lane >> 1);
++    const int hb   = lane & 1;
++    const int qoff = 2*NB + 32*b + 16*hb;
++
++    float4 xv0[4], xv1[4];
++    const float4 * xp0 = (const float4 *) (a.x + 32*b + 16*hb);
++    const float4 * xp1 = (const float4 *) (a.x + a.s_x_tok + 32*b + 16*hb);
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        xv0[i] = __ldg(xp0 + i);
++        xv1[i] = __ldg(xp1 + i);
++    }
++
++    const int bid  = blockIdx.x;
++    const bool is0 = bid < a.ng0;
++    const bool is1 = !is0 && (a.n_mats == 2 || bid < a.ng1);
++    const int row0 = (is0 ? bid : (is1 ? bid - a.ng0 : bid - a.ng1)) * RB;
++    const int nr   = is0 ? a.nr0 : (is1 ? a.nr1 : a.nr2);
++    const char * W = is0 ? a.W0  : (is1 ? a.W1  : a.W2);
++
++    __shared__ float red[NW][RB][2];
++#pragma unroll
++    for (int r = 0; r < RB; r += 2) {
++        uint4 q[2];
++        float d[2];
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const char * rp = W + (int64_t) min(row0 + r + j, nr - 1) * RS;
++            d[j] = __half2float(__ldg((const half *) rp + b));
++            q[j] = __ldg((const uint4 *) (rp + qoff));
++        }
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const uint32_t w[4] = {q[j].x, q[j].y, q[j].z, q[j].w};
++            float s0 = 0.0f, s1 = 0.0f;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                float f0, f1, f2, f3;
++                kg_i8x4_to_f4(w[i], f0, f1, f2, f3);
++                s0 = fmaf(f0, xv0[i].x, s0); s0 = fmaf(f1, xv0[i].y, s0); s0 = fmaf(f2, xv0[i].z, s0); s0 = fmaf(f3, xv0[i].w, s0);
++                s1 = fmaf(f0, xv1[i].x, s1); s1 = fmaf(f1, xv1[i].y, s1); s1 = fmaf(f2, xv1[i].z, s1); s1 = fmaf(f3, xv1[i].w, s1);
++            }
++            const float v0 = warp_reduce_sum(d[j] * s0);
++            const float v1 = warp_reduce_sum(d[j] * s1);
++            if (lane == 0) {
++                red[warp][r + j][0] = v0;
++                red[warp][r + j][1] = v1;
++            }
++        }
++    }
++    __syncthreads();
++    if (tid < RB * 2) {
++        const int r = tid % RB;
++        const int c = tid / RB;
++        const int bid2  = blockIdx.x;
++        const bool j0   = bid2 < a.ng0;
++        const bool j1   = !j0 && (a.n_mats == 2 || bid2 < a.ng1);
++        const int rr0   = (j0 ? bid2 : (j1 ? bid2 - a.ng0 : bid2 - a.ng1)) * RB;
++        const int nnr   = j0 ? a.nr0 : (j1 ? a.nr1 : a.nr2);
++        if (rr0 + r < nnr) {
++            float * y_base        = j0 ? a.y0  : (j1 ? a.y1  : a.y2);
++            const int64_t s_y_tok = j0 ? a.sy0 : (j1 ? a.sy1 : a.sy2);
++            y_base[c * s_y_tok + rr0 + r] = red[0][r][c] + red[1][r][c] + red[2][r][c] + red[3][r][c];
++        }
++    }
++}
++
+ bool ggml_cuda_kepler_gemv_q8r_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats) {
+     if (n_mats < 2 || n_mats > 3) {
+         return false;
+@@ -4489,6 +4847,28 @@ bool ggml_cuda_kepler_gemv_q8r_multi(ggml_backend_cuda_context & ctx, ggml_tenso
+     a.sy0 = sys[0]; a.sy1 = sys[1]; a.sy2 = sys[2];
+ 
+     cudaStream_t stream = ctx.stream();
++    if (kg_q8r_exact_enabled()) {
++        if (nt == 1) {
++            constexpr int RB = 4;
++            a.ng0 = (a.nr0 + RB - 1) / RB;
++            a.ng1 = a.ng0 + (a.nr1 + RB - 1) / RB;
++            a.ng2 = a.ng1 + (n_mats > 2 ? (a.nr2 + RB - 1) / RB : 0);
++            const int total = n_mats == 2 ? a.ng1 : a.ng2;
++            kepler_gemv_q8r_multi_xr<RB, 8><<<total, 64, 0, stream>>>(a);
++            CUDA_CHECK(cudaGetLastError());
++            return true;
++        }
++        if (nt == 2) {
++            constexpr int RB = 8;
++            a.ng0 = (a.nr0 + RB - 1) / RB;
++            a.ng1 = a.ng0 + (a.nr1 + RB - 1) / RB;
++            a.ng2 = a.ng1 + (n_mats > 2 ? (a.nr2 + RB - 1) / RB : 0);
++            const int total = n_mats == 2 ? a.ng1 : a.ng2;
++            kepler_gemv_q8r_multi_t2_nc2<RB, 6><<<total, 128, 0, stream>>>(a);
++            CUDA_CHECK(cudaGetLastError());
++            return true;
++        }
++    }
+     const bool use_t2 = kg_q8r_t2_enabled() && ((nt == 2 && cc == 350) || nt >= 3);
+     if (use_t2) {
+         constexpr int RPW = 8;

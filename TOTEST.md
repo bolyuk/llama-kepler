@@ -7,16 +7,23 @@ against patches up to 0070 and the Celeron G1610). Status legend: **verified** =
 **refuted** = premise wrong, **pending** = needs the named check first.
 
 ## In flight (2026-12-21)
-- **0071 q8r_exact** (Gemini's unfinished commit, uncommitted in `kepler-gemv.cu`): 5 kernels (`exact_xr` NC=1 K=2048,
-  `exact_t2` hc_down_inject [8192 x 260], `exact_t2_nc2`, `multi_xr`, `multi_t2_nc2`), env `KG_Q8R_EXACT`.
-  A/B `/opt/llm/tmp/hwab.sh` (Xeon, alternating 0/1): llama-bench tg128 53.67/53.47 (0) vs 52.98/53.19 (1) = -0.9 %;
-  CLI MTP p1 62.55 -> 63.68, p2 67.22 -> 66.63, p3 56.81 -> 56.74. md5 of 1 == the pre-0070 references
-  (p1 `534c34c7`, p3 `4a51d8dc`), md5 of 0 (= 0070) differs on p1/p3 -> 0071 restores the exact numerics that 0070's
-  `t2_multi` shifted by 1 ULP. Next: per-kernel bit mask (prepared, `KG_Q8R_EXACT` = 1|2|4|8|16), keep only kernels
-  that do not lose, commit as 0071.
-- **New baseline after the Xeon E3-1220 v2 + 16 GB swap** (0070, `KG_Q8R_EXACT=0`): tg128 53.57 (was 50.26, +6.6 %),
-  pp512 256 (was ~250); K40m now PCIe Gen3 x16, K40c still Gen2 x4 (white slot 00:06.0). CLI / server numbers: see
-  hwab.log when done. Not yet done from the Stage 1 checklist: NVreg_EnablePCIeGen3 / StreamMemOps, GRUB flags,
+- **0071 q8r_exact** (Gemini's unfinished commit, still uncommitted in `kepler-gemv.cu` on the rig; diff saved as
+  `patches/wip-0071-q8r-exact.diff`): 5 kernels (`exact_xr` NC=1 K=2048, `exact_t2` hc_down_inject [8192 x 260],
+  `exact_t2_nc2`, `multi_xr`, `multi_t2_nc2`), env `KG_Q8R_EXACT` (default on, `0` off).
+  Full A/B `/opt/llm/tmp/hwab.sh` -> `hwab.log` (Xeon, alternating 0/1, 2026-12-21): **negative everywhere** -
+  llama-bench tg128 53.57 -> 53.09 (-0.9 %), pp512 256.3 -> 256.0; CLI MTP 6-prompt mean 62.78 -> 62.23 (-0.9 %);
+  server MTP (srvhash 3x3, r2+r3) 64.65 -> 64.37 (-0.4 %); server plain 54.87 -> 54.41 (-0.8 %).
+  md5: p2 identical; p1/p3/p5 of 1 match the older references, p4/p6 of 0 do -> both differ from the old outputs only
+  by argmax-tie flips, neither is "more exact" (an earlier note here claimed 0071 restores the pre-0070 numerics: wrong).
+  Server draft/accept counts differ slightly (p1 147/107 vs 144/110, p2 142/112 vs 143/111, p3 same).
+  Next (optional): per-kernel bit mask (`tools/q8r-exact-mask.py` patches the WIP: `KG_Q8R_EXACT` = 1|2|4|8|16, `1` =
+  all for compatibility) and a llama-bench tg128 per bit; the microbench gains (230.8 vs 200 GB/s NC=1 on the K40m)
+  did not survive end to end. If no single kernel wins: commit 0071 with default off (`KG_Q8R_EXACT_DEFAULT 0`) or
+  drop the diff, and record the negative in RESULTS/DONE.
+- **New baseline after the Xeon E3-1220 v2 + 16 GB swap** (0070, `KG_Q8R_EXACT=0`, hwab.log): **server MTP 64.65**
+  (was 61.7-62.1, +4.4 %), **server plain 54.87** (was 53.71, +2.2 %), CLI MTP p1 62.55 (60.69) / p2 67.22 (64.22) /
+  6-prompt mean 62.78, tg128 53.57 (50.26, +6.6 %), pp512 256 (~250), pp4 ~96 (noisy +-10). K40m now PCIe Gen3 x16,
+  K40c still Gen2 x4 (white slot 00:06.0). PLAN.md Status is still the Celeron numbers - update it with this. Not yet done from the Stage 1 checklist: NVreg_EnablePCIeGen3 / StreamMemOps, GRUB flags,
   setpci, AVX rebuild, PLE resident in RAM.
 - **PLE resident in RAM** (owner 2026-12-21, disk IO-pressure alert): `per_layer_token_embd` is 10.7 GiB IQ4_NL, read
   through mmap -> majflt during decode. Test `--no-mmap` (anonymous CPU buffer, ~11 GB of 16 GB RAM): RSS, free RAM,
