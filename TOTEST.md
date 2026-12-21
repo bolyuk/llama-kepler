@@ -28,6 +28,27 @@ against patches up to 0070 and the Celeron G1610). Status legend: **verified** =
 - **PLE resident in RAM** - closed 2026-12-21 (owner: leave RAM for context / prompt cache). +0..2.5 % on new text only,
   1.7-2 GB RAM left, swap used (RESULTS). PLE stays on demand-read mmap.
 
+## v5 claims (research PDF of 2026-12-21, `research/2026-12-21-verify-cost-and-mtp-acceptance.pdf`)
+Its 88-103 t/s target is an estimate with a 1.5 ms draft step and 2.5 ms per extra verify token. Its round model gives
+~25.7 ms for today's n-max 1, measured ~27.5 ms. Checked against our code and RESULTS:
+1. **B2 chain-tuned MTP head - first to test.** `zjj1993/Qwen4-35B-A3B-MTP-ChainTuned` exists on HF (v3, v5; Q8_0 GGUF, 2.0 GB
+   each, block 40 + shared embedding/output, same layout as the unsloth sidecar). Card: English step 1/2/3 = 78.0 / 69.5 /
+   62.5 % vs stock 78.4 / 47.5 / ~29 %; +9-10 % t/s on a 3090 Ti (Strata, 4 drafts). Not measured: Russian, the abliterated
+   target, llama.cpp. Test: graft blk.40 (`graft40.py`), n-max 1/2/3 with a `KG_MTP_P_NEXT` sweep. A 2nd draft pays only when
+   P(both accepted) > ~0.61-0.66 at today's costs, so expect a gain only with the gate or after a cheaper verify pass.
+   If step 2 improves here: train on our own target's outputs (recipe and dump tool on the card, < 1 h on a 3090).
+2. **A2 expert dedup**: useful criterion, dedup wins only if unique-byte share u(n) < bandwidth ratio r(n). Ours: 19-27 %
+   repeats at 2 tokens -> u(2) = 0.73-0.81; the first attempt was -3 %. Measure u(3), u(4) first, then x-in-smem microbench.
+3. **B3 adaptive length**: `KG_MTP_P_NEXT` already gates on top-1; entropy gate + offline simulator on logged
+   (p, entropy, accepted) is new and cheap. Do it after 1.
+4. **B5 block verification** (T > 0 only): needs the draft's true sampling distribution; check it against the sketch lm_head.
+5. **A3 TreeWY GDN / B4 micro-trees**: low priority; needs the GDN share of the 1 -> 4 token delta from a real profile.
+Already done or refuted here:
+- A1 float-bias int8 decode shared by all tokens = 0064 plus the multi-column q8r kernels; we have no dp4a / VMAD path. The LOP-mask
+  variant is not cheaper: LOP and PRMT have the same measured rate (~93 ops/clk/SMX, RESULTS "integer rates re-measured").
+- A4 hyper-connection fusion, graphs per batch width, register caps: done (0046 / 0060 / 0058). B1 Dec-7 head: tested, no gain at n-max 1.
+- "cc 3.7 = half a K80" is wrong for our K40c: 15 SMX with 128K registers.
+
 ## v4 claims to check first (cheap, no BF16 needed)
 1. (2026-12-21: exactness confirmed, speed inconclusive - next step is the fetch inside the production q8r kernel,
    see RESULTS.) **TMU int8 dequant: `tex1Dfetch<float4>` with `cudaReadModeNormalizedFloat` for q8r weights** (PDF priority 1,
