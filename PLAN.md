@@ -2,7 +2,7 @@
 
 Single-model project: anything that only helps this model is in scope (custom formats, hand-fused kernels, SASS).
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
-RESULTS.md; closed items and the patch log: DONE.md. Work through the queue without asking between items (owner); push after each finished item.
+RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
 ## Status (2026-12-18, patches up to 0070)
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
