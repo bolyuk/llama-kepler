@@ -1322,8 +1322,8 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   - warm passes: equal within 0.3 %. Disk reads in the first pass with mmap are only 14-27 MiB per request.
 - Cost: RSS 13.4-13.9 GB, MemAvailable 1.7-2.0 GB after 9 requests and still falling (the prompt cache `--cache-ram`
   defaults to 8 GiB), 45-397 MiB in swap. With mmap the same RAM holds the hot pages as evictable page cache.
-- Verdict: do not use `--lazy-mode off` for the 32k server on 16 GB. Untested alternative with the same upside and no
-  swap risk: read the PLE byte range into the page cache after start.
+- Verdict: do not use `--lazy-mode off` for the 32k server on 16 GB. Owner decision: PLE stays on
+  mmap, RAM is kept for context and the prompt cache.
 
 ### TMU int8 decode and BC4 (`bench/tmuq8.cu`, both cards, 2026-12-21)
 - **BC4: closed.** `cudaMallocArray` with SignedBlockCompressed4 returns `invalid argument` on both cards (driver API 11.4).

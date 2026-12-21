@@ -25,8 +25,8 @@ against patches up to 0070 and the Celeron G1610). Status legend: **verified** =
   6-prompt mean 62.78, tg128 53.57 (50.26, +6.6 %), pp512 256 (~250), pp4 ~96 (noisy +-10). K40m now PCIe Gen3 x16,
   K40c still Gen2 x4 (white slot 00:06.0). PLAN.md Status is still the Celeron numbers - update it with this. Not yet done from the Stage 1 checklist: NVreg_EnablePCIeGen3 / StreamMemOps, GRUB flags,
   setpci, AVX rebuild, PLE resident in RAM.
-- **PLE resident in RAM** - done 2026-12-21: +0..2.5 % on new text only, 1.7-2 GB RAM left, swap used -> not for the 32k
-  server (RESULTS). Pending: warm the PLE range in the page cache after start (evictable, no swap).
+- **PLE resident in RAM** - closed 2026-12-21 (owner: leave RAM for context / prompt cache). +0..2.5 % on new text only,
+  1.7-2 GB RAM left, swap used (RESULTS). PLE stays on demand-read mmap.
 
 ## v4 claims to check first (cheap, no BF16 needed)
 1. (2026-12-21: exactness confirmed, speed inconclusive - next step is the fetch inside the production q8r kernel,
