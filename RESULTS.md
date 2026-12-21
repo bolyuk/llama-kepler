@@ -1313,4 +1313,32 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   - **CLI MTP (`mtprun.sh`):** `p2` `64.038 ->` **`64.223 t/s`** (`+0.29 %`, 100 % byte-identical `md5=0dc2d21a91e41eea477d26b4d32165a9`, `124` accept); `p1` had a benign 1-ULP tie shift (`117 -> 115` accept) because `beta_alpha` (`32 < 256` rows) runs `t2_multi` instead of non-`t2` `q8r` at `nt=2` on K40m.
   - **`llama-server` MTP `n-max 1` + SAM (`srvhash.sh` 3×3, warm `r2+r3`):** `p2` (identical `142/112` draft/accept) `61.63 ->` **`61.94 t/s` (`+0.50 %`)**; overall `61.72 -> 61.68 t/s` (neutral at `nt=2` due to `p1`/`p3` 1-ULP tie shift `148->147`, `140/116->138/118`).
 
+### PLE resident in RAM vs on-demand mmap (2026-12-21, 0070, Xeon + 16 GB)
+- `--load-mode none` alone does NOT load the 10.7 GiB `per_layer_token_embd`: upstream lazy mode (`--lazy-mode auto`) keeps any
+  such tensor > 4 GiB on demand-read mmap. Needs `--load-mode none --lazy-mode off`.
+- `bench/ple_ram.sh` (server MTP, `-c 32768`, runs off / auto / off), identical output hashes and draft counts everywhere:
+  - first pass over new text: auto 59.10 / 62.99 / 63.75 t/s, off 60.14 / 64.28 / 65.36 (2nd off run, +1.8..2.5 %) and
+    58.97 / 63.47 / 64.47 (1st off run, 368 MiB pushed to swap, -0.2..+1.1 %);
+  - warm passes: equal within 0.3 %. Disk reads in the first pass with mmap are only 14-27 MiB per request.
+- Cost: RSS 13.4-13.9 GB, MemAvailable 1.7-2.0 GB after 9 requests and still falling (the prompt cache `--cache-ram`
+  defaults to 8 GiB), 45-397 MiB in swap. With mmap the same RAM holds the hot pages as evictable page cache.
+- Verdict: do not use `--lazy-mode off` for the 32k server on 16 GB. Untested alternative with the same upside and no
+  swap risk: read the PLE byte range into the page cache after start.
+
+### TMU int8 decode and BC4 (`bench/tmuq8.cu`, both cards, 2026-12-21)
+- **BC4: closed.** `cudaMallocArray` with SignedBlockCompressed4 returns `invalid argument` on both cards (driver API 11.4).
+- Normalized char4 fetch is exact: `f == c/127` for all 256 values (-128 -> -1) and `f*127 == c` for all c > -128.
+- Speed: **inconclusive.** tex vs `__ldg` + 0x4B000000: K40m +0.5 % (NC=1), +6 % (NC=2), +3.6 % (NC=4); K40c -1.2 / -0.3 /
+  +0.7 %. But the test kernel reaches only ~87 GB/s at NC=1 (production q8r: 190-215), so decode is not its bottleneck.
+  Needs the fetch inside the production q8r kernel. (The tool printed GB/s 1000x too small; fixed.)
+
+### Prompt reuse: deferred MTP rows and decode graph cache (2026-12-21)
+- Suspected from reading: `add_deferred()` checks only the first deferred row, so a rewind into the deferred rows could put
+  stale tokens into the draft KV. **Not reachable with this model:** the recurrent memory holds one position
+  (`pos_min == pos_max`), every rewind restores a checkpoint from before the deferred rows, and the existing check drops
+  them. `bench/reuse_test.py`: 0 failures of 32, with `KG_GRAPH_CACHE=1` and `0`.
+- Suspected: the decode graph cache is not reset by a 1-4 token prompt tail (0067 resets it only above 4 tokens).
+  `bench/tail_run.sh`, 32 short-tail cases with MTP: cache on and off differ from a plain-decode reference in the same 8
+  cases, and repeats agree inside each variant -> no sign of stale graphs.
+
 **Fastest config now (2026-12-18, patches up to 0070):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, `KG_MTP_SAM=1`, `KG_QSA_KPOOL_FUSE=1`, `KG_Q8R_MULTI=1` (all default ON), K40m CPU x16 + K40c CPU x4: **`llama-server` MTP + SAM up to 75.63+ t/s (peak `tg_3s = 85.15 t/s`!) on code editing** and **~61.7–62.1 t/s** on fresh chat prompts (p3 **63.1–63.4**), **`llama-server` plain (no MTP) 53.71 t/s** (peak **53.85**), **CLI MTP `p2` 64.22 t/s** / `p1` **60.69 t/s**, **`llama-bench tg128 @ d0` 50.26 t/s** (>50 t/s!), **`pp4` 100.27 t/s** (`39.89 ms`, >100 t/s!), **`@ d8192` 47.42–47.82**, **`@ d16384` 45.11**, pp512 ~250. Earlier: 0069 tg128 49.61 / plain server 53.21 / MTP 62.07; 0068 server MTP 61.12 / plain 51.99; 0065 61.3 / 51.11; 0064 60.76 / 50.78; 0063 60.24; 0062 59.14 / 50.16; 0061 56.82; 0060 54.94 / 46.37; layer split started at 35.1.

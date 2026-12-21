@@ -4,9 +4,11 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-18, patches up to 0070)
+## Status (2026-12-21, patches up to 0070)
+- **Baseline on the Xeon E3-1220 v2** (`bench/hwab.sh`): server MTP **64.65** t/s, server plain **54.87**, CLI MTP 6-prompt
+  mean 62.78, tg128 **53.57**, pp512 256. The numbers below are from the Celeron G1610 (2026-12-18).
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
-  original MTP head (the unsloth Dec-7 head does not help n-max 1). K40m CPU x16, K40c CPU 00:06.0 x4, Celeron G1610.
+  original MTP head (the unsloth Dec-7 head does not help n-max 1). K40m CPU x16 Gen3, K40c CPU 00:06.0 x4 Gen2.
 - llama-bench tg128 **50.26** (0070 +1.23 % over 0069's 49.65 — first time > 50 t/s in `llama-bench`!), **47.42–47.82** (`d8192`), **45.11** (`d16384`); pp512 ~245-250; pp3/pp4 **33.71** / **39.89** ms (`pp3` **88.98**, `pp4` **100.27 t/s** — first time > 100 t/s!).
   `llama-server` **plain decode (no MTP)** warm r2+r3 mean: **53.71 t/s** (peak **53.85 t/s**, +1.43 % over 0069's 52.95).
   CLI MTP (0070): `p2` **64.22 t/s** (byte-identical MD5 `0dc2d21a...`, `93.2 %` accept); `p1` **60.69 t/s** (0069).
@@ -88,9 +90,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
          fact:** `__ldg` and `tex1Dfetch` share the SAME 16 TMUs & 48 KB Read-Only cache, so mixing `tex1Dfetch + __ldg`
          contends! Only `tex1Dfetch` (TEX pipe) + `ld.global.cg` (LSU pipe) avoids contention; only worth testing on
          ALU-bound `NC=3..4` or BC4.
-       - **BC4 (`cudaChannelFormatKindSignedBlockCompressed4` / RGTC1) 4-bit experts**: `TLD4` on `cudaTextureType2DLayered`
-         (`layer=expert_id` avoids 65536-row limit, 2 rows packed in Y for `RPW=2`, 16 TMU/SMX -> ~80-95 GB/s real, 0 ALU
-         unpack); 3-bit linear interpolation over 16 weights is ~3.5-bit SNR -> **CPU KLD simulation first**, drop if KLD > 0.02.
+       - **[x] BC4 experts: closed 2026-12-21**, driver 470 rejects the format (RESULTS).
        - **1-hour KLD sparsity gates**:
          - **[x] (2026-12-18, REFUTED / CLOSED) SER** (`ik_llama.cpp` dynamic weak-expert skip `p_i < t * p_top1` in
            `kepler_router_f16_topk8`): `t=0.05` `KLD 0.0056` (`98.4 %`), `t=0.10` `KLD 0.0355` (`95.2 %`, `tg128` 48.69 vs 48.70
@@ -170,7 +170,7 @@ q8r and experts share the GEMV budget): they do not add up.
       are cut by the AllReduces; the natural island is AR + hc_post + rms_norm + hc_pre (the AR kernel already spins on
       host flags in-kernel, so this is partial cross-layer fusion without a whole-model persistent kernel).
       Target set from the map, not a fixed "2-3 kernels per layer"; ballpark 1255 -> 500-700 kernels per token.
-      Incremental islands inside llama.cpp (like 0042 / 0045 / 0046) are weeks, not months: AR + hc_post + norm +
+      Incremental islands inside llama.cpp (like 0042 / 0045 / 0046): AR + hc_post + norm +
       hc_pre, router + top-k + shexp gate, GDN tails. A standalone Qwen4 engine (basalt's architecture, MIT) instead
       of ggml is the option past ~70 t/s plain - owner's decision, not before stage 3/4 results.
 - [ ] **Main architectural lever.** Hand-fused layer glue: everything between two big GEMVs (hc_post + rms_norm + hc_pre + router + top-k +
@@ -198,9 +198,9 @@ q8r and experts share the GEMV budget): they do not add up.
       already claimed by resident CTAs, so it cannot deadlock even with one resident block; epoch tag, counters reset
       at exit.
 - [~] **Low priority** (experts are ~3.6 ms/token on the K40m, issue-bound; ctrl bits gave 0 end-to-end; ceiling ~+5-7 %
-      for weeks of fragile two-ISA assembly - after the glue islands). Why ctrl-only patching gave 0 % end-to-end
+      for fragile two-ISA assembly - after the glue islands). Why ctrl-only patching gave 0 % end-to-end
       (Zhang et al., PPoPP'17 / KeplerAs): raising GK110 FFMA from 127.5 to 186.4 ops/clk/SMX requires phase-shifted
       dual-issue across 128 private + 64 shared FP32 cores, 8-insn loop alignment (`1-2-2-1` in 7-insn window), and
       manual register bank coloring (6 operand reads across 4 banks) + ~49/210 insns to hide LDS/LDG latency.
       Start by reading the SASS of the current q4_K / iq4_xs GEMV before writing any. Tool: KeplerAs (check sm_35 AND
-      sm_37 round-trip first). Expected +2-4 %, weeks of work.
+      sm_37 round-trip first). Expected +2-4 %.

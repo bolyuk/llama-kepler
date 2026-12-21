@@ -25,13 +25,12 @@ against patches up to 0070 and the Celeron G1610). Status legend: **verified** =
   6-prompt mean 62.78, tg128 53.57 (50.26, +6.6 %), pp512 256 (~250), pp4 ~96 (noisy +-10). K40m now PCIe Gen3 x16,
   K40c still Gen2 x4 (white slot 00:06.0). PLAN.md Status is still the Celeron numbers - update it with this. Not yet done from the Stage 1 checklist: NVreg_EnablePCIeGen3 / StreamMemOps, GRUB flags,
   setpci, AVX rebuild, PLE resident in RAM.
-- **PLE resident in RAM** (owner 2026-12-21, disk IO-pressure alert): `per_layer_token_embd` is 10.7 GiB IQ4_NL, read
-  through mmap -> majflt during decode. Test `--no-mmap` (anonymous CPU buffer, ~11 GB of 16 GB RAM): RSS, free RAM,
-  swap, server t/s; then the systemd unit. Note: the IO alert during A/Bs comes from reloading the 31 GB model per run
-  (page cache < model), not from decode.
+- **PLE resident in RAM** - done 2026-12-21: +0..2.5 % on new text only, 1.7-2 GB RAM left, swap used -> not for the 32k
+  server (RESULTS). Pending: warm the PLE range in the page cache after start (evictable, no swap).
 
 ## v4 claims to check first (cheap, no BF16 needed)
-1. **TMU int8 dequant: `tex1Dfetch<float4>` with `cudaReadModeNormalizedFloat` for q8r weights** (PDF priority 1,
+1. (2026-12-21: exactness confirmed, speed inconclusive - next step is the fetch inside the production q8r kernel,
+   see RESULTS.) **TMU int8 dequant: `tex1Dfetch<float4>` with `cudaReadModeNormalizedFloat` for q8r weights** (PDF priority 1,
    +1-2 % plain / +3-6 % with dense_i8 and on verify NC=2..4). Pending: `bench/tmuq8.cu` (ldg + 0x4B000000 vs tex,
    [6144 x 2048], NC=1/2/4, both cards) - exactness of c/127 (PDF says exact; `(c/127)*127 == c` is not guaranteed in
    fp32 -> expect a gate by KLD / greedy match, not md5), and throughput (16 TMU/SMX = 64 weights/clk/SMX vs ~20
@@ -42,9 +41,7 @@ against patches up to 0070 and the Celeron G1610). Status legend: **verified** =
    expert decodes are repeats at 2 tokens) and the earlier -3 % negative (RESULTS "Negative: verify-pass expert
    dedup": spills + doubled x traffic; x-in-smem variant "not pursued"). The PDF's numbers are an upper bound.
    Next: microbench in `bench/moeprod.cu`, x[NC][256] smem tile, 2-4 KB, STACK:0, NC=2..4, then end-to-end.
-3. **BC4 / RGTC1 experts through the TMU** - PDF says unusable (needs CUDA 11.5 + driver R495; driver here 470.256.02)
-   and 16.4-17.1 dB SQNR (< IQ4_XS 19.99). Pending: `cudaMallocArray` with SignedBlockCompressed4 in `bench/tmuq8.cu`;
-   if it fails -> close PLAN item 25's BC4 bullet as refuted.
+3. **BC4 / RGTC1 experts through the TMU** - **closed 2026-12-21**: the API rejects the format on driver 470 (RESULTS).
 4. **Expert runtime repack (PDF priority 5)**: (a) IQ4_XS `I2F.S8 -> 0x4B000000` (17.81 -> 14.50 SMX cycles per 8
    weights) - **refuted as a speed item**: IQ4_XS has had no I2F since 0021 (`kg_iq4nl_lookup<BIASED>` + `KG_B2F16`,
    0.5 + u/65536 by one PRMT); switching to 0x4B000000 would only matter for precision (like 0064), not speed.

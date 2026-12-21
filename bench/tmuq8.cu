@@ -143,11 +143,11 @@ int main(int argc, char ** argv) {
     printf("GEMV ldg vs tex: %d of %d outputs differ, max rel diff %.3g\n", ndiff, 2 * ROWS, maxrel);
     const double mb = (double) ROWS * K * (1 + 4.0 / 32) / 1e6; // int8 + f32 scale per 32
     float t;
-    t = run<1, false>(dW, T, dS, dX, dY); printf("NC=1 ldg+0x4B  %7.1f us %6.1f GB/s\n", t, mb / t * 1e3 / 1e3);
-    t = run<1, true >(dW, T, dS, dX, dY); printf("NC=1 tex norm  %7.1f us %6.1f GB/s\n", t, mb / t * 1e3 / 1e3);
-    t = run<2, false>(dW, T, dS, dX, dY); printf("NC=2 ldg+0x4B  %7.1f us %6.1f GB/s\n", t, mb / t * 1e3 / 1e3);
-    t = run<2, true >(dW, T, dS, dX, dY); printf("NC=2 tex norm  %7.1f us %6.1f GB/s\n", t, mb / t * 1e3 / 1e3);
-    t = run<4, false>(dW, T, dS, dX, dY); printf("NC=4 ldg+0x4B  %7.1f us %6.1f GB/s\n", t, mb / t * 1e3 / 1e3);
-    t = run<4, true >(dW, T, dS, dX, dY); printf("NC=4 tex norm  %7.1f us %6.1f GB/s\n", t, mb / t * 1e3 / 1e3);
+    t = run<1, false>(dW, T, dS, dX, dY); printf("NC=1 ldg+0x4B  %7.1f us %6.1f GB/s\n", t, mb / t * 1e3);
+    t = run<1, true >(dW, T, dS, dX, dY); printf("NC=1 tex norm  %7.1f us %6.1f GB/s\n", t, mb / t * 1e3);
+    t = run<2, false>(dW, T, dS, dX, dY); printf("NC=2 ldg+0x4B  %7.1f us %6.1f GB/s\n", t, mb / t * 1e3);
+    t = run<2, true >(dW, T, dS, dX, dY); printf("NC=2 tex norm  %7.1f us %6.1f GB/s\n", t, mb / t * 1e3);
+    t = run<4, false>(dW, T, dS, dX, dY); printf("NC=4 ldg+0x4B  %7.1f us %6.1f GB/s\n", t, mb / t * 1e3);
+    t = run<4, true >(dW, T, dS, dX, dY); printf("NC=4 tex norm  %7.1f us %6.1f GB/s\n", t, mb / t * 1e3);
     return 0;
 }
