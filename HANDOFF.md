@@ -1,4 +1,4 @@
-# Handoff (2026-12-21, end of a Claude session)
+# Handoff (2026-12-22, end of a Claude session)
 
 Read in this order: this file -> TOTEST.md (pending checks, nothing there is verified yet) -> PLAN.md (open work) ->
 DONE.md / RESULTS.md (closed items, all numbers and negatives). Owner rule: work through the queue without asking
@@ -7,7 +7,8 @@ between items; push after each finished item; everything (negatives too) goes in
 ## Rig state
 - gpu-rig 10.0.1.174, user bolyuk0. Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0 PCIe Gen3 x16, K40c (cc 3.7, GK210) CPU 00:06.0 Gen2 x4. Driver 470.256.02, CUDA 11.8.
-- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0074, clean; build-rig is built from it. The old q8r_exact
+- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0074 **plus uncommitted `bench/fake-i8r.diff`** (quality test,
+  off unless `KG_FAKE_I8R` is set). build-rig: the last build was killed half way, rebuild before any test. The old q8r_exact
   WIP is dropped (negative), diff in `patches/wip-0071-q8r-exact.diff`.
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
@@ -21,6 +22,13 @@ between items; push after each finished item; everything (negatives too) goes in
 
 ## Baseline (0070 on the Xeon, 2026-12-21, `bench/hwab.sh`, log `/opt/llm/tmp/hwab.log`)
 server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55, p2 67.22), tg128 53.57, pp512 256.
+
+## Stopped here (2026-12-22, rig powered off by request of the owner)
+- After power-on `llama-server` starts by itself (unit is enabled): stop it before benchmarks.
+- Interrupted, no results: which dense matrices are sensitive to one scale per row. Rerun in /opt/llm/tmp/reuse (it rebuilds first):
+  `bash i8r_kld.sh 100000:hc_ 100000:qkv_gate,ssm_out,attn_q.,attn_output 100000:shexp,attn_k.,attn_v.,beta_alpha 8:qkv_gate,ssm_out,attn_q.,attn_output`
+- Then: a reference with BF16 dense weights (BF16 download on proliant), because the test only shows the distance to Q8_0.
+  If the quality holds: dense_i8 kernels (~0.45 ms per round), then the v3 head with 2 drafts again (~0.8 ms short).
 
 ## Next, in order
 1. Cheaper verify tokens (profile in RESULTS: 3rd token = 6.8 ms: dense 2.6, experts 2.4, AllReduce 1.0), then v3 again.
