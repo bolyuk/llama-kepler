@@ -16,7 +16,7 @@ between items; push after each finished item; everything (negatives too) goes in
   llama-server` before any benchmark**, start it again afterwards. Started 2026-12-22 23:30 for the owner to test. Frozen binaries = 0081 since 2026-12-22
   (previous ones in `/opt/llm/serve/bin.bak-20261222-0076`). Update = stop, copy
   `llama-server` + `lib*.so*` from build-rig/bin into /opt/llm/serve/bin, start.
-- **Image input** since 2026-12-23 (owner asked): drop-in `/etc/systemd/system/llama-server.service.d/mmproj.conf` repeats the whole
+- **Image input** since 2026-12-22 (owner asked): drop-in `/etc/systemd/system/llama-server.service.d/mmproj.conf` repeats the whole
   launch line (change both) + `--mmproj /opt/llm/models/qwen4/mmproj/mmproj-F16.gguf --no-mmproj-offload --image-max-tokens 1024`.
   The projector runs on the CPU, the cards have ~300 MiB left. 512x384: 11 s, 1024 tokens (1600x1200): 69 s before the answer. Text and
   MTP keep their speed (72.7 / 75.9 t/s). `libggml-cpu` in `serve/bin` is an AVX + F16C build of the same tree
