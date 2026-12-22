@@ -1,6 +1,7 @@
 // Dense q8r GEMV (kepler_gemv_q8r_t2 without GLU / fused extras) with three weight paths:
 //   M = 0 production: LDG.128 + PRMT/FADD decode; M = 1 tex1Dfetch<float4>, normalized char4 (c/127, scale * 127);
 //   M = 2 loads only: same LDG.128, weights xor-ed instead of decoded and multiplied (upper bound for any faster decode).
+//   M = 3 dense_i8: M = 0 without block scales, rows of K bytes, one f32 scale per row applied after the reduction.
 // Build like bench/moeprod.cu.
 #include "kepler-gemv.cu"
 #include <vector>
@@ -12,7 +13,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) q8t(const kg_args a, const
     constexpr int V = RPW*NC, VP = kg_p2<V>::v, RB = 2, SP = 32/VP;
     __shared__ float red[2][NW][VP];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, sub = tid & 1, b = tid >> 1;
-    const int nb = a.nb, nrows = a.nrows; const int64_t rs = a.row_stride, qoff = 2*nb + 32*b + 16*sub;
+    const int nb = a.nb, nrows = a.nrows; const int64_t rs = a.row_stride, qoff = (M == 3 ? 0 : 2*nb) + 32*b + 16*sub;
     float4 xv[NC][4];
 #pragma unroll
     for (int c = 0; c < NC; ++c)
@@ -31,7 +32,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) q8t(const kg_args a, const
 #pragma unroll
             for (int j = 0; j < RB; ++j) {
                 const int64_t off = (int64_t) min(row0 + r + j, nrows - 1)*rs;
-                d[j] = __half2float(__ldg((const half *) (a.W + off) + b));
+                d[j] = M == 3 ? 1.0f : __half2float(__ldg((const half *) (a.W + off) + b));
                 if (M == 1) {
                     const int t = (int) ((off + qoff) >> 2);
 #pragma unroll
@@ -61,7 +62,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) q8t(const kg_args a, const
                     }
                 }
 #pragma unroll
-                for (int c = 0; c < NC; ++c) acc[(r + j)*NC + c] = d[j]*s[c];
+                for (int c = 0; c < NC; ++c) acc[(r + j)*NC + c] = M == 3 ? s[c] : d[j]*s[c];
             }
         }
         int len = VP;
@@ -83,6 +84,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) q8t(const kg_args a, const
             float u = 0.0f;
 #pragma unroll
             for (int w = 0; w < NW; ++w) u += red[buf][w][tid];
+            if (M == 3) u *= __ldg((const float *) a.W2 + row0 + tid/NC);
             a.y[(tid % NC)*a.s_y_tok + row0 + tid/NC] = u;
         }
         buf ^= 1;
@@ -105,11 +107,12 @@ template <int NW, int RPW, int MINB, int NC>
 static void cmp(const kg_args & a, cudaTextureObject_t T) {
     std::vector<float> y0, y1, y2;
     const double t0 = go<NW, RPW, MINB, NC, 0>(a, T, y0), t1 = go<NW, RPW, MINB, NC, 1>(a, T, y1), t2 = go<NW, RPW, MINB, NC, 2>(a, T, y2);
+    kg_args i8 = a; i8.row_stride = 32*a.nb; std::vector<float> y3; const double t3 = go<NW, RPW, MINB, NC, 3>(i8, T, y3);
     double err = 0, mx = 0;
     for (int c = 0; c < NC; ++c) for (int r = 0; r < a.nrows; ++r) { const int i = c*a.s_y_tok + r; err = fmax(err, fabs(y0[i] - y1[i])); mx = fmax(mx, fabs(y0[i])); }
     const double mb = (double) a.nrows*a.row_stride;
-    printf("  [%d x %d] NC=%d <%d,%2d,%d>: ldg %6.1f us (%5.1f GB/s)  tex %6.1f (%+5.1f %%)  loads only %6.1f (%+5.1f %%)  rel err %.1e\n",
-        a.nrows, a.nb*32, NC, NW, RPW, MINB, t0, mb/t0/1e3, t1, 100*(t0/t1 - 1), t2, 100*(t0/t2 - 1), err/mx);
+    printf("  [%d x %d] NC=%d <%d,%2d,%d>: ldg %6.1f us (%5.1f GB/s)  tex %6.1f (%+5.1f %%)  loads only %6.1f (%+5.1f %%)  dense_i8 %6.1f (%+5.1f %%)  tex rel err %.1e\n",
+        a.nrows, a.nb*32, NC, NW, RPW, MINB, t0, mb/t0/1e3, t1, 100*(t0/t1 - 1), t2, 100*(t0/t2 - 1), t3, 100*(t0/t3 - 1), err/mx);
 }
 int main() {
     int nd; CK(cudaGetDeviceCount(&nd));
@@ -125,10 +128,11 @@ int main() {
             CK(cudaMemcpy(dW, h.data(), h.size(), cudaMemcpyHostToDevice)); CK(cudaMemcpy(dx, x.data(), x.size()*4, cudaMemcpyHostToDevice));
             cudaResourceDesc rd = {}; rd.resType = cudaResourceTypeLinear; rd.res.linear.devPtr = dW; rd.res.linear.desc = cudaCreateChannelDesc<char4>(); rd.res.linear.sizeInBytes = h.size();
             cudaTextureDesc td = {}; td.readMode = cudaReadModeNormalizedFloat; cudaTextureObject_t T; CK(cudaCreateTextureObject(&T, &rd, &td, nullptr));
-            kg_args a{}; a.W = dW; a.x = dx; a.y = dy; a.row_stride = rs; a.nrows = nrows; a.nb = nb; a.s_x_tok = K; a.s_y_tok = 8192;
+            kg_args a{}; a.W = dW; a.W2 = (const char *) dW; a.x = dx; a.y = dy; a.row_stride = rs; a.nrows = nrows; a.nb = nb; a.s_x_tok = K; a.s_y_tok = 8192;
             f(a, T); cudaDestroyTextureObject(T); cudaFree(dW); cudaFree(dx); cudaFree(dy);
         };
         shape(6144, 2048, [](const kg_args & a, cudaTextureObject_t T) { cmp<4, 8, 4, 1>(a, T); cmp<4, 8, 6, 1>(a, T); cmp<4, 8, 4, 2>(a, T); cmp<4, 8, 6, 2>(a, T); cmp<4, 16, 4, 2>(a, T); });
         shape(2048, 4096, [](const kg_args & a, cudaTextureObject_t T) { cmp<8, 8, 3, 1>(a, T); cmp<8, 8, 3, 2>(a, T); });
+        shape(260, 8192, [](const kg_args & a, cudaTextureObject_t T) { cmp<16, 4, 2, 2>(a, T); });
     }
 }

@@ -1484,6 +1484,18 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - 8-10 % slower in both 2-token production configs. It wins (+5-8 %) mostly in configs with fewer blocks, which are slower anyway.
 - **What is left in the dense decode:** at 2 tokens even a free decode + FMA would give 14-21 % on these shapes.
 
+### dense_i8 (one scale per row): speed of the kernel (`bench/q8tex.cu`, M = 3, 2026-12-22)
+- Same kernel without the block scales, rows of K bytes, row scale applied after the reduction. 2 tokens, production configs,
+  us K40m / K40c: 6144 x 2048 69.9 / 71.2 -> **66.9 / 67.9 (+4.5 / +4.9 %)**, 2048 x 4096 49.5 / 50.0 -> **47.4 / 47.9
+  (+4.3 / +4.4 %)**, 260 x 8192 22.8 / 22.5 -> **20.5 / 20.7 (+11.7 / +9.1 %)**. 1 token: +3.3 to +6.4 %.
+- Estimate: ~10.5 ms of dense time per MTP round on the K40m -> ~0.45 ms (1.7 %). Quality is tested separately.
+
+### Decode at depth (0074, llama-bench tg128, MTP off, r = 2, 2026-12-22)
+- d0 51.41, d4096 50.33 (-2.1 %), d8192 49.76 (-3.2 %), d16384 48.38 (-5.9 %) t/s, +-0.1-0.7.
+- `bench/prof_depth.sh`, d0 -> d16384 per token: TOP_K +0.5 ms on both cards, QSA attention +0.48 / +0.39 ms, mask to index list
+  about +0.27 ms. The profile subtracts two runs with an 80 s prefill, so prefill kernels leave noise of several ms; the last
+  one may be part of it. The parts add up to the measured 1.2 ms per token. Nothing to gain at normal chat length.
+
 **Fastest config now (2026-12-22, 0073): server MTP n-max 1 66.2 t/s** (6-prompt mean, `bench/head_test.py`). Before that:
 
 **Fastest config now (2026-12-18, patches up to 0070):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, `KG_MTP_SAM=1`, `KG_QSA_KPOOL_FUSE=1`, `KG_Q8R_MULTI=1` (all default ON), K40m CPU x16 + K40c CPU x4: **`llama-server` MTP + SAM up to 75.63+ t/s (peak `tg_3s = 85.15 t/s`!) on code editing** and **~61.7–62.1 t/s** on fresh chat prompts (p3 **63.1–63.4**), **`llama-server` plain (no MTP) 53.71 t/s** (peak **53.85**), **CLI MTP `p2` 64.22 t/s** / `p1` **60.69 t/s**, **`llama-bench tg128 @ d0` 50.26 t/s** (>50 t/s!), **`pp4` 100.27 t/s** (`39.89 ms`, >100 t/s!), **`@ d8192` 47.42–47.82**, **`@ d16384` 45.11**, pp512 ~250. Earlier: 0069 tg128 49.61 / plain server 53.21 / MTP 62.07; 0068 server MTP 61.12 / plain 51.99; 0065 61.3 / 51.11; 0064 60.76 / 50.78; 0063 60.24; 0062 59.14 / 50.16; 0061 56.82; 0060 54.94 / 46.37; layer split started at 35.1.
