@@ -1516,6 +1516,25 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - **Decision: not integrated.** KLD against BF16 grows by ~55 % (row), PPL does not move. One scale per 512 weights read per warp was
   even slower than today (-1 to -4 %: the load sits right before the barrier). The gain is available without loss, see 0075.
 
+### Neutral: q8r scale table, persistent 2-column kernel on the K40c (`bench/q8r-scale-table.diff`, 2026-12-22)
+- Table: the f16 scales of 8 rows side by side, one LDG.128 per lane instead of 8 LDG.16; same weights, bit-exact. Microbench
+  (`bench/q8tex.cu`, M = 5): 6144 x 2048 at 2 tokens 69.8 / 71.2 -> 66.9 / 68.1 us, 2048 x 4096 49.0 / 49.8 -> 48.0 / 48.5.
+- In production, us per launch (kprof3): K40m three-matrix kernel 78.9 -> **73.8**; K40c 2-row blocks 81.5 -> **94.7** and 33.0 ->
+  39.4 (a 4-byte load for 2 scales does not pay); hc_down and GLU unchanged.
+- Server MTP n-max 1, t/s (ms per round), off = 65.8-66.1 (26.8-26.9):
+
+  | variant | t/s | ms/round |
+  |---|---|---|
+  | table in all dense kernels | 64.24, 64.28 | 27.6 |
+  | table only in the persistent kernels (K40m) | 66.14 | 26.8 |
+  | + persistent kernel on the K40c at 2 columns | 64.95, 65.02 | 27.1 |
+  | + 12 instead of 6 blocks per SMX on the K40c | 65.54, 65.41 | 26.8-26.9 |
+  | the last one without the table | 65.19, 65.22 | 26.9-27.0 |
+- The persistent K40c kernel sums in another order, so 2 of 6 texts differ and acceptance is 76.1 instead of 77.4 %; compare the
+  ms per round. **Not integrated**, except the K40c block limit (0075), which helps at 3-4 columns.
+- **Why so little:** the big attention matrices are only ~20 of ~150 dense launches per round (1.6 ms on the K40m), so -5 us
+  each is ~0.1 ms. The 0.45 ms estimated for dense_i8 above used all 10.5 ms of dense time and was too high for the same reason.
+
 ### Decode at depth (0074, llama-bench tg128, MTP off, r = 2, 2026-12-22)
 - d0 51.41, d4096 50.33 (-2.1 %), d8192 49.76 (-3.2 %), d16384 48.38 (-5.9 %) t/s, +-0.1-0.7.
 - `bench/prof_depth.sh`, d0 -> d16384 per token: TOP_K +0.5 ms on both cards, QSA attention +0.48 / +0.39 ms, mask to index list

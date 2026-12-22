@@ -103,7 +103,8 @@ static __global__ void __launch_bounds__(NW*32, MINB) q8t(const kg_args a, const
 static int nsm; static char * tab;
 template <int NW, int RPW, int MINB, int NC, int M>
 static double go(const kg_args & a, cudaTextureObject_t T, std::vector<float> & out) {
-    const int grid = std::min((a.nrows + RPW - 1)/RPW, nsm*MINB);
+    static const int occ = getenv("OCC") ? atoi(getenv("OCC")) : 0; // blocks per SMX (default MINB)
+    const int grid = std::min((a.nrows + RPW - 1)/RPW, nsm*(occ ? occ : MINB));
     cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1); float best = 1e9f;
     for (int rep = 0; rep < 6; ++rep) {
         cudaEventRecord(e0); for (int i = 0; i < 50; ++i) q8t<NW, RPW, MINB, NC, M><<<grid, NW*32>>>(a, T);

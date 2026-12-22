@@ -1,0 +1,363 @@
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index db35ea995..832bc65fd 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -47,6 +47,7 @@ struct kg_args {
+     float *       t_dst;
+     int           t_ne;
+     int64_t       t_sd;
++    const char *  dt; // q8r scale table of W (kg_dtab_get), nullptr = scales from the rows
+ };
+ 
+ static kg_moe_tail_req g_kg_moe_tail_req[GGML_CUDA_MAX_DEVICES];
+@@ -1496,7 +1497,79 @@ bool ggml_cuda_kepler_q8r_is(const ggml_tensor * t) {
+     return !kg_q8r_ranges.empty() && kg_q8r_lookup(t->data);
+ }
+ 
++// Scale table of a q8r weight: the f16 block scales of 8 consecutive rows side by side, dt[(row/8)*nb + b][row % 8]. The
++// persistent 8-row kernels get 8 scales with one 16-byte load instead of 8 2-byte loads. A copy (+2/34 of the weight), the
++// q8r rows stay as they are. Bit-exact. Only for 2 columns: the 2-row blocks (one 4-byte load for 2 scales) got 16 %
++// slower with it, 3-4 columns, hc_down and the GLU did not change. KG_Q8R_DTAB=0 turns it off.
++struct kg_dtab_ent { char * tab; int device; };
++static std::mutex kg_dtab_mtx;
++static std::map<uintptr_t, kg_dtab_ent> kg_dtabs; // first q8r row -> table
++
++static __global__ void kg_dtab_fill(const char * W, uint16_t * tab, const int nrows, const int nb) {
++    const int64_t n = (int64_t) ((nrows + 7)/8)*nb*8;
++    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
++        const int64_t g = i/8/nb;
++        const int b = (int) (i/8 % nb), row = (int) (8*g + i % 8);
++        tab[i] = row < nrows ? ((const uint16_t *) (W + (int64_t) row*34*nb))[b] : 0;
++    }
++}
++
++static const char * kg_dtab_get(const char * W, const int nrows, const int nb) {
++    static const bool on = !getenv("KG_Q8R_DTAB") || atoi(getenv("KG_Q8R_DTAB")) != 0;
++    if (!on || nb < 64) {
++        return nullptr;
++    }
++    std::lock_guard<std::mutex> lk(kg_dtab_mtx);
++    auto it = kg_dtabs.find((uintptr_t) W);
++    if (it != kg_dtabs.end()) {
++        return it->second.tab;
++    }
++    kg_dtab_ent e = {};
++    CUDA_CHECK(cudaGetDevice(&e.device));
++    if (cudaMalloc(&e.tab, (size_t) ((nrows + 7)/8)*nb*16) != cudaSuccess) {
++        cudaGetLastError(); // no VRAM left: keep reading the scales from the rows
++        e.tab = nullptr;
++    } else {
++        kg_dtab_fill<<<256, 256, 0, cudaStreamPerThread>>>(W, (uint16_t *) e.tab, nrows, nb);
++        CUDA_CHECK(cudaGetLastError());
++        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++    }
++    kg_dtabs[(uintptr_t) W] = e;
++    return e.tab;
++}
++
++static void kg_dtab_forget(const void * base, size_t size) {
++    std::lock_guard<std::mutex> lk(kg_dtab_mtx);
++    const auto lo = kg_dtabs.lower_bound((uintptr_t) base), hi = kg_dtabs.lower_bound((uintptr_t) base + size);
++    if (lo == hi) {
++        return;
++    }
++    int prev = 0;
++    CUDA_CHECK(cudaGetDevice(&prev));
++    for (auto it = lo; it != hi; ++it) {
++        if (it->second.tab) {
++            ggml_cuda_set_device(it->second.device);
++            CUDA_CHECK(cudaFree(it->second.tab));
++        }
++    }
++    ggml_cuda_set_device(prev);
++    kg_dtabs.erase(lo, hi);
++}
++
++// scales of rows row0 .. row0 + 7 (row0 % 8 == 0) for block b
++struct kg_dset8 {
++    uint4 v;
++    __device__ __forceinline__ void load(const char * dt, const int row0, const int nb, const int b) {
++        v = __ldg((const uint4 *) dt + (int64_t) (row0 >> 3)*nb + b);
++    }
++    __device__ __forceinline__ float get(const int r) const { // r: compile-time after unrolling
++        const uint32_t w = r < 2 ? v.x : r < 4 ? v.y : r < 6 ? v.z : v.w;
++        return __half2float(__ushort_as_half((unsigned short) ((r & 1) ? w >> 16 : w & 0xFFFFu)));
++    }
++};
++
+ void ggml_cuda_kepler_q8r_forget(const void * base, size_t size) {
++    kg_dtab_forget(base, size);
+     std::lock_guard<std::mutex> lk(kg_q8r_mtx);
+     const uintptr_t b = (uintptr_t) base;
+     kg_q8r_ranges.erase(kg_q8r_ranges.lower_bound(b), kg_q8r_ranges.lower_bound(b + size));
+@@ -1563,6 +1636,7 @@ bool ggml_cuda_kepler_q8r_prepare(int device, const ggml_tensor * src0) {
+ // use q8r / q8r_t2 / q8r_narrow_t2 / q8r_glu / q8r_hc_pre instead of 1-col Q5_K loops or slow mmvq.
+ static std::mutex kg_q5_q8r_mtx;
+ static std::map<std::pair<int, const void *>, char *> kg_q5_q8r_cache;
++static std::map<const void *, size_t> kg_q5_q8r_bytes;
+ 
+ static bool kg_q5_q8r_enabled() {
+     static const bool on = !getenv("KG_Q5_Q8R") || atoi(getenv("KG_Q5_Q8R")) != 0;
+@@ -1598,6 +1672,8 @@ void ggml_cuda_kepler_q5_q8r_forget(int device, const void * base, size_t size)
+                 CUDA_CHECK(cudaGetDevice(&prev));
+                 ggml_cuda_set_device(device);
+             }
++            kg_dtab_forget(it->second, kg_q5_q8r_bytes[it->second]);
++            kg_q5_q8r_bytes.erase(it->second);
+             CUDA_CHECK(cudaFree(it->second));
+             it = kg_q5_q8r_cache.erase(it);
+         } else {
+@@ -1687,6 +1763,7 @@ static bool kg_q5_q8r_prepare(int device, const ggml_tensor * src0, const char *
+             CUDA_CHECK(cudaGetLastError());
+             CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+             kg_q5_q8r_cache[{device, w->data}] = base_q8r;
++            kg_q5_q8r_bytes[base_q8r] = nbytes;
+         }
+     }
+     const int64_t row_off = src0 == w ? 0 : ((const char *) src0->data - (const char *) w->data) / (int64_t) w->nb[1];
+@@ -2331,7 +2408,7 @@ template <int V> struct kg_p2 {
+ // folds VP = pow2(RT*NC) accumulators in 5 shuffles into double-buffered smem (1 __syncthreads per RPW rows).
+ // bench/q8rmc.cu on K40m / K40c (NC = 1..4): attn_qkv_gate [6144x2048] 1.20x / 1.14x / 1.62x / 2.00x on K40m,
+ // wo [2048x4096] 1.05x / 1.50x / 1.53x / 1.97x, hc_down [260x8192] 1.10x / 1.61x / 1.97x, shexp GLU 1.17x-2.49x.
+-template <int NW, int RPW, int RB, int MINB, int NC, bool PF, bool GLU, bool FUSED = false>
++template <int NW, int RPW, int RB, int MINB, int NC, bool PF, bool GLU, bool FUSED = false, bool TAB = false>
+ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2(const kg_args a) {
+     if constexpr (GLU) {
+         if (a.gd_w != nullptr && blockIdx.x == gridDim.x - 1) {
+@@ -2374,10 +2451,13 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2(const k
+             const char * Wp = (GLU && rt >= RPW) ? a.W2 : a.W;
+             const int rr = GLU ? (rt >= RPW ? rt - RPW : rt) : rt;
+             const char * rp = Wp + (int64_t) min(row0 + rr, nrows - 1)*rs;
+-            pfd[j] = __ldg((const half *) rp + b);
++            if (!TAB) {
++                pfd[j] = __ldg((const half *) rp + b);
++            }
+             pfq[j] = __ldg((const uint4 *) (rp + qoff));
+         }
+     };
++    static_assert(!(TAB && GLU), "no scale table for GLU");
+     if constexpr (PF) {
+         if ((int) blockIdx.x < ngroups) {
+             load_rt((int) blockIdx.x * RPW, 0);
+@@ -2386,6 +2466,10 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2(const k
+ 
+     for (int g = blockIdx.x; g < ngroups; g += ngrid) {
+         const int row0 = g * RPW;
++        kg_dset8 ds;
++        if constexpr (TAB) {
++            ds.load(a.dt, row0, nb, b);
++        }
+         float acc[VP];
+ #pragma unroll
+         for (int v = 0; v < VP; ++v) {
+@@ -2400,7 +2484,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2(const k
+ #pragma unroll
+                 for (int j = 0; j < RB; ++j) {
+                     q[j] = pfq[j];
+-                    d[j] = __half2float(pfd[j]);
++                    d[j] = TAB ? ds.get((r + j) % RPW) : __half2float(pfd[j]);
+                 }
+                 if (r + RB < RT) {
+                     load_rt(row0, r + RB);
+@@ -2414,7 +2498,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2(const k
+                     const char * Wp = (GLU && rt >= RPW) ? a.W2 : a.W;
+                     const int rr = GLU ? (rt >= RPW ? rt - RPW : rt) : rt;
+                     const char * rp = Wp + (int64_t) min(row0 + rr, nrows - 1)*rs;
+-                    d[j] = __half2float(__ldg((const half *) rp + b));
++                    d[j] = TAB ? ds.get((r + j) % RPW) : __half2float(__ldg((const half *) rp + b));
+                     q[j] = __ldg((const uint4 *) (rp + qoff));
+                 }
+             }
+@@ -2494,6 +2578,19 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2(const k
+     }
+ }
+ 
++// K = 2048 with 2 columns on cc 3.7: the persistent kernel instead of 2-row blocks (KG_Q8R_T2_CC37)
++static bool kg_q8r_t2_cc37() {
++    static const bool en = !getenv("KG_Q8R_T2_CC37") || atoi(getenv("KG_Q8R_T2_CC37")) != 0;
++    return en;
++}
++
++// The persistent kernels launch MINB blocks per SMX, sized for the 64K registers of cc 3.5. cc 3.7 has 128K and holds twice
++// as many; with one share of them it only ran half full (KG_Q8R_T2_OCC37 = multiplier).
++static int kg_q8r_t2_occ(const int cc) {
++    static const int m = getenv("KG_Q8R_T2_OCC37") ? std::max(1, atoi(getenv("KG_Q8R_T2_OCC37"))) : 2;
++    return cc == 370 ? m : 1;
++}
++
+ static bool kg_q8r_t2_enabled() {
+     static const bool en = !getenv("KG_Q8R_T2") || atoi(getenv("KG_Q8R_T2")) != 0;
+     return en;
+@@ -2503,6 +2600,14 @@ template <int NW, int RPW, int RB, int MINB, int NC, bool PF, bool GLU, bool FUS
+ static void kg_launch_q8r_t2_cfg(const kg_args & a, const int nsm, cudaStream_t stream) {
+     const int ng = (a.nrows + RPW - 1) / RPW;
+     const int grid = std::min(ng, nsm * MINB) + (GLU && a.gd_w != nullptr ? 1 : 0);
++    if constexpr (NC == 2 && !GLU && !FUSED) {
++        kg_args at = a;
++        at.dt = kg_dtab_get(a.W, a.nrows, a.nb);
++        if (at.dt != nullptr) {
++            kepler_gemv_q8r_t2<NW, RPW, RB, MINB, NC, PF, GLU, FUSED, true><<<grid, NW*32, 0, stream>>>(at);
++            return;
++        }
++    }
+     kepler_gemv_q8r_t2<NW, RPW, RB, MINB, NC, PF, GLU, FUSED><<<grid, NW*32, 0, stream>>>(a);
+ }
+ 
+@@ -2542,47 +2647,47 @@ static void kg_launch_q8r_nc(const kg_args & a, const int cc, const int nsm, cud
+     if (cfg < 0 && kg_q8r_t2_enabled()) {
+         if (a.nb == 64 && !a.fused_out) {
+             if constexpr (NC == 2) {
+-                if (cc == 350 && a.nrows >= 256) {
+-                    kg_launch_q8r_t2_cfg<4, 8, 2, 6, 2, false, false>(a, nsm, stream);
++                if ((cc == 350 || kg_q8r_t2_cc37()) && a.nrows >= 256) {
++                    kg_launch_q8r_t2_cfg<4, 8, 2, 6, 2, false, false>(a, nsm*kg_q8r_t2_occ(cc), stream);
+                     return;
+                 }
+             } else if constexpr (NC == 3) {
+                 if (a.nrows >= 128) {
+-                    kg_launch_q8r_t2_cfg<4, 8, 2, 4, 3, true, false>(a, nsm, stream);
++                    kg_launch_q8r_t2_cfg<4, 8, 2, 4, 3, true, false>(a, nsm*kg_q8r_t2_occ(cc), stream);
+                     return;
+                 }
+             } else if constexpr (NC == 4) {
+                 if (a.nrows >= 128) {
+-                    kg_launch_q8r_t2_cfg<4, 8, 2, 4, 4, false, false>(a, nsm, stream);
++                    kg_launch_q8r_t2_cfg<4, 8, 2, 4, 4, false, false>(a, nsm*kg_q8r_t2_occ(cc), stream);
+                     return;
+                 }
+             }
+         } else if (a.nb == 128 && !a.fused_out) {
+             if constexpr (NC == 2) {
+                 if (a.nrows >= 128) {
+-                    kg_launch_q8r_t2_cfg<8, 8, 2, 3, 2, false, false>(a, nsm, stream);
++                    kg_launch_q8r_t2_cfg<8, 8, 2, 3, 2, false, false>(a, nsm*kg_q8r_t2_occ(cc), stream);
+                     return;
+                 }
+             } else if constexpr (NC == 3) {
+                 if (a.nrows >= 128) {
+-                    kg_launch_q8r_t2_cfg<8, 8, 2, 2, 3, true, false>(a, nsm, stream);
++                    kg_launch_q8r_t2_cfg<8, 8, 2, 2, 3, true, false>(a, nsm*kg_q8r_t2_occ(cc), stream);
+                     return;
+                 }
+             } else if constexpr (NC == 4) {
+                 if (a.nrows >= 128) {
+-                    kg_launch_q8r_t2_cfg<8, 8, 2, 2, 4, false, false>(a, nsm, stream);
++                    kg_launch_q8r_t2_cfg<8, 8, 2, 2, 4, false, false>(a, nsm*kg_q8r_t2_occ(cc), stream);
+                     return;
+                 }
+             }
+         } else if (a.nb == 256 && a.nrows >= 64) {
+             if constexpr (NC == 2) {
+-                kg_launch_q8r_t2_cfg<16, 4, 2, 2, 2, false, false, true>(a, nsm, stream);
++                kg_launch_q8r_t2_cfg<16, 4, 2, 2, 2, false, false, true>(a, nsm*kg_q8r_t2_occ(cc), stream);
+                 return;
+             } else if constexpr (NC == 3) {
+-                kg_launch_q8r_t2_cfg<16, 4, 2, 1, 3, true, false, true>(a, nsm, stream);
++                kg_launch_q8r_t2_cfg<16, 4, 2, 1, 3, true, false, true>(a, nsm*kg_q8r_t2_occ(cc), stream);
+                 return;
+             } else if constexpr (NC == 4) {
+-                kg_launch_q8r_t2_cfg<16, 4, 2, 1, 4, false, false, true>(a, nsm, stream);
++                kg_launch_q8r_t2_cfg<16, 4, 2, 1, 4, false, false, true>(a, nsm*kg_q8r_t2_occ(cc), stream);
+                 return;
+             }
+         }
+@@ -4183,6 +4288,9 @@ struct kg_multi_args {
+     const char *  W0;
+     const char *  W1;
+     const char *  W2;
++    const char *  dt0;
++    const char *  dt1;
++    const char *  dt2;
+     float *       y0;
+     float *       y1;
+     float *       y2;
+@@ -4290,7 +4398,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_multi(cons
+     }
+ }
+ 
+-template <int NW, int RPW, int RB, int MINB, int NC, bool PF>
++template <int NW, int RPW, int RB, int MINB, int NC, bool PF, bool TAB>
+ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2_multi(const kg_multi_args a) {
+     constexpr int NVAL = RPW * NC;
+     constexpr int VP   = NVAL <= 8 ? 8 : NVAL <= 16 ? 16 : 32;
+@@ -4331,7 +4439,9 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2_multi(c
+ #pragma unroll
+         for (int j = 0; j < RB; ++j) {
+             const char * rp = Wp + (int64_t) min(rbase + r0 + j, nr - 1) * rs;
+-            pfd[j] = __ldg((const half *) rp + b);
++            if (!TAB) {
++                pfd[j] = __ldg((const half *) rp + b);
++            }
+             pfq[j] = __ldg((const uint4 *) (rp + qoff));
+         }
+     };
+@@ -4348,6 +4458,10 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2_multi(c
+         const int nrows   = is0 ? a.nr0 : (is1 ? a.nr1 : a.nr2);
+         const int row0    = (is0 ? g : (is1 ? g - a.ng0 : g - a.ng1)) * RPW;
+ 
++        kg_dset8 ds;
++        if (TAB) {
++            ds.load(is0 ? a.dt0 : (is1 ? a.dt1 : a.dt2), row0, a.nb, b);
++        }
+         float acc[VP];
+ #pragma unroll
+         for (int v = 0; v < VP; ++v) {
+@@ -4362,7 +4476,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2_multi(c
+ #pragma unroll
+                 for (int j = 0; j < RB; ++j) {
+                     q[j] = pfq[j];
+-                    d[j] = __half2float(pfd[j]);
++                    d[j] = TAB ? ds.get(r + j) : __half2float(pfd[j]);
+                 }
+                 if (r + RB < RPW) {
+                     load_rt(g, r + RB);
+@@ -4373,7 +4487,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2_multi(c
+ #pragma unroll
+                 for (int j = 0; j < RB; ++j) {
+                     const char * rp = Wp + (int64_t) min(row0 + r + j, nrows - 1) * rs;
+-                    d[j] = __half2float(__ldg((const half *) rp + b));
++                    d[j] = TAB ? ds.get(r + j) : __half2float(__ldg((const half *) rp + b));
+                     q[j] = __ldg((const uint4 *) (rp + qoff));
+                 }
+             }
+@@ -4505,7 +4619,14 @@ bool ggml_cuda_kepler_gemv_q8r_multi(ggml_backend_cuda_context & ctx, ggml_tenso
+     a.sy0 = sys[0]; a.sy1 = sys[1]; a.sy2 = sys[2];
+ 
+     cudaStream_t stream = ctx.stream();
+-    const bool use_t2 = kg_q8r_t2_enabled() && ((nt == 2 && cc == 350) || nt >= 3);
++    const bool use_t2 = kg_q8r_t2_enabled() && ((nt == 2 && (cc == 350 || kg_q8r_t2_cc37())) || nt >= 3);
++    bool tab = false;
++    if (use_t2 && nt == 2) {
++        a.dt0 = kg_dtab_get(a.W0, a.nr0, a.nb);
++        a.dt1 = kg_dtab_get(a.W1, a.nr1, a.nb);
++        a.dt2 = n_mats > 2 ? kg_dtab_get(a.W2, a.nr2, a.nb) : nullptr;
++        tab = a.dt0 != nullptr && a.dt1 != nullptr && (n_mats == 2 || a.dt2 != nullptr);
++    }
+     if (use_t2) {
+         constexpr int RPW = 8;
+         a.ng0 = (a.nr0 + RPW - 1) / RPW;
+@@ -4513,14 +4634,18 @@ bool ggml_cuda_kepler_gemv_q8r_multi(ggml_backend_cuda_context & ctx, ggml_tenso
+         a.ng2 = a.ng1 + (n_mats > 2 ? (a.nr2 + RPW - 1) / RPW : 0);
+         const int total = n_mats == 2 ? a.ng1 : a.ng2;
+         if (nt == 2) {
+-            const int grid = std::min(total, nsm * 6);
+-            kepler_gemv_q8r_t2_multi<4, 8, 2, 6, 2, false><<<grid, 4*32, 0, stream>>>(a);
++            const int grid = std::min(total, nsm * 6 * kg_q8r_t2_occ(cc));
++            if (tab) {
++                kepler_gemv_q8r_t2_multi<4, 8, 2, 6, 2, false, true><<<grid, 4*32, 0, stream>>>(a);
++            } else {
++                kepler_gemv_q8r_t2_multi<4, 8, 2, 6, 2, false, false><<<grid, 4*32, 0, stream>>>(a);
++            }
+         } else if (nt == 3) {
+-            const int grid = std::min(total, nsm * 4);
+-            kepler_gemv_q8r_t2_multi<4, 8, 2, 4, 3, true><<<grid, 4*32, 0, stream>>>(a);
++            const int grid = std::min(total, nsm * 4 * kg_q8r_t2_occ(cc));
++            kepler_gemv_q8r_t2_multi<4, 8, 2, 4, 3, true, false><<<grid, 4*32, 0, stream>>>(a);
+         } else {
+-            const int grid = std::min(total, nsm * 4);
+-            kepler_gemv_q8r_t2_multi<4, 8, 2, 4, 4, false><<<grid, 4*32, 0, stream>>>(a);
++            const int grid = std::min(total, nsm * 4 * kg_q8r_t2_occ(cc));
++            kepler_gemv_q8r_t2_multi<4, 8, 2, 4, 4, false, false><<<grid, 4*32, 0, stream>>>(a);
+         }
+     } else {
+         const int rb = (nt == 1 && cc != 350 && a.nr0 >= 2048) ? 4 : 2;
