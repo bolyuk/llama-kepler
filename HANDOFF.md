@@ -13,8 +13,8 @@ between items; push after each finished item; everything (negatives too) goes in
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
   /health): frozen binaries in `/opt/llm/serve/bin` (`/opt/llm/serve/VERSION`), env adds `KG_Q8R_EXACT=0`, port 8080,
   alias `qwen4-35b-a3b`, `-c 32768 -np 1`, MTP n-max 1. Holds ~11.6 GB VRAM per card -> **`sudo systemctl stop
-  llama-server` before any benchmark**, start it again afterwards. Currently stopped. **Its frozen binaries are still 0070: without 0071-0073, and 0062 there distorts
-  the sampling distribution (RESULTS) - until the update set `KG_TARGET_SKETCH=0` in the unit.** Update = stop, copy
+  llama-server` before any benchmark**, start it again afterwards. Currently stopped. Frozen binaries = 0074 since 2026-12-22
+  (previous ones in `/opt/llm/serve/bin.bak-20261222`). Update = stop, copy
   `llama-server` + `lib*.so*` from build-rig/bin into /opt/llm/serve/bin, start.
 - gpu-watchdog (82 C kill, 90 C / nvidia-smi failure power-off) and gpu-fan run as units.
 
