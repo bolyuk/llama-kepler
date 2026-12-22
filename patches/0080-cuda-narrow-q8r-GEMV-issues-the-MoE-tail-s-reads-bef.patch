@@ -1,0 +1,100 @@
+From f1197f1a07828c11631ac739c3b272ab5c3c826c Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 22 Dec 2026 21:14:03 +0000
+Subject: [PATCH] cuda: narrow q8r GEMV issues the MoE tail's reads before the
+ product
+
+The tail (sum of 8 experts + gated shared expert) read its rows after the
+product, a second full memory latency per block. The reads now come first and
+overlap with it. On cc 3.5 the launch uses 64 blocks, which are all resident
+at once, instead of 128. Bit-identical.
+us per launch K40m / K40c: 2 tokens 18.1 / 12.8 -> 12.3 / 10.6, 3 tokens
+16.2 / 16.2 -> 13.7 / 12.2. Server MTP n-max 1: 66.95 -> 67.65 t/s.
+KG_NARROW_EARLY=0 restores the old launch.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 45 ++++++++++++++++++++++++++-----
+ 1 file changed, 39 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index e1ecebe0b..7177fbbf9 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -2304,7 +2304,9 @@ bool ggml_cuda_kepler_q8r_hc_pre(ggml_backend_cuda_context & ctx, const ggml_ten
+ // narrow rows with 2 lanes per q8_0 block (L2 = 2*L lanes per row, S = 32/L2 rows per warp step):
+ // holds 16*NC floats of x per lane (half of kepler_gemv_q8r_narrow -> zero register spills up to NC = 4, vs
+ // 104-344 B/thread stack spills in the 1-lane/block narrow kernel) and unpacks int8 -> float once across NC columns.
+-template <int L, int NW, int RPW, int MINB, int NC>
++// TE > 0 (= a.t_ne, with a.t_dst): the MoE tail's expert reads are issued before the product and used after it, so their
++// latency overlaps with it (bench/narrow2.cu); same result.
++template <int L, int NW, int RPW, int MINB, int NC, int TE = 0>
+ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_narrow_t2(const kg_args a) {
+     constexpr int L2  = 2 * L;
+     constexpr int S   = 32 / L2;
+@@ -2317,6 +2319,16 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_narrow_t2(
+     const int hb   = ll & 1;
+     const int64_t qoff = 2*L + 32*b + 16*hb;
+ 
++    float te[TE > 0 ? TE : 1];
++    if (TE > 0 && threadIdx.x < RPB*NC) {
++        const int64_t r0 = (int64_t) (threadIdx.x / RPB) * TE;
++        const int     rw = min((int) (blockIdx.x*RPB + threadIdx.x % RPB), a.nrows - 1);
++#pragma unroll
++        for (int e = 0; e < TE; ++e) {
++            te[e] = __ldg(a.t_experts + (r0 + e)*a.nrows + rw);
++        }
++    }
++
+     float4 xv[NC][4];
+ #pragma unroll
+     for (int c = 0; c < NC; ++c) {
+@@ -2389,12 +2401,23 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_narrow_t2(
+             if (row < a.nrows) {
+                 const int64_t r0 = (int64_t) c * a.t_ne;
+                 const float   s0 = a.t_escale != nullptr ? __ldg(a.t_escale + r0) : 1.0f;
+-                float sum = (__ldg(a.t_experts + r0 * a.nrows + row) * s0) * __ldg(a.t_weights + r0);
++                float sum;
++                if constexpr (TE > 0) {
++                    sum = (te[0] * s0) * __ldg(a.t_weights + r0);
++#pragma unroll
++                    for (int e = 1; e < TE; ++e) {
++                        const int64_t r  = r0 + e;
++                        const float   sc = a.t_escale != nullptr ? __ldg(a.t_escale + r) : 1.0f;
++                        sum = fmaf(te[e] * sc, __ldg(a.t_weights + r), sum);
++                    }
++                } else {
++                    sum = (__ldg(a.t_experts + r0 * a.nrows + row) * s0) * __ldg(a.t_weights + r0);
+ #pragma unroll 8
+-                for (int e = 1; e < a.t_ne; ++e) {
+-                    const int64_t r  = r0 + e;
+-                    const float   sc = a.t_escale != nullptr ? __ldg(a.t_escale + r) : 1.0f;
+-                    sum = fmaf(__ldg(a.t_experts + r * a.nrows + row) * sc, __ldg(a.t_weights + r), sum);
++                    for (int e = 1; e < a.t_ne; ++e) {
++                        const int64_t r  = r0 + e;
++                        const float   sc = a.t_escale != nullptr ? __ldg(a.t_escale + r) : 1.0f;
++                        sum = fmaf(__ldg(a.t_experts + r * a.nrows + row) * sc, __ldg(a.t_weights + r), sum);
++                    }
+                 }
+                 a.t_dst[c * a.t_sd + row] = fmaf(sh_v[c][r_loc], __ldg(a.t_g + c), sum);
+             }
+@@ -2601,6 +2624,16 @@ static void kg_launch_q8r_nc(const kg_args & a, const int cc, const int nsm, cud
+     if (a.nb == 8 || a.nb == 16) {
+         if constexpr (NC >= 2) {
+             if (kg_q8r_t2_enabled()) {
++                static const bool early = !getenv("KG_NARROW_EARLY") || atoi(getenv("KG_NARROW_EARLY")) != 0; // tail reads first
++                if (early && a.nb == 8 && a.t_dst != nullptr && a.t_ne == 8) {
++                    // cc 3.5: 64 blocks are all resident at once, 128 are not
++                    if (cc == 350 || NC == 4) {
++                        kepler_gemv_q8r_narrow_t2<8, 4, 4, 4, NC, 8><<<(a.nrows + 31) / 32, 128, 0, stream>>>(a);
++                    } else {
++                        kepler_gemv_q8r_narrow_t2<8, 4, 2, 4, NC, 8><<<(a.nrows + 15) / 16, 128, 0, stream>>>(a);
++                    }
++                    return;
++                }
+                 constexpr int NW = 4;
+                 constexpr int RPW  = NC == 2 ? 2 : 4;
+                 constexpr int MINB = NC == 2 ? 6 : 4;
+-- 
+2.39.5
+

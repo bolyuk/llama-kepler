@@ -7,7 +7,7 @@ between items; push after each finished item; everything (negatives too) goes in
 ## Rig state
 - gpu-rig 10.0.1.174, user bolyuk0. Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0 PCIe Gen3 x16, K40c (cc 3.7, GK210) CPU 00:06.0 Gen2 x4. Driver 470.256.02, CUDA 11.8.
-- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0077, clean; build-rig is built from it. The old q8r_exact
+- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0080, clean; build-rig is built from it. The old q8r_exact
   WIP is dropped (negative), diff in `patches/wip-0071-q8r-exact.diff`.
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
@@ -22,7 +22,7 @@ between items; push after each finished item; everything (negatives too) goes in
 ## Baseline (0070 on the Xeon, 2026-12-21, `bench/hwab.sh`, log `/opt/llm/tmp/hwab.log`)
 server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55, p2 67.22), tg128 53.57, pp512 256.
 
-## State (2026-12-22, after 0077)
+## State (2026-12-22, after 0080)
 - The rig is in a case since 2026-12-22, blower tach is now fan1. 8 min of server load: K40m max 62 C, K40c 72-75 C, CPU 57 C,
   875 MHz throughout, 65.8 t/s. Log temperatures during long runs (`bench/heat.sh`, stops the load at 78 C).
 - After power-on `llama-server` starts by itself (unit is enabled): stop it before benchmarks. The rig wakes by WoL.
@@ -30,10 +30,11 @@ server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55,
   logits `/opt/llm/tmp/kld/ref-bf16.bin`, tools in `/opt/llm/tmp/i8r/`. All 23 BF16 shards are on the NAS, checksums ok.
 - Q4_K gate/up experts: -2 % ms per round, made from BF16 (`Mix-q4k.gguf`), same KLD, fits at 32k only with 0076
   (~80 MiB left). v3 with 2 drafts is still 2.4-3.4 % behind on it: closed.
-- The frozen server is 0076 since 2026-12-22 17:35 (previous one in `/opt/llm/serve/bin.bak-20261222-0074`); 0077 is not in it yet.
+- The frozen server is 0076 since 2026-12-22 17:35 (previous one in `/opt/llm/serve/bin.bak-20261222-0074`); 0077-0080 are not in it yet
+  (0078 and 0079 change texts by rounding, KLD at the noise floor).
 
 ## Next, in order
-1. Cheaper verify tokens (profile in RESULTS: 3rd token = 6.8 ms: dense 2.6, experts 2.4, AllReduce 1.0), then v3 again.
+1. More kernels with the pattern of 0078-0080 (far more time than their bytes need), then v3 with 2 drafts again (2.2 % behind).
 2. BF16 items once the download is complete.
 3. Then PLAN.md queue.
 

@@ -1,0 +1,119 @@
+From db6cd5a1b8f52d297f9d997e06feff1eb70f6869 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 22 Dec 2026 20:27:15 +0000
+Subject: [PATCH] cuda: hc_up + HC_PRE for 2-4 tokens with x in registers
+
+The kernel re-read x and unpacked every weight again for each token. With two
+lanes per 32-weight block a lane keeps its 16 floats of x per token in
+registers for its two stream rows and unpacks a weight once.
+us per launch K40m / K40c: 2 tokens 22.5 / 22.2 -> 19.8 / 18.2, 3 tokens
+32.5 / 35.1 -> 22.2 / 20.3, 4 tokens 40.2 / 43.1 -> 27.4 / 25.1.
+KG_HC_PRE_T2=0 restores the old kernel. One token is unchanged.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 81 +++++++++++++++++++++++++++++++
+ 1 file changed, 81 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 746eda3d1..a718ac180 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -2176,6 +2176,80 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_hc_pre(con
+     }
+ }
+ 
++// Same op for 2-4 tokens, 2 lanes per 32-weight block: a lane keeps its 16 floats of x per token in registers for the two
++// stream rows it walks and unpacks a weight once for all tokens. The first exchange halves the two row sums, after it
++// lanes sub*16 + (bit 3)*8 + 0..7 hold stream 2*sub + bit 3 (bench/hcpre.cu; the sum order differs from the kernel above).
++template <int NW, int MINB, int NC>
++static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_hc_pre_t2(const kg_args a, const float * xn,
++        float * dst, const int n_embd, const int64_t s_xn, const int64_t s_xn_tok, const int64_t s_dst_tok, const float scale) {
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int ll = lane & 15, sub = lane >> 4, b = ll >> 1, hb = ll & 1;
++    const int ie = blockIdx.x*NW + warp;
++    if (ie >= n_embd) {
++        return; // warp-uniform
++    }
++    float4 xv[NC][4];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        const float4 * xp = (const float4 *) (a.x + c*a.s_x_tok + 32*b + 16*hb);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            xv[c][i] = __ldg(xp + i);
++        }
++    }
++    float d[2];
++    uint4 q[2];
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        const char * rp = a.W + (int64_t) ((2*sub + h)*n_embd + ie)*a.row_stride;
++        d[h] = __half2float(__ldg((const half *) rp + b));
++        q[h] = __ldg((const uint4 *) (rp + 16 + 32*b + 16*hb));
++    }
++    float s[2][NC];
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        const uint32_t w[4] = {q[h].x, q[h].y, q[h].z, q[h].w};
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            s[h][c] = 0.0f;
++        }
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            float f0, f1, f2, f3;
++            kg_i8x4_to_f4(w[i], f0, f1, f2, f3);
++#pragma unroll
++            for (int c = 0; c < NC; ++c) {
++                s[h][c] = fmaf(f0, xv[c][i].x, s[h][c]);
++                s[h][c] = fmaf(f1, xv[c][i].y, s[h][c]);
++                s[h][c] = fmaf(f2, xv[c][i].z, s[h][c]);
++                s[h][c] = fmaf(f3, xv[c][i].w, s[h][c]);
++            }
++        }
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            s[h][c] *= d[h];
++        }
++    }
++    const bool up = lane & 8;
++    const int  st = 2*sub + (up ? 1 : 0);
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        float t = (up ? s[1][c] : s[0][c]) + __shfl_xor_sync(0xffffffff, up ? s[0][c] : s[1][c], 8);
++#pragma unroll
++        for (int o = 4; o > 0; o >>= 1) {
++            t += __shfl_xor_sync(0xffffffff, t, o);
++        }
++        float v = __ldg(xn + st*s_xn + c*s_xn_tok + ie) * (1.0f / (1.0f + expf(-t)));
++#pragma unroll
++        for (int o = 8; o < 32; o <<= 1) {
++            v += __shfl_xor_sync(0xffffffff, v, o);
++        }
++        if (lane == 0) {
++            dst[c*s_dst_tok + ie] = scale * v;
++        }
++    }
++}
++
+ bool ggml_cuda_kepler_q8r_hc_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+         const ggml_tensor * xn, ggml_tensor * dst, const float scale) {
+     const int64_t n_embd = xn->ne[0], hc = xn->ne[1], nt = xn->ne[2];
+@@ -2210,6 +2284,13 @@ bool ggml_cuda_kepler_q8r_hc_pre(ggml_backend_cuda_context & ctx, const ggml_ten
+     const dim3 grid((n_embd + NW - 1)/NW);
+     const float * xp = (const float *) xn->data;
+     float * dp = (float *) dst->data;
++    static const bool t2 = !getenv("KG_HC_PRE_T2") || atoi(getenv("KG_HC_PRE_T2")) != 0; // 0 = x re-read per token
++    if (t2 && nt >= 2) {
++        auto kf = nt == 2 ? kepler_gemv_q8r_hc_pre_t2<NW, 6, 2> : nt == 3 ? kepler_gemv_q8r_hc_pre_t2<NW, 6, 3> : kepler_gemv_q8r_hc_pre_t2<NW, 6, 4>;
++        kf<<<grid, NW*32, 0, ctx.stream()>>>(a, xp, dp, (int) n_embd, xn->nb[1]/F, xn->nb[2]/F, dst->nb[1]/F, scale);
++        CUDA_CHECK(cudaGetLastError());
++        return true;
++    }
+     switch (nt) {
+         case 1: kepler_gemv_q8r_hc_pre<8, NW, MINB, 1><<<grid, NW*32, 0, ctx.stream()>>>(a, xp, dp, (int) n_embd, xn->nb[1]/F, xn->nb[2]/F, dst->nb[1]/F, scale); break;
+         case 2: kepler_gemv_q8r_hc_pre<8, NW, MINB, 2><<<grid, NW*32, 0, ctx.stream()>>>(a, xp, dp, (int) n_embd, xn->nb[1]/F, xn->nb[2]/F, dst->nb[1]/F, scale); break;
+-- 
+2.39.5
+

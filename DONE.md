@@ -139,6 +139,7 @@ Closed items moved out of PLAN.md (open work stays there). Numbers and negatives
       Dense `q8_0 ->` linear 6-bit (`q6r_opt`).
 
 ## Patch log (details in RESULTS.md)
+- 2026-12-22: **0078-0080** latency inside three small kernels (hc_up + HC_PRE, router + top-8, shexp down + MoE tail): 26.6 -> **25.9 ms per round**, server MTP n-max 1 **67.65 t/s** (6 prompts), 0078 + 0079 on Q4_K experts 66.8 -> 68.0 (24 prompts). KLD at the noise floor.
 - 2026-12-22: **0077** the GDN replay reads its pending rows in place, 90 launches per round and card less: server MTP 65.7 -> **66.7 t/s (+1.5 %)**, same output.
 - 2026-12-22: **0076** limit of 120 captured CUDA graphs per card (`KG_GRAPH_MAX_INST`): VRAM after varied requests ~12.1 -> 11.9 GB at 32k context, -0.2 % speed.
 - 2026-12-22: **0075** twice the blocks per SMX on the K40c for the persistent dense kernels: pp3 / pp4 +2 %, MTP n-max 2 64.4 -> 65.1, n-max 1 unchanged. Closed: dense_i8 (quality), q8r scale table, texture fetch.

@@ -1604,6 +1604,37 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - No failure; end of run 11923 MiB (IQ4_XS) and 12114 MiB (Q4_K) of 12206. Q4_K + 0077 at 32k, 6 prompts: **67.21, 67.29 t/s**,
   26.1 ms per round (without 0077: 66.2-66.3, 26.45).
 
+### Latency inside three small kernels: 0078, 0079, 0080 (2026-12-22)
+- Profile of 0077 that led here, one vs two drafts, kernel ms per round, K40m / K40c: target pass 26.8 / 25.2 (2 tokens) and 32.0 / 30.9
+  (3 tokens). The third token costs +0.9 / +0.9 in `hc_pre` alone, +2.4 / +2.1 in the experts, +0.8 / +0.3 in the joint attention
+  projections, nothing in the AllReduce.
+- Pattern in all three: far more time than their bytes need. Causes: x read again per row or token, a second phase of reads that
+  starts only after the product, more blocks than fit on the card at once.
+- us per launch, K40m / K40c (`bench/hcpre.cu`, `bench/router2.cu`, `bench/narrow2.cu`):
+
+  | kernel | launches per round | 2 tokens | 3 tokens |
+  |---|---|---|---|
+  | 0078 hc_up + HC_PRE, x in registers | 69 | 22.5 / 22.2 -> 19.8 / 18.2 | 32.5 / 35.1 -> 22.2 / 20.3 |
+  | 0079 router + top-8, x in registers, gate row in its own block, value-only top-8 rounds | 40 | 22.3 / 22.4 -> 17.8 / 17.9 | 24.4 / 24.3 -> 19.4 / 18.9 |
+  | 0080 shexp down + MoE tail, tail reads issued first (K40m: 64 blocks instead of 128) | 40 | 18.1 / 12.8 -> 12.3 / 10.6 | 16.2 / 16.2 -> 13.7 / 12.2 |
+
+- Server, off -> on:
+
+  | patch | test | ms per round | t/s |
+  |---|---|---|---|
+  | 0078 | 24 prompts, Q4_K experts, n-max 1 | 26.12 -> 25.97 | 66.79 -> 67.20 |
+  | 0078 | 6 prompts, n-max 1 / n-max 2 | 26.6 -> 26.4 / 34.9 -> 34.3 | 66.6 -> 66.4 / 61.3 -> 62.4 |
+  | 0079 | 24 prompts, Q4_K experts, n-max 1 | 25.90 -> 25.71 | 67.38 -> 68.04 (acceptance 74.5 -> 74.9 %, part of it is luck) |
+  | 0080 | 6 prompts, off/on/on/off | 26.15 -> 25.9 | 66.89, 67.02 -> **67.63, 67.67** |
+
+- 0080 is bit-identical (all hashes equal). 0078 and 0079 add in another order, so texts change: 6 prompts moved the acceptance from
+  77.4 to 75.3 %, with 24 prompts it is 74.7 vs 74.5 %. **Use `bench/head_test2.py` (24 prompts) for anything that is not
+  bit-identical**, 6 prompts cannot tell 2 points of acceptance from chance.
+- KLD against the exact 1-token base, 0078 + 0079: 0.0020 (`-ub 1`), 0.0027 (`-ub 2`), 0.0023 (`-ub 3`), old kernels at `-ub 2`
+  0.0024, each +-0.0001-0.0002: noise. Top-1 98.7 / 98.5 / 98.7 % vs 98.9 %. PPL ratio 0.9998-1.0009 +- 0.0012.
+- v3 head with 2 drafts (gate 0.9, 24 prompts) after 0079: 66.53 vs 68.04 t/s at n-max 1. Both got faster, the gap stays 2.2 %.
+- Peak temperatures of the runs: K40m 62 C, K40c 76 C.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
