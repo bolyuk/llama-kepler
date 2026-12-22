@@ -19,12 +19,9 @@ against patches up to 0070 and the Celeron G1610). Status legend: **verified** =
 ## v5 claims (research PDF of 2026-12-21, `research/2026-12-21-verify-cost-and-mtp-acceptance.pdf`)
 Its 88-103 t/s target is an estimate with a 1.5 ms draft step and 2.5 ms per extra verify token. Its round model gives
 ~25.7 ms for today's n-max 1, measured ~27.5 ms. Checked against our code and RESULTS:
-1. **B2 chain-tuned MTP head - first to test.** `zjj1993/Qwen4-35B-A3B-MTP-ChainTuned` exists on HF (v3, v5; Q8_0 GGUF, 2.0 GB
-   each, block 40 + shared embedding/output, same layout as the unsloth sidecar). Card: English step 1/2/3 = 78.0 / 69.5 /
-   62.5 % vs stock 78.4 / 47.5 / ~29 %; +9-10 % t/s on a 3090 Ti (Strata, 4 drafts). Not measured: Russian, the abliterated
-   target, llama.cpp. Test: graft blk.40 (`graft40.py`), n-max 1/2/3 with a `KG_MTP_P_NEXT` sweep. A 2nd draft pays only when
-   P(both accepted) > ~0.61-0.66 at today's costs, so expect a gain only with the gate or after a cheaper verify pass.
-   If step 2 improves here: train on our own target's outputs (recipe and dump tool on the card, < 1 h on a 3090).
+1. **B2 chain-tuned MTP head** - tested 2026-12-22 (RESULTS): n-max 1 stays fastest (64.9 vs at most 63.5 t/s). v3 makes n-max 2
+   3 % faster; it pays once a 2nd draft costs < ~6.9 ms per round (now 9.2). Retest after any verify-cost patch.
+   Later option: train on our own target's outputs (recipe and dump tool on the card).
 2. **A2 expert dedup**: useful criterion, dedup wins only if unique-byte share u(n) < bandwidth ratio r(n). Ours: 19-27 %
    repeats at 2 tokens -> u(2) = 0.73-0.81; the first attempt was -3 %. Measure u(3), u(4) first, then x-in-smem microbench.
 3. **B3 adaptive length**: `KG_MTP_P_NEXT` already gates on top-1; entropy gate + offline simulator on logged
