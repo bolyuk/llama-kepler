@@ -1389,6 +1389,9 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - **Break-even:** with v3 the 2nd draft adds 0.45 tokens for 9.2 ms. It pays only below ~6.9 ms (0.45 / 1.77 x 27.3), the 3rd
   (+0.26 tokens) only below ~4 ms. So: first a cheaper 2nd draft + verify token, then v3 again.
 - The gate costs extra: at 0.9 the 0.38 extra drafts take 4.4 ms, ~0.9 ms more than the ungated cost predicts.
+- **Retest on 0073** (one warm run each, t/s | tok/round | ms/round): stock n-max 1 **66.03** | 1.77 | 26.8; v3 n-max 2: no gate
+  61.43 | 2.22 | 36.1, gate 0.9 **64.49** | 2.01 | 31.2, gate 0.95 64.16 | 1.98 | 30.8; v3 n-max 3 gate 0.95 62.00 | 2.03 | 32.7.
+  The gap is down to 2.3 %. At gate 0.9 the +0.24 tokens cost 4.4 ms and pay below ~3.6 ms, so ~0.8 ms per round is missing.
 
 ### First kernel profile with the deferred AllReduce (kprof3 fixed, 0071, 2026-12-22)
 - **Fix:** kprof3 waited for events every 256 launches; the card it waited for spun in an AllReduce whose other half was not
