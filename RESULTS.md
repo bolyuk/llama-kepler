@@ -1488,7 +1488,19 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Same kernel without the block scales, rows of K bytes, row scale applied after the reduction. 2 tokens, production configs,
   us K40m / K40c: 6144 x 2048 69.9 / 71.2 -> **66.9 / 67.9 (+4.5 / +4.9 %)**, 2048 x 4096 49.5 / 50.0 -> **47.4 / 47.9
   (+4.3 / +4.4 %)**, 260 x 8192 22.8 / 22.5 -> **20.5 / 20.7 (+11.7 / +9.1 %)**. 1 token: +3.3 to +6.4 %.
-- Estimate: ~10.5 ms of dense time per MTP round on the K40m -> ~0.45 ms (1.7 %). Quality is tested separately.
+- Estimate: ~10.5 ms of dense time per MTP round on the K40m -> ~0.45 ms (1.7 %).
+- Quality without BF16 (`bench/fake-i8r.diff`, `bench/i8r_kld.sh`): all 2.2 GB per card of Q8_0 dense weights requantized at load,
+  6138 tokens, exact lm_head, reference = our Q8_0 model:
+
+  | one scale per | KLD | same top-1 | TV top-k 40 | PPL ratio |
+  |---|---|---|---|---|
+  | 32 (today, repeat run) | 0 | 100 % | 0.00001 | 1.0003 |
+  | row | 0.0166 | 95.8 % | 0.0383 | 1.0059 +- 0.0029 |
+  | 256 | 0.0133 | 96.0 % | 0.0350 | 1.0011 +- 0.0026 |
+  | 128 | 0.0122 | 96.1 % | 0.0334 | 1.0015 +- 0.0024 |
+  | noise floor (`-ub 2`) | 0.0024 | 99.0 % | 0.0121 | |
+- **This is the distance to Q8_0, not the damage:** Q8_0 has its own rounding error against BF16, which this test cannot see. Even
+  128-weight groups move the output almost as much as rows do. The real gate needs a reference with BF16 dense weights.
 
 ### Decode at depth (0074, llama-bench tg128, MTP off, r = 2, 2026-12-22)
 - d0 51.41, d4096 50.33 (-2.1 %), d8192 49.76 (-3.2 %), d16384 48.38 (-5.9 %) t/s, +-0.1-0.7.

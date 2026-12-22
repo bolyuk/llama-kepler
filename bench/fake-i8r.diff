@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
-index db35ea995..cc8c89c78 100644
+index db35ea995..7f67aa259 100644
 --- a/ggml/src/ggml-cuda/kepler-gemv.cu
 +++ b/ggml/src/ggml-cuda/kepler-gemv.cu
 @@ -1519,6 +1519,37 @@ static __global__ void kg_q8r_repack_rows(char * W, const int64_t nrows, const i
@@ -40,12 +40,21 @@ index db35ea995..cc8c89c78 100644
  // repacks the weight behind src0 if it qualifies (idempotent); returns whether src0 is now q8r
  bool ggml_cuda_kepler_q8r_prepare(int device, const ggml_tensor * src0) {
      if (src0->type != GGML_TYPE_Q8_0 || !kg_q8r_enabled() || !kepler_gemv_enabled()) {
-@@ -1552,6 +1583,14 @@ bool ggml_cuda_kepler_q8r_prepare(int device, const ggml_tensor * src0) {
+@@ -1552,6 +1583,23 @@ bool ggml_cuda_kepler_q8r_prepare(int device, const ggml_tensor * src0) {
      const int grid = (int) std::min<int64_t>(nrows, 4096);
      kg_q8r_repack_rows<<<grid, 256, 34*nb, cudaStreamPerThread>>>((char *) w->data, nrows, (int) nb);
      CUDA_CHECK(cudaGetLastError());
 +    static const int fake = getenv("KG_FAKE_I8R") ? atoi(getenv("KG_FAKE_I8R")) : 0;
-+    if (fake > 0) {
++    // KG_FAKE_I8R_ONLY=a,b,..: only weights whose name contains one of the substrings
++    static const char * only = getenv("KG_FAKE_I8R_ONLY");
++    bool hit = only == nullptr;
++    for (const char * s = only; s && *s && !hit;) {
++        const char * e = strchr(s, ',');
++        const std::string k(s, e ? (size_t) (e - s) : strlen(s));
++        hit = strstr(w->name, k.c_str()) != nullptr;
++        s = e ? e + 1 : nullptr;
++    }
++    if (fake > 0 && hit) {
 +        kg_q8r_fake_i8r<<<grid, 32, 0, cudaStreamPerThread>>>((char *) w->data, nrows, (int) nb, fake);
 +        CUDA_CHECK(cudaGetLastError());
 +        static int64_t bytes = 0;
