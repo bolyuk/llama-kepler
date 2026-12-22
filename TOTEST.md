@@ -22,6 +22,7 @@ Its 88-103 t/s target is an estimate with a 1.5 ms draft step and 2.5 ms per ext
 1. **B2 chain-tuned MTP head** - tested 2026-12-22 (RESULTS): n-max 1 stays fastest (64.9 vs at most 63.5 t/s). v3 makes n-max 2
    3 % faster; it pays once a 2nd draft costs < ~6.9 ms per round (now 9.2). Retest after any verify-cost patch.
    Retest on 0073: v3 n-max 2 gate 0.9 64.5 vs 66.0 t/s stock n-max 1; ~0.8 ms per round short of break-even.
+   With 0075: 65.1 vs 66.2 t/s; ~0.5 ms per round short.
    Later option: train on our own target's outputs (recipe and dump tool on the card).
 2. **A2 expert dedup**: useful criterion, dedup wins only if unique-byte share u(n) < bandwidth ratio r(n). Ours: 19-27 %
    repeats at 2 tokens -> u(2) = 0.73-0.81; the first attempt was -3 %. Measure u(3), u(4) first, then x-in-smem microbench.

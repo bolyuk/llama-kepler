@@ -1516,6 +1516,13 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - **Decision: not integrated.** KLD against BF16 grows by ~55 % (row), PPL does not move. One scale per 512 weights read per warp was
   even slower than today (-1 to -4 %: the load sits right before the barrier). The gain is available without loss, see 0075.
 
+### Patch 0075: twice the blocks per SMX on the K40c for the persistent dense kernels (2026-12-22)
+- The grid was capped at MINB blocks per SMX, sized for the 64K registers of the K40m; the K40c has 128K. Microbench (`OCC=12`
+  in `bench/q8tex.cu`): 6144 x 2048 at 2 tokens 71.3 -> 63.9 us, 2048 x 4096 49.9 -> 45.6 us (6 instead of 3 blocks).
+- llama-bench: pp3 89.9 -> **91.7**, pp4 103.2 -> **104.9 t/s**, tg128 and pp512 unchanged.
+- Server, 6 prompts, same texts (old / new / new / old): stock n-max 1 66.11 / 66.23 / 66.15 / 66.11; v3 n-max 2 gate 0.9
+  64.45 / **65.20 / 65.09** / 64.42 t/s (31.2 -> 30.9 ms per round). v3 is now 1.5 % behind n-max 1 (2.3 % before).
+
 ### Neutral: q8r scale table, persistent 2-column kernel on the K40c (`bench/q8r-scale-table.diff`, 2026-12-22)
 - Table: the f16 scales of 8 rows side by side, one LDG.128 per lane instead of 8 LDG.16; same weights, bit-exact. Microbench
   (`bench/q8tex.cu`, M = 5): 6144 x 2048 at 2 tokens 69.8 / 71.2 -> 66.9 / 68.1 us, 2048 x 4096 49.0 / 49.8 -> 48.0 / 48.5.
