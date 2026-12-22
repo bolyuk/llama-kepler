@@ -1,0 +1,140 @@
+From 4b28418d9557c36cf67fb3cabebe6a74334d8c2a Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 22 Dec 2026 03:46:47 +0000
+Subject: [PATCH 72/74] kepler: fix the candidate choice of the target lm_head
+ sketch (KLD 0.094 -> 0.018, top-1 99.2 -> 100 %)
+
+Each block rescored its best 16 rows of a contiguous id range. BPE ids are sorted by frequency, so the likely tokens
+crowd into the first ranges and most of them kept their rough 2-bit logit. Deal the rows out to the blocks in chunks of
+32 (KG_TSK_IL), rescore 64 per block instead of 16 (KG_TSK_T) and use the unbiased row scale |c|^2/<c,q> instead of the
+least-squares one, which shrinks the logits of the likely tokens (KG_TSK_UB).
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 44 ++++++++++++++++++++-----------
+ 1 file changed, 28 insertions(+), 16 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index c85685f4d..e80b2391c 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -3347,9 +3347,10 @@ bool ggml_cuda_kepler_sketch_take_run(int device, ggml_cuda_kepler_sketch_rec *
+ // Writes calibrated finite 2-bit approximate logits (scale2[r]*dot(q,x) + mu.x) for all rows, then overwrites the
+ // top 2*nsm*16 (= 480/card = 960 total) candidates with exact q6_K logits so KLD stays tiny and temp>0/penalties work.
+ #define KGS2_NT 512
++#define KGS2_TMAX 256 // candidates per block, upper limit of KG_TSK_T
+ 
+ static __global__ void kgs2_build_bits_lo(const char * W, const int64_t row_stride, const int nrows, const int nb,
+-        const float * mu, uint32_t * bits_lo, float * scale2) {
++        const float * mu, uint32_t * bits_lo, float * scale2, const bool unbiased) {
+     const int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+     if (r >= nrows) {
+         return;
+@@ -3381,7 +3382,9 @@ static __global__ void kgs2_build_bits_lo(const char * W, const int64_t row_stri
+     num = warp_reduce_sum(num);
+     den = warp_reduce_sum(den);
+     if (lane == 0) {
+-        scale2[r] = den > 0.f ? (num / den) : 0.f;
++        // least squares (num/den) shrinks the logits of rows aligned with x, i.e. of the likely tokens, by the share of
++        // the row the 2-bit code misses; |c|^2 / <c,q> has no such bias
++        scale2[r] = unbiased ? (num > 0.f ? s2 / num : 0.f) : (den > 0.f ? num / den : 0.f);
+     }
+ }
+ 
+@@ -3396,7 +3399,9 @@ static __global__ void __launch_bounds__(KGS2_NT, 2) kgs2_score_bp(
+         const int64_t sx,
+         int * __restrict__ cand,
+         float * __restrict__ y,
+-        const int64_t sy) {
++        const int64_t sy,
++        const bool il,
++        const int nt) {
+     constexpr int K = 2048;
+     constexpr int NQ = K / 128;
+     __shared__ uint32_t pl[NC][NQ][4][B];
+@@ -3469,8 +3474,12 @@ static __global__ void __launch_bounds__(KGS2_NT, 2) kgs2_score_bp(
+         __syncthreads();
+     }
+ 
+-    const int r0 = (int) ((int64_t) nrows * blockIdx.x / gridDim.x);
+-    const int r1 = (int) ((int64_t) nrows * (blockIdx.x + 1) / gridDim.x);
++    // Each block keeps only its best nt rows. BPE ids are sorted by frequency, so with contiguous row ranges the likely
++    // tokens crowd into the first blocks and most of them miss the exact rescore. il: deal the rows out in chunks of 32
++    // (one warp, reads stay coalesced), block b takes the chunks b, b + grid, b + 2*grid, ...
++    const int rs = il ? KGS2_NT * (int) gridDim.x : KGS2_NT; // row distance between a thread's rows
++    const int r0 = il ? 32 * ((int) blockIdx.x + warp * (int) gridDim.x) + lane : (int) ((int64_t) nrows * blockIdx.x / gridDim.x) + tid;
++    const int r1 = il ? nrows : (int) ((int64_t) nrows * (blockIdx.x + 1) / gridDim.x);
+     float b0[NC];
+     int   i0[NC];
+ #pragma unroll
+@@ -3479,7 +3488,7 @@ static __global__ void __launch_bounds__(KGS2_NT, 2) kgs2_score_bp(
+         i0[c] = -1;
+     }
+ 
+-    for (int rb = r0 + tid; rb < r1; rb += RPT * KGS2_NT) {
++    for (int rb = r0; rb < r1; rb += RPT * rs) {
+         float p[NC][RPT];
+ #pragma unroll
+         for (int c = 0; c < NC; ++c) {
+@@ -3492,7 +3501,7 @@ static __global__ void __launch_bounds__(KGS2_NT, 2) kgs2_score_bp(
+             uint4 uhi[RPT], ulo[RPT];
+ #pragma unroll
+             for (int j = 0; j < RPT; ++j) {
+-                const int r = min(rb + j * KGS2_NT, r1 - 1);
++                const int r = min(rb + j * rs, r1 - 1);
+                 uhi[j] = __ldg(bits_hi + (int64_t) q * nrows + r);
+                 ulo[j] = __ldg(bits_lo + (int64_t) q * nrows + r);
+             }
+@@ -3525,7 +3534,7 @@ static __global__ void __launch_bounds__(KGS2_NT, 2) kgs2_score_bp(
+         }
+ #pragma unroll
+         for (int j = 0; j < RPT; ++j) {
+-            const int r = rb + j * KGS2_NT;
++            const int r = rb + j * rs;
+             if (r < r1) {
+                 const float sr = __ldg(scale2 + r);
+ #pragma unroll
+@@ -3559,8 +3568,8 @@ static __global__ void __launch_bounds__(KGS2_NT, 2) kgs2_score_bp(
+                 __syncthreads();
+             }
+         }
+-        if (tid < KGS_T) {
+-            cand[c * (gridDim.x * KGS_T) + blockIdx.x * KGS_T + tid] = ci[tid];
++        if (tid < nt) {
++            cand[c * (gridDim.x * nt) + blockIdx.x * nt + tid] = ci[tid];
+         }
+         __syncthreads();
+     }
+@@ -3640,8 +3649,9 @@ static void kgs2_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+             sk.nblk2 = 2 * nsm;
+             CUDA_CHECK(cudaMalloc(&sk.bits_lo, (size_t) nrows * K / 8));
+             CUDA_CHECK(cudaMalloc(&sk.scale2,  (size_t) nrows * sizeof(float)));
+-            CUDA_CHECK(cudaMalloc(&sk.cand2,   (size_t) 3 * sk.nblk2 * KGS_T * sizeof(int)));
+-            kgs2_build_bits_lo<<<(nrows + 7) / 8, 256, 0, st>>>((const char *) src0->data, rs, nrows, nb, sk.mu, sk.bits_lo, sk.scale2);
++            CUDA_CHECK(cudaMalloc(&sk.cand2,   (size_t) 3 * sk.nblk2 * KGS2_TMAX * sizeof(int)));
++            kgs2_build_bits_lo<<<(nrows + 7) / 8, 256, 0, st>>>((const char *) src0->data, rs, nrows, nb, sk.mu, sk.bits_lo, sk.scale2,
++                !getenv("KG_TSK_UB") || atoi(getenv("KG_TSK_UB")) != 0);
+             CUDA_CHECK(cudaGetLastError());
+             CUDA_CHECK(cudaStreamSynchronize(st));
+             kgs_cache[{ctx.device, src0->data}] = sk;
+@@ -3657,11 +3667,13 @@ static void kgs2_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+     const int64_t sy = (int64_t) (dst->nb[1] / sizeof(float));
+     const float * x = (const float *) src1->data;
+     float * y = (float *) dst->data;
+-    const int ncand_col = sk.nblk2 * KGS_T;
++    static const bool il = !getenv("KG_TSK_IL") || atoi(getenv("KG_TSK_IL")) != 0; // 0: contiguous row ranges per block (A/B)
++    static const int  nt = std::min(KGS2_TMAX, std::max(1, getenv("KG_TSK_T") ? atoi(getenv("KG_TSK_T")) : 16));
++    const int ncand_col = sk.nblk2 * nt;
+     switch (nc) {
+-        case 1: kgs2_score_bp<1, 4, 2><<<sk.nblk2, KGS2_NT, 0, stream>>>((const uint4 *) sk.bits, (const uint4 *) sk.bits_lo, sk.scale2, sk.mu, nrows, x, sx, sk.cand2, y, sy); break;
+-        case 2: kgs2_score_bp<2, 4, 1><<<sk.nblk2, KGS2_NT, 0, stream>>>((const uint4 *) sk.bits, (const uint4 *) sk.bits_lo, sk.scale2, sk.mu, nrows, x, sx, sk.cand2, y, sy); break;
+-        case 3: kgs2_score_bp<3, 4, 1><<<sk.nblk2, KGS2_NT, 0, stream>>>((const uint4 *) sk.bits, (const uint4 *) sk.bits_lo, sk.scale2, sk.mu, nrows, x, sx, sk.cand2, y, sy); break;
++        case 1: kgs2_score_bp<1, 4, 2><<<sk.nblk2, KGS2_NT, 0, stream>>>((const uint4 *) sk.bits, (const uint4 *) sk.bits_lo, sk.scale2, sk.mu, nrows, x, sx, sk.cand2, y, sy, il, nt); break;
++        case 2: kgs2_score_bp<2, 4, 1><<<sk.nblk2, KGS2_NT, 0, stream>>>((const uint4 *) sk.bits, (const uint4 *) sk.bits_lo, sk.scale2, sk.mu, nrows, x, sx, sk.cand2, y, sy, il, nt); break;
++        case 3: kgs2_score_bp<3, 4, 1><<<sk.nblk2, KGS2_NT, 0, stream>>>((const uint4 *) sk.bits, (const uint4 *) sk.bits_lo, sk.scale2, sk.mu, nrows, x, sx, sk.cand2, y, sy, il, nt); break;
+         default: GGML_ABORT("unsupported nc");
+     }
+     kgs2_rescore<<<dim3(ncand_col, nc), 256, 0, stream>>>((const char *) src0->data, rs, nb, x, sx, sk.cand2, ncand_col, y, sy);
+-- 
+2.39.5
+

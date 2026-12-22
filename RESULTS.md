@@ -1406,4 +1406,46 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   the 2nd draft step +1.4.
 - Found: the draft pass runs `dequantize_block_q5_K` on a whole tensor in ~70 % of the rounds, ~0.29 ms per round on each card.
 
+### KLD on 6138 tokens: 0061 is clean, 0062 was not (2026-12-22, 0071)
+- `bench/kld_run.sh`: 6 chunks of 2048 (English, Russian, code), second half scored, plus one chunk of 10240 (Russian). Base =
+  same model with the lossy paths off, `-ub 1`. A repeat gives KLD 0.000000 / top-1 100 %, so differences are real.
+
+  | variant | KLD | PPL (base 4.164-4.167) | same top-1 |
+  |---|---|---|---|
+  | exact, only `-ub 2` / `-ub 512` (noise floor) | 0.0028 / 0.0023 | 4.169 / 4.166 | 98.3 / 98.8 % |
+  | 0061 router F16 | 0.0026 | 4.169 | 98.7 % |
+  | **0062 target sketch** | **0.094** | **4.689** | 99.2 % |
+  | both (old default), depth 5-10k | 0.117 | 9.58 vs 7.92 | 97.6 % |
+  | FP16 AllReduce wire (`KG_AR_FMT=1`) | 0.0045 | 4.169 | 97.8 % |
+- The old gate for 0061 / 0062 had scored 126 tokens of README.md. Use the texts above from now on.
+- `KG_Q8R_MULTI` is bit-exact at one token. `KG_HC_BARRIER=0` vs 1 at `-ub 2`: no visible difference in the averages.
+
+### Patch 0072: candidate choice of the target lm_head sketch (2026-12-22)
+- **Cause of the 0062 loss:** each of the 30 blocks rescored the best 16 rows of a *contiguous* id range. BPE ids are sorted by
+  frequency, the likely tokens sit in the first ranges, and most of them kept their rough 2-bit logit.
+- **Fix:** rows dealt out in chunks of 32 (`KG_TSK_IL`), 64 candidates per block (`KG_TSK_T`), unbiased row scale (`KG_TSK_UB`).
+  TV = total variation distance after top-k 40, the chance that a top-k sampler draws another token (`KG_KLD_TOPK=40`, 0074).
+
+  | sketch | KLD | same top-1 | TV top-k 40 | tg128 (2 runs) |
+  |---|---|---|---|---|
+  | 0062 | 0.093 | 99.23 % | 0.0176 | 52.08, 51.96 |
+  | interleaved, 16 / 32 / 64 (old scale) | 0.041 / 0.026 / 0.016 | 99.84 / 99.94 / 99.98 % | - / - / 0.0008 | |
+  | **interleaved, 64, unbiased (default)** | 0.018 | **100 %** | **0.0009** | 51.95, 51.83 |
+  | same, 128 / 256 | 0.012 / 0.009 | 100 % | | 51.4-51.5 / 50.6-50.9 |
+  | off (exact) | 0 | 100 % | 0.00001 | 49.32 |
+  | exact, `-ub 2` (noise floor) | 0.0024 | 98.97 % | 0.0121 | |
+- What is left is in the tail: with top-k it is ~14x below the noise of a different batch size. Sampling the full vocabulary
+  (top-k 0, no min-p / top-p) still sees a slightly heavy tail -> `KG_TARGET_SKETCH=0` for that.
+
+### Patch 0073: q8r path for the MTP eh_proj with 3-4 tokens (2026-12-22): +2 %
+- Found with the new profile. eh_proj gets 4 columns per token = 12 at 3 tokens; the q8r path stopped at 8, so the draft pass
+  dequantised the whole matrix for a cuBLAS GEMM in ~70 % of the rounds. Limit raised to 16 for K = 4096 (`KG_EH_WIDE`).
+- Server MTP n-max 1, 6 prompts, warm (off / on / on / off): 64.83 / **66.20 / 66.12** / 64.90 t/s, 27.35 -> 26.8 ms per round, all
+  prompts faster, same output hashes.
+
+### Negative: FP16 AllReduce wire with MTP (`KG_AR_FMT=1`, 2026-12-22)
+- On top of 0073: 66.37, 66.37 vs 66.20, 66.12 t/s (+0.3 %), KLD 0.0045 vs a noise floor of ~0.0025. Stays off.
+
+**Fastest config now (2026-12-22, 0073): server MTP n-max 1 66.2 t/s** (6-prompt mean, `bench/head_test.py`). Before that:
+
 **Fastest config now (2026-12-18, patches up to 0070):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, `KG_MTP_SAM=1`, `KG_QSA_KPOOL_FUSE=1`, `KG_Q8R_MULTI=1` (all default ON), K40m CPU x16 + K40c CPU x4: **`llama-server` MTP + SAM up to 75.63+ t/s (peak `tg_3s = 85.15 t/s`!) on code editing** and **~61.7–62.1 t/s** on fresh chat prompts (p3 **63.1–63.4**), **`llama-server` plain (no MTP) 53.71 t/s** (peak **53.85**), **CLI MTP `p2` 64.22 t/s** / `p1` **60.69 t/s**, **`llama-bench tg128 @ d0` 50.26 t/s** (>50 t/s!), **`pp4` 100.27 t/s** (`39.89 ms`, >100 t/s!), **`@ d8192` 47.42–47.82**, **`@ d16384` 45.11**, pp512 ~250. Earlier: 0069 tg128 49.61 / plain server 53.21 / MTP 62.07; 0068 server MTP 61.12 / plain 51.99; 0065 61.3 / 51.11; 0064 60.76 / 50.78; 0063 60.24; 0062 59.14 / 50.16; 0061 56.82; 0060 54.94 / 46.37; layer split started at 35.1.

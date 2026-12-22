@@ -1,0 +1,42 @@
+From 53793d99eefe34bb76900e319ed04a62c173c150 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 22 Dec 2026 03:46:47 +0000
+Subject: [PATCH 73/74] kepler: q8r path for up to 16 columns of the MTP
+ eh_proj (+2 % server MTP)
+
+eh_proj gets 4 columns per token, so a 3-token draft batch has 12. The q8r path stopped at 8 and the whole matrix was
+dequantised for a GEMM in every round that follows a fully accepted one. KG_EH_WIDE=0 restores that.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index e80b2391c..db35ea995 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -2814,13 +2814,17 @@ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor
+             src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+         return false;
+     }
+-    if (src0->type == GGML_TYPE_Q8_0 && ggml_cuda_kepler_q8r_is(src0)) { // any row length, up to 8 columns
+-        return dst->op == GGML_OP_MUL_MAT && src1->ne[1] >= 1 && src1->ne[1] <= 8 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
++    // the MTP eh_proj [4096 x 2048] gets hc = 4 columns per token: 12 with 3 tokens, 16 with 4. Without this the draft pass
++    // dequantised the whole matrix for a GEMM in every round that follows a fully accepted one
++    static const bool eh_wide = !getenv("KG_EH_WIDE") || atoi(getenv("KG_EH_WIDE")) != 0;
++    const int64_t q8r_cols = eh_wide && src0->ne[0] == 4096 ? 16 : 8;
++    if (src0->type == GGML_TYPE_Q8_0 && ggml_cuda_kepler_q8r_is(src0)) { // any row length, up to q8r_cols columns
++        return dst->op == GGML_OP_MUL_MAT && src1->ne[1] >= 1 && src1->ne[1] <= q8r_cols && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+             src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && (uintptr_t) src1->data % 16 == 0 &&
+             ggml_is_contiguous(dst) && ggml_get_src_scale(dst, 0) == nullptr;
+     }
+     if (src0->type == GGML_TYPE_Q5_K && dst->op == GGML_OP_MUL_MAT && ggml_cuda_kepler_q5_q8r_eligible(src0)) {
+-        return src1->ne[1] >= 1 && src1->ne[1] <= 8 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
++        return src1->ne[1] >= 1 && src1->ne[1] <= q8r_cols && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+             src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && (uintptr_t) src1->data % 16 == 0 &&
+             ggml_is_contiguous(dst) && ggml_get_src_scale(dst, 0) == nullptr;
+     }
+-- 
+2.39.5
+

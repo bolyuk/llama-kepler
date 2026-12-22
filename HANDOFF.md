@@ -7,13 +7,14 @@ between items; push after each finished item; everything (negatives too) goes in
 ## Rig state
 - gpu-rig 10.0.1.174, user bolyuk0. Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0 PCIe Gen3 x16, K40c (cc 3.7, GK210) CPU 00:06.0 Gen2 x4. Driver 470.256.02, CUDA 11.8.
-- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0071 (read barrier), clean; build-rig is built from it. The old q8r_exact
+- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0074, clean; build-rig is built from it. The old q8r_exact
   WIP is dropped (negative), diff in `patches/wip-0071-q8r-exact.diff`.
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
   /health): frozen binaries in `/opt/llm/serve/bin` (`/opt/llm/serve/VERSION`), env adds `KG_Q8R_EXACT=0`, port 8080,
   alias `qwen4-35b-a3b`, `-c 32768 -np 1`, MTP n-max 1. Holds ~11.6 GB VRAM per card -> **`sudo systemctl stop
-  llama-server` before any benchmark**, start it again afterwards. Currently stopped. **Its frozen binaries are still 0070, without the 0071 fix.** Update = stop, copy
+  llama-server` before any benchmark**, start it again afterwards. Currently stopped. **Its frozen binaries are still 0070: without 0071-0073, and 0062 there distorts
+  the sampling distribution (RESULTS) - until the update set `KG_TARGET_SKETCH=0` in the unit.** Update = stop, copy
   `llama-server` + `lib*.so*` from build-rig/bin into /opt/llm/serve/bin, start.
 - gpu-watchdog (82 C kill, 90 C / nvidia-smi failure power-off) and gpu-fan run as units.
 
@@ -21,8 +22,8 @@ between items; push after each finished item; everything (negatives too) goes in
 server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55, p2 67.22), tg128 53.57, pp512 256.
 
 ## Next, in order
-1. Chain-tuned MTP heads (TOTEST v5 item 1): `bench/mtp-graft.cpp` builds the models, `bench/head_run.sh` compares them.
-2. KLD on the new texts with `-ub 1`, `-ub 2` and default, and at 8k+ depth (0061/0062 are lossy).
+1. Cheaper verify tokens (profile in RESULTS: 3rd token = 6.8 ms: dense 2.6, experts 2.4, AllReduce 1.0), then v3 again.
+2. BF16 items once the download is complete.
 3. Then PLAN.md queue.
 
 ## Conventions that bit before

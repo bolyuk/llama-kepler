@@ -1,0 +1,82 @@
+From 194f81286e7f947e2cab3f00b7f2d64849047204 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 22 Dec 2026 03:46:47 +0000
+Subject: [PATCH 74/74] perplexity: KG_KLD_TOPK reports the total variation
+ distance after top-k
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ tools/perplexity/perplexity.cpp | 43 +++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/tools/perplexity/perplexity.cpp b/tools/perplexity/perplexity.cpp
+index 079c1625f..009916e5d 100644
+--- a/tools/perplexity/perplexity.cpp
++++ b/tools/perplexity/perplexity.cpp
+@@ -188,6 +188,41 @@ struct kl_divergence_result {
+     size_t count            = 0.0;
+ };
+ 
++// KG_KLD_TOPK=k: total variation distance (= chance that a sampled token differs) of the two distributions, over the full
++// vocabulary and after top-k at temperature 1, i.e. what a sampler with top-k sees
++static struct kg_tv_acc {
++    std::mutex m;
++    double full = 0, topk = 0, topk_max = 0, miss = 0;
++    size_t n = 0;
++} kg_tv;
++
++static void kg_tv_add(int n_vocab, const float * logits, float lse, const uint16_t * lpb, float scale, float min_lp, int k) {
++    std::vector<int> a(n_vocab), b(n_vocab);
++    double full = 0;
++    for (int i = 0; i < n_vocab; ++i) {
++        a[i] = b[i] = i;
++        full += std::fabs(exp(logits[i] - lse) - exp(scale*lpb[i] + min_lp));
++    }
++    std::partial_sort(a.begin(), a.begin() + k, a.end(), [&](int x, int y) { return logits[x] > logits[y]; });
++    std::partial_sort(b.begin(), b.begin() + k, b.end(), [&](int x, int y) { return lpb[x] > lpb[y]; });
++    double za = 0, zb = 0, tv = 0, miss = 0;
++    for (int i = 0; i < k; ++i) {
++        za += exp(logits[a[i]] - lse);
++        zb += exp(scale*lpb[b[i]] + min_lp);
++    }
++    std::vector<int> sa(a.begin(), a.begin() + k);
++    std::sort(sa.begin(), sa.end());
++    for (int i = 0; i < k; ++i) {
++        const double pb = exp(scale*lpb[b[i]] + min_lp)/zb;
++        const bool in = std::binary_search(sa.begin(), sa.end(), b[i]);
++        const double pa = in ? exp(logits[b[i]] - lse)/za : 0.0;
++        tv += std::max(0.0, pb - pa);
++        miss += in ? 0.0 : pb;
++    }
++    std::lock_guard<std::mutex> lk(kg_tv.m);
++    kg_tv.full += 0.5*full; kg_tv.topk += tv; kg_tv.miss += miss; kg_tv.topk_max = std::max(kg_tv.topk_max, tv); kg_tv.n++;
++}
++
+ static std::pair<double, float> log_softmax(int n_vocab, const float * logits, const uint16_t * base_log_prob, int tok, kl_divergence_result & kld) {
+     float max_logit = logits[0];
+     int imax = 0;
+@@ -218,6 +253,10 @@ static std::pair<double, float> log_softmax(int n_vocab, const float * logits, c
+     kld.sum_nll_nll_base += nll*nll_base;
+ 
+     max_logit += log_sum_exp;
++    static const int kg_topk = getenv("KG_KLD_TOPK") ? atoi(getenv("KG_KLD_TOPK")) : 0;
++    if (kg_topk > 0) {
++        kg_tv_add(n_vocab, logits, max_logit, base_log_prob, scale, min_log_prob, std::min(kg_topk, n_vocab));
++    }
+     double sum = 0;
+     int imax_base = -1;
+     float p_log_base_max = 0;
+@@ -1984,6 +2023,10 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+ 
+     const double same_top_p = 1.0*kld.n_same_top/kld.count;
+     LOG("Same top p: %6.3lf ± %5.3lf %%\n", 100.0*same_top_p, 100.0*sqrt(same_top_p*(1.0 - same_top_p)/(kld.count - 1)));
++    if (kg_tv.n > 0) {
++        LOG("TV distance: full vocabulary %.5f, after top-k %.5f (max %.4f), top-k mass missed %.6f\n",
++            kg_tv.full/kg_tv.n, kg_tv.topk/kg_tv.n, kg_tv.topk_max, kg_tv.miss/kg_tv.n);
++    }
+ }
+ 
+ // satisfies -Wmissing-declarations
+-- 
+2.39.5
+
