@@ -4,7 +4,7 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-22, patches up to 0074)
+## Status (2026-12-22, patches up to 0076)
 - **0073: server MTP 66.2 t/s** (6 prompts, `bench/head_test.py`; 64.9 before).
 - **Baseline on the Xeon E3-1220 v2** (`bench/hwab.sh`): server MTP **64.65** t/s, server plain **54.87**, CLI MTP 6-prompt
   mean 62.78, tg128 **53.57**, pp512 256. The numbers below are from the Celeron G1610 (2026-12-18).
@@ -67,7 +67,8 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
        `kepler_gemv_q8r_hc_pre` (SIMT - the warp issues expf once for all lanes either way). (c) fatbin 35;37: K40c
        runs sm_35 cubins today (cuobjdump: 171 x sm_35 only), but moeprod with sm_37 code = sm_35 code on the K40c
        (45.9 vs 45.9 us iq4 GLU, q4_K +-1 us): only worth it for register-capped kernels (q6_K st2 ~246 regs?).
-17. [ ] **dense_i8: one f32 scale per row** for q8r dense weights (basalt measured int8-row vs Q8_0 on this model:
+17. [x] (2026-12-22: closed, KLD against BF16 +55 % per row and the gain was overestimated, see RESULTS)
+       **dense_i8: one f32 scale per row** for q8r dense weights (basalt measured int8-row vs Q8_0 on this model:
        dense KLD +0.0035, lm_head +0.0001): -6 % bytes of the q8r weights and no per-32 f16 scale convert in the inner
        loop. Needs re-quantisation from BF16 (not from q8_0) and a KLD run; also a hint for the stage-3 format (scales
        per row or per 128-256 weights).

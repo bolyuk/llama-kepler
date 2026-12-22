@@ -7,7 +7,7 @@ between items; push after each finished item; everything (negatives too) goes in
 ## Rig state
 - gpu-rig 10.0.1.174, user bolyuk0. Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0 PCIe Gen3 x16, K40c (cc 3.7, GK210) CPU 00:06.0 Gen2 x4. Driver 470.256.02, CUDA 11.8.
-- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0075, clean; build-rig is built from it. The old q8r_exact
+- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0076, clean; build-rig is built from it. The old q8r_exact
   WIP is dropped (negative), diff in `patches/wip-0071-q8r-exact.diff`.
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
@@ -22,12 +22,13 @@ between items; push after each finished item; everything (negatives too) goes in
 ## Baseline (0070 on the Xeon, 2026-12-21, `bench/hwab.sh`, log `/opt/llm/tmp/hwab.log`)
 server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55, p2 67.22), tg128 53.57, pp512 256.
 
-## State (2026-12-22, after 0075)
+## State (2026-12-22, after 0076)
 - After power-on `llama-server` starts by itself (unit is enabled): stop it before benchmarks. The rig wakes by WoL.
 - dense_i8 is closed (quality against BF16 dense weights, RESULTS). BF16 dense weights: `/opt/llm/models/qwen4/bf16/`, reference
   logits `/opt/llm/tmp/kld/ref-bf16.bin`, tools in `/opt/llm/tmp/i8r/`. All 23 BF16 shards are on the NAS, checksums ok.
-- Next: the 24 IQ4_XS gate/up layers as Q4_K (speed first, then from BF16), then v3 with 2 drafts again.
-- The frozen server is still 0074 (0075 does not change n-max 1).
+- Q4_K gate/up experts: -2 % ms per round, fits at 32k only with 0076 (~90 MiB left). Next: build them from BF16 (gate_up_proj,
+  43 GB on the NAS) and check KLD, then v3 with 2 drafts again.
+- The frozen server is still 0074 and has the VRAM growth that 0076 limits: update it when the owner agrees.
 
 ## Next, in order
 1. Cheaper verify tokens (profile in RESULTS: 3rd token = 6.8 ms: dense 2.6, experts 2.4, AllReduce 1.0), then v3 again.

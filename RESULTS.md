@@ -1542,6 +1542,34 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - **Why so little:** the big attention matrices are only ~20 of ~150 dense launches per round (1.6 ms on the K40m), so -5 us
   each is ~0.1 ms. The 0.45 ms estimated for dense_i8 above used all 10.5 ms of dense time and was too high for the same reason.
 
+### IQ4_XS -> Q4_K gate/up experts, speed only (2026-12-22)
+- `bench/exps-retype.cpp` requantizes the IQ4_XS expert tensors of a GGUF to Q4_K. The weights come from the IQ4 values, so the
+  file is for speed tests only; its quality says nothing about a Q4_K made from BF16.
+- 4k context: 26.75 -> **26.2 ms/round (-2 %)**, tg128 53.8 -> 54.2, pp4 104.7 -> 107.9 t/s. Server 66.24 -> 66.40 t/s: the texts
+  differ and acceptance is 74.3 instead of 77.4 %, so compare the ms per round.
+- VRAM +237 MiB per card at 4k context. At 32k the server aborted after 5 prompts at 12203 of 12206 MiB
+  (`cudaGraphInstantiate` out of memory). Cause and fix: next section. With 0076 it survives 40 varied requests at 32k,
+  12115 MiB at the end (~90 MiB left).
+
+### Patch 0076: limit the captured CUDA graphs (2026-12-22)
+- **Problem:** VRAM of the server grows with the variety of requests. Frozen 0074, unit settings, 32k context, 70 varied
+  requests (`bench/memgrow.sh`): 11577 -> 12125 MiB of 12206. No failure in that run, but only ~80 MiB left.
+- **Cause:** every captured graph executable takes ~0.7 MiB, ~40 of them per batch shape and card; the count peaked at 325-405.
+  The driver does not return the memory of a destroyed graph to the device but reuses it for the next one, so the peak count
+  decides. The existing eviction (unused for 10 s) does not bound the peak. A first version that kept a floor of free memory
+  was wrong for the same reason: evicting never raises the free memory, so it would end up capturing nothing.
+- **Fix:** before a capture, drop the least recently used graphs above `KG_GRAPH_MAX_INST` (default 120, 0 = no limit).
+- 40 varied requests, end of run / 6 fixed prompts (same texts in all runs):
+
+  | limit | VRAM MiB | server t/s |
+  |---|---|---|
+  | none (two runs) | 12122, 12089 | 66.26, 66.27 |
+  | 240 | 12022 | - |
+  | 160 | 11959 | 65.93 |
+  | **120** | **11923** | **66.12** |
+  | 80 | - | 65.68 |
+- ~260 MiB of growth remain that do not depend on the limit (cause not looked at).
+
 ### Decode at depth (0074, llama-bench tg128, MTP off, r = 2, 2026-12-22)
 - d0 51.41, d4096 50.33 (-2.1 %), d8192 49.76 (-3.2 %), d16384 48.38 (-5.9 %) t/s, +-0.1-0.7.
 - `bench/prof_depth.sh`, d0 -> d16384 per token: TOP_K +0.5 ms on both cards, QSA attention +0.48 / +0.39 ms, mask to index list

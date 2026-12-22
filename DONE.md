@@ -139,6 +139,8 @@ Closed items moved out of PLAN.md (open work stays there). Numbers and negatives
       Dense `q8_0 ->` linear 6-bit (`q6r_opt`).
 
 ## Patch log (details in RESULTS.md)
+- 2026-12-22: **0076** limit of 120 captured CUDA graphs per card (`KG_GRAPH_MAX_INST`): VRAM after varied requests ~12.1 -> 11.9 GB at 32k context, -0.2 % speed.
+- 2026-12-22: **0075** twice the blocks per SMX on the K40c for the persistent dense kernels: pp3 / pp4 +2 %, MTP n-max 2 64.4 -> 65.1, n-max 1 unchanged. Closed: dense_i8 (quality), q8r scale table, texture fetch.
 - 2026-12-22: **0074** `llama-perplexity` `KG_KLD_TOPK=k`: total variation distance after top-k (what a sampler sees).
 - 2026-12-22: **0073** q8r path for the MTP eh_proj with 3-4 tokens (`KG_EH_WIDE=1` default ON): server MTP 64.9 -> **66.2 t/s (+2 %)**.
 - 2026-12-22: **0072** fixed the candidate choice of the 0062 target sketch: KLD 0.093 -> 0.018, same top-1 99.23 -> 100 %, top-k 40 TV 0.0176 -> 0.0009, -0.3 % tg128. Also closed: FP16 AllReduce wire (+0.3 %, KLD 0.0045).

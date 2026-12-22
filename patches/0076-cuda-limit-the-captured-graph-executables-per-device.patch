@@ -1,0 +1,87 @@
+From 59f3640023c323fadd3ab62158271b1931ad0d5f Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 22 Dec 2026 13:44:14 +0000
+Subject: [PATCH] cuda: limit the captured graph executables per device
+
+Every captured CUDA graph takes ~0.7 MiB of device memory outside of the ggml
+buffers, and the driver does not return the memory of a destroyed one, so the
+peak count decides. With 32k context the server went from 11577 to 12125 of
+12206 MiB in 70 varied requests, and a larger model aborted in
+cudaGraphInstantiate. Before a capture, drop the least recently used graphs
+above KG_GRAPH_MAX_INST (default 120, 0 = no limit). KG_GRAPH_MEM_LOG=1 logs
+every capture.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 48 +++++++++++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index d919e14fb..58ac92a18 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2955,6 +2955,51 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+ }
+ #endif // USE_CUDA_GRAPH
+ 
++#ifdef USE_CUDA_GRAPH
++// Every captured executable takes ~1 MiB of device memory outside of the ggml buffers. The driver keeps the memory of a
++// destroyed one for the next (it is not returned to the device), so the peak count decides, and a failed
++// cudaGraphInstantiate is fatal. Before a capture, drop the least recently used graphs above KG_GRAPH_MAX_INST (default 120, 0 = no limit).
++static void ggml_cuda_graph_limit_instances(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
++    static const size_t max_instances = [] {
++        const char * env = getenv("KG_GRAPH_MAX_INST");
++        return (size_t) (env != nullptr ? std::max(0, atoi(env)) : 120);
++    }();
++    static const bool log = getenv("KG_GRAPH_MEM_LOG") && atoi(getenv("KG_GRAPH_MEM_LOG")) != 0;
++    if (max_instances == 0 && !log) {
++        return;
++    }
++
++    auto & graphs = cuda_ctx->cuda_graphs;
++    size_t n_instances = 0;
++    for (const auto & [key, graph] : graphs) {
++        n_instances += graph->instances.size();
++    }
++    int n_dropped = 0;
++    while (max_instances != 0 && n_instances >= max_instances) {
++        auto lru = graphs.end();
++        for (auto it = graphs.begin(); it != graphs.end(); ++it) {
++            if (it->first != graph_key && !it->second->instances.empty() &&
++                    (lru == graphs.end() || it->second->last_used_time < lru->second->last_used_time)) {
++                lru = it;
++            }
++        }
++        if (lru == graphs.end()) {
++            break;
++        }
++        n_instances -= lru->second->instances.size();
++        graphs.erase(lru);
++        n_dropped++;
++    }
++    if (log) {
++        size_t free  = 0;
++        size_t total = 0;
++        CUDA_CHECK(cudaMemGetInfo(&free, &total));
++        GGML_LOG_WARN("%s: device %d: free %zu MiB, dropped %d, %zu graphs, %zu instances\n", __func__, cuda_ctx->device,
++            free >> 20, n_dropped, graphs.size(), n_instances);
++    }
++}
++#endif // USE_CUDA_GRAPH
++
+ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+ 
+@@ -3023,6 +3068,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+             pd.active = false;
+         }
+     }
++    if (use_cuda_graph && cuda_graph_update_required) {
++        ggml_cuda_graph_limit_instances(cuda_ctx, graph_key);
++    }
+ #endif // USE_CUDA_GRAPH
+ 
+     if (use_cuda_graph) {
+-- 
+2.39.5
+
