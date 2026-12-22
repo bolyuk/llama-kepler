@@ -1,6 +1,8 @@
 // kprof3 = kprof2 + launch gate: before each timed kernel a spin kernel waits on a host-mapped counter that the host
 // bumps only after the kernel and its end event are queued, so the events bracket pure kernel time (no launch-latency
 // idle). Build: nvcc -c kgate.cu; g++ -shared kprof3.cpp kgate.o -lcudart.
+// Never blocks the host while kernels are queued: a deferred AllReduce (0046) spins until the peer card's half is launched,
+// so waiting for an event before that deadlocks. Finished events are polled; the blocking drain runs only at exit.
 // LD_PRELOAD kernel profiler: cudaEventRecord around every cudaLaunchKernel, per-kernel GPU time.
 // No CUDA graphs (launches inside a capture are passed through untimed). Env KPROF_SKIP = launches to ignore at start.
 #include <cuda_runtime.h>
@@ -30,19 +32,19 @@ static std::vector<std::pair<const void *, unsigned>> seq;
 static int cur_dev() { int d = 0; cudaGetDevice(&d); return d; }
 static cudaEvent_t get_ev(int d) {
     auto & pool = pools[d];
-    if (!pool.empty()) { cudaEvent_t e = pool.back(); pool.pop_back(); return e; }
-    cudaEvent_t e; cudaEventCreate(&e); return e;
+    if (pool.empty()) for (int i = 0; i < 1024; i++) { cudaEvent_t e; cudaEventCreate(&e); pool.push_back(e); }
+    cudaEvent_t e = pool.back(); pool.pop_back(); return e;
 }
-static void drain() {
+static void drain(bool block) {
+    size_t keep = 0;
     for (auto & r : pending) {
-        cudaEventSynchronize(r.b);
+        if (block) cudaEventSynchronize(r.b); else if (cudaEventQuery(r.b) != cudaSuccess) { pending[keep++] = r; continue; }
         float ms = 0; cudaEventElapsedTime(&ms, r.a, r.b);
         auto & x = acc[{r.f, (unsigned long) r.g + ((unsigned long) r.tag << 40)}]; x.first++; x.second += ms; dev_ms[r.dev & 7] += ms; dev_n[r.dev & 7]++;
         pools[r.dev].push_back(r.a); pools[r.dev].push_back(r.b);
     }
-    pending.clear();
+    pending.resize(keep);
 }
-
 
 extern "C" const void * kp_gate_fn();
 static unsigned * g_cnt[8]; static unsigned g_val[8];
@@ -67,7 +69,7 @@ extern "C" cudaError_t cudaLaunchKernel(const void * f, dim3 g, dim3 b, void ** 
     cudaEventRecord(e, s);
     __sync_synchronize(); *(volatile unsigned *) ctr = v;
     pending.push_back({f, (unsigned) (g.x*g.y*g.z) * 2048u + b.x, a, e, dv, g_tag_ctx*2 + dv});
-    if (pending.size() >= 256) drain();
+    static size_t next = 256; if (pending.size() >= next) { drain(false); next = pending.size() + 256; }
     return r;
 }
 
@@ -78,10 +80,11 @@ struct grec { cudaEvent_t a, b; int dev; }; static double gdev_ms[8]; static lon
 static std::vector<grec> gpending;
 static long g_n = 0; static double g_ms = 0, g_min = 1e9, g_max = 0;
 static std::chrono::steady_clock::time_point g_t0, g_t1;
-static void gdrain() {
-    for (auto & r : gpending) { cudaEventSynchronize(r.b); float ms = 0; cudaEventElapsedTime(&ms, r.a, r.b);
+static void gdrain(bool block) {
+    size_t keep = 0;
+    for (auto & r : gpending) { if (block) cudaEventSynchronize(r.b); else if (cudaEventQuery(r.b) != cudaSuccess) { gpending[keep++] = r; continue; } float ms = 0; cudaEventElapsedTime(&ms, r.a, r.b);
         g_ms += ms; g_min = std::min(g_min, (double) ms); g_max = std::max(g_max, (double) ms); gdev_ms[r.dev & 7] += ms; gdev_n[r.dev & 7]++; pools[r.dev].push_back(r.a); pools[r.dev].push_back(r.b); }
-    gpending.clear();
+    gpending.resize(keep);
 }
 extern "C" cudaError_t cudaGraphLaunch(cudaGraphExec_t ge, cudaStream_t s) {
     static glaunch_t real = (glaunch_t) dlsym(RTLD_NEXT, "cudaGraphLaunch");
@@ -94,7 +97,7 @@ extern "C" cudaError_t cudaGraphLaunch(cudaGraphExec_t ge, cudaStream_t s) {
     cudaEvent_t a = get_ev(dv), e = get_ev(dv);
     cudaEventRecord(a, s); cudaError_t r = real(ge, s); cudaEventRecord(e, s);
     gpending.push_back({a, e, dv}); g_n++;
-    if (gpending.size() >= 16) gdrain();
+    if (gpending.size() >= 16) gdrain(false);
     return r;
 }
 
@@ -123,7 +126,7 @@ extern "C" cudaError_t cudaDeviceSynchronize() {
 
 __attribute__((destructor)) static void report() {
     std::lock_guard<std::mutex> lk(mtx);
-    drain(); gdrain();
+    drain(true); gdrain(true);
     std::vector<std::pair<double, std::pair<const void *, unsigned long>>> v;
     double tot = 0; long cnt = 0;
     for (auto & kv : acc) { v.push_back({kv.second.second, kv.first}); tot += kv.second.second; cnt += kv.second.first; }

@@ -55,8 +55,8 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
        + 3 register butterflies) is plain sm_35 code. K is more sensitive than V (k8v5 0.07165 vs int8 0.07141).
 14. [ ] **PLE rows from mapped pinned host memory** (UVA, gathered in-kernel) instead of the CPU get_rows split;
        measure the CPU split first (the disk part is <= ~2 %, RESULTS).
-15. [ ] **Tooling**: kprof3 deadlocks with 0046 (gate kernels while an AR is pending) - skip the gate for those
-       launches; until then profile with `KG_AR_DEFER=0`. build.sh: add `-DGGML_AVX=OFF` (G1610 has no AVX).
+15. [~] **Tooling**: kprof3 works with the deferred AllReduce since 2026-12-22 (RESULTS).
+       build.sh: add `-DGGML_AVX=OFF` (G1610 has no AVX).
        Spill gate: `cuobjdump --dump-resource-usage` over libggml-cuda.so after a build, fail on any Kepler kernel with
        STACK/LOCAL > 0 that was 0 before (spills silently broke moe-dedup / moe4k V6 earlier).
 20. [ ] Small kernel items from research v3 (checked): (a) CSA / Harley-Seal reduction of the scorer's 20 POPC per

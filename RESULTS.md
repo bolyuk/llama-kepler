@@ -1390,4 +1390,20 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   (+0.26 tokens) only below ~4 ms. So: first a cheaper 2nd draft + verify token, then v3 again.
 - The gate costs extra: at 0.9 the 0.38 extra drafts take 4.4 ms, ~0.9 ms more than the ungated cost predicts.
 
+### First kernel profile with the deferred AllReduce (kprof3 fixed, 0071, 2026-12-22)
+- **Fix:** kprof3 waited for events every 256 launches; the card it waited for spun in an AllReduce whose other half was not
+  launched yet. Now finished events are polled, the blocking drain runs only at exit. `bench/prof_run.sh`, `bench/proftop.py`
+  (difference of two run lengths). Graphs off, so launch gaps differ from production; AllReduce times include waiting.
+- Kernel time per round, ms (K40m / K40c). n-max 1 = 2-token verify, n-max 2 = 3-token verify:
+
+  | | plain (1 tok) | n-max 1 | n-max 2 |
+  |---|---|---|---|
+  | target | 21.1 / 19.6 | 26.6 / 25.3 | 33.4 / 32.2 |
+  | draft | - | 2.0 / 1.6 | 3.4 / 2.7 |
+- Target at n-max 1 on the K40m: dense q8r ~10.5, experts (iq4_xs + q4_K) 5.9, AllReduce + hc_post + norm 3.2,
+  GDN 1.5, router 1.2, get_rows 0.7, lm_head sketch 0.5.
+- **The 3rd token costs +6.8 ms in the target:** dense q8r ~2.6, experts 2.4, AllReduce + hc_post 1.0, sketch 0.3, sparse FA 0.2;
+  the 2nd draft step +1.4.
+- Found: the draft pass runs `dequantize_block_q5_K` on a whole tensor in ~70 % of the rounds, ~0.29 ms per round on each card.
+
 **Fastest config now (2026-12-18, patches up to 0070):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, `KG_MTP_SAM=1`, `KG_QSA_KPOOL_FUSE=1`, `KG_Q8R_MULTI=1` (all default ON), K40m CPU x16 + K40c CPU x4: **`llama-server` MTP + SAM up to 75.63+ t/s (peak `tg_3s = 85.15 t/s`!) on code editing** and **~61.7–62.1 t/s** on fresh chat prompts (p3 **63.1–63.4**), **`llama-server` plain (no MTP) 53.71 t/s** (peak **53.85**), **CLI MTP `p2` 64.22 t/s** / `p1` **60.69 t/s**, **`llama-bench tg128 @ d0` 50.26 t/s** (>50 t/s!), **`pp4` 100.27 t/s** (`39.89 ms`, >100 t/s!), **`@ d8192` 47.42–47.82**, **`@ d16384` 45.11**, pp512 ~250. Earlier: 0069 tg128 49.61 / plain server 53.21 / MTP 62.07; 0068 server MTP 61.12 / plain 51.99; 0065 61.3 / 51.11; 0064 60.76 / 50.78; 0063 60.24; 0062 59.14 / 50.16; 0061 56.82; 0060 54.94 / 46.37; layer split started at 35.1.
