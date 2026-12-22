@@ -23,6 +23,8 @@ between items; push after each finished item; everything (negatives too) goes in
 server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55, p2 67.22), tg128 53.57, pp512 256.
 
 ## State (2026-12-22, after 0076)
+- The rig is in a case since 2026-12-22, blower tach is now fan1. 8 min of server load: K40m max 62 C, K40c 72-75 C, CPU 57 C,
+  875 MHz throughout, 65.8 t/s. Log temperatures during long runs (`bench/heat.sh`, stops the load at 78 C).
 - After power-on `llama-server` starts by itself (unit is enabled): stop it before benchmarks. The rig wakes by WoL.
 - dense_i8 is closed (quality against BF16 dense weights, RESULTS). BF16 dense weights: `/opt/llm/models/qwen4/bf16/`, reference
   logits `/opt/llm/tmp/kld/ref-bf16.bin`, tools in `/opt/llm/tmp/i8r/`. All 23 BF16 shards are on the NAS, checksums ok.
