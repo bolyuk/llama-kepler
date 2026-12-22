@@ -1,0 +1,192 @@
+From 7337bc13fabbc02766213bdfeb7511c8b51eb984 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 22 Dec 2026 18:30:24 +0000
+Subject: [PATCH] cuda/gdn: read the pending rows of the MTP replay in place
+
+With rs_replay every GDN layer gathered its pending k, v and gate/beta rows
+into a copy (3 GET_ROWS per layer, 90 launches per round and card), because
+the fused kernel stores the new inputs over the same rows while other CTAs of
+the head still replay them. Now the last CTA that has read a row overwrites
+it (one counter per head, one per k head), and with a single cell the op reads
+the cache rows directly.
+
+Server, MTP n-max 1, 2x K40: 65.7 -> 66.7 t/s (27.0 -> 26.6 ms per round),
+n-max 2: 60.4 -> 61.4 t/s, same outputs. KG_GDN_PEND_INPLACE=0 restores the
+copies.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fusion.cu          | 26 ++++++++++++-
+ ggml/src/ggml-cuda/gated_delta_net.cu | 56 +++++++++++++++++++++++++--
+ src/models/delta-net-base.cpp         |  8 ++++
+ 3 files changed, 85 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index e73605ba1..285c1794d 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -516,7 +516,31 @@ static int ggml_cuda_try_gdn_cache_fusion(
+             skip_in   = j - node_idx;
+             ++i;
+         }
+-        if (i == 4) {
++        // the stores can go over the pending rows that the op reads (one cell, read in place): the kernel then needs
++        // token t of a store at pending token t
++        bool in_ok = i == 4;
++        if (in_ok) {
++            const ggml_tensor * pk  = gdn->src[6];
++            const ggml_tensor * pv  = gdn->src[7];
++            const ggml_tensor * pgb = gdn->src[8];
++            const auto hits = [&](const float * d, int64_t nb2, const ggml_tensor * in, const ggml_tensor * p) {
++                const char * a = (const char *) d;
++                const char * b = a + ((n_tokens - 1)*nb2 + in->ne[0]*in->ne[1])*sizeof(float);
++                return a < (const char *) p->data + ggml_nbytes(p) && b > (const char *) p->data;
++            };
++            const int64_t n_pend = ggml_get_op_params_i32(gdn, 1);
++            const bool any = hits(in_dst[0], in_nb2[0], gdn->src[1], pk)  || hits(in_dst[1], in_nb2[1], gdn->src[2], pv) ||
++                             hits(in_dst[2], in_nb2[2], gdn->src[3], pgb) || hits(in_dst[3], in_nb2[3], gdn->src[4], pgb);
++            const auto same = [&](int c, const ggml_tensor * p, int64_t t0) {
++                return (const char *) in_dst[c] == (const char *) p->data + t0*p->nb[2] && in_nb2[c]*sizeof(float) == p->nb[2] &&
++                    p->nb[1] == p->ne[0]*sizeof(float);
++            };
++            if (any) {
++                in_ok = n_seqs == 1 && n_tokens <= n_pend && H % gdn->src[1]->ne[1] == 0 &&
++                    same(0, pk, 0) && same(1, pv, 0) && same(2, pgb, 0) && same(3, pgb, n_pend);
++            }
++        }
++        if (in_ok) {
+             for (int c = 0; c < 4; ++c) {
+                 fused_state_cpy.in_dst[c] = in_dst[c];
+                 fused_state_cpy.in_nb2[c] = in_nb2[c];
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index ccd0050df..d8addd1be 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -22,6 +22,8 @@ struct gdn_replay_args {
+     float *         st[4];
+     int64_t         st2[4]; // token stride in floats
+     int64_t         st3[4]; // seq stride in floats
++    unsigned int *  st_cnt; // [2][n_seqs*H] not null: the stores overwrite the pending rows of this launch, so the last
++                            // CTA that has read a row writes it. CTAs done per head (g, beta), then per k head
+ 
+     // prologue: see ggml_cuda_gated_delta_net_prologue
+     float           eps;
+@@ -50,6 +52,18 @@ static unsigned int * gdn_ep_counters(int device, int64_t n) {
+     return cnt[device];
+ }
+ 
++// two counters per head and sequence for the stores over the pending rows, zeroed once per device
++static unsigned int * gdn_st_counters(int device, int64_t n) {
++    static unsigned int * cnt[GGML_CUDA_MAX_DEVICES] = {};
++    GGML_ASSERT(2*n <= 4096);
++    if (cnt[device] == nullptr) {
++        CUDA_CHECK(cudaMalloc(&cnt[device], 4096 * sizeof(unsigned int)));
++        CUDA_CHECK(cudaMemsetAsync(cnt[device], 0, 4096 * sizeof(unsigned int), cudaStreamPerThread));
++        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++    }
++    return cnt[device];
++}
++
+ // the scale of rms_norm_f32<float, 32, 1, true> for a row of 128 values, with the same order of the sums
+ static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, const int lane, const float eps) {
+     const float4 x = ((const float4 *) row)[lane % 32];
+@@ -141,6 +155,10 @@ gated_delta_net_cuda(const float * q,
+         }
+     }
+ 
++    // this CTA stores the g and beta / the k of the new tokens
++    [[maybe_unused]] bool st_gb = blockIdx.z == 0;
++    [[maybe_unused]] bool st_k  = blockIdx.z == 0 && h_idx < neqk1_magic.z;
++
+     if constexpr (replay) {
+         const int     n_r = rep.n_rep[sequence];
+         const float * pk  = rep.pk  + sequence * rep.sk3 + iq1   * rep.sk1;
+@@ -180,6 +198,32 @@ gated_delta_net_cuda(const float * q,
+             }
+         }
+ 
++        if constexpr (!KDA) {
++            if (rep.st_cnt != nullptr) {
++                // all reads of the pending rows by this CTA are done: count it, the last one of a row may overwrite it.
++                // the v columns are read and written by the same lanes
++                __shared__ int st_last[2];
++                __threadfence();
++                __syncthreads();
++                if (threadIdx.x == 0 && threadIdx.y == 0) {
++                    const uint32_t H_k = neqk1_magic.z;
++                    unsigned int * cg  = rep.st_cnt + sequence * H + h_idx;
++                    unsigned int * ck  = rep.st_cnt + (n_seqs + sequence) * H + iq1;
++                    st_last[0] = atomicAdd(cg, 1u) == gridDim.z - 1;
++                    st_last[1] = atomicAdd(ck, 1u) == gridDim.z * ((uint32_t) H / H_k) - 1;
++                    if (st_last[0]) {
++                        *cg = 0;
++                    }
++                    if (st_last[1]) {
++                        *ck = 0;
++                    }
++                }
++                __syncthreads();
++                st_gb = st_last[0] != 0;
++                st_k  = st_last[1] != 0;
++            }
++        }
++
+         if (rep.keep) {
+ #pragma unroll
+             for (int r = 0; r < rows_per_lane; r++) {
+@@ -245,9 +289,9 @@ gated_delta_net_cuda(const float * q,
+         if constexpr (replay && !KDA) {
+             if (rep.st[0] != nullptr) {
+                 // keep the inputs of this token pending: one CTA per k head writes k, each column its v
+-                const bool first = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
+-                if (first && h_idx < neqk1_magic.z) {
+-                    float * dk = rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * S_v;
++                const bool first = threadIdx.y == 0 && col_in_warp == 0;
++                if (first && st_k) {
++                    float * dk = rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + iq1 * S_v;
+ #pragma unroll
+                     for (int r = 0; r < rows_per_lane; r++) {
+                         dk[idx(r)] = k_reg[r];
+@@ -256,7 +300,7 @@ gated_delta_net_cuda(const float * q,
+                 if (lane_in_col == 0) {
+                     rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * S_v + col] = v_t[col];
+                 }
+-                if (first && lane_in_col == 0) {
++                if (first && st_gb && lane_in_col == 0) {
+                     rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = g_log;
+                     rep.st[3][sequence * rep.st3[3] + t * rep.st2[3] + h_idx] = beta_val;
+                 }
+@@ -628,6 +672,10 @@ static void ggml_cuda_op_gated_delta_net_impl(
+                 rep.st2[i] = cache->in_nb2[i];
+                 rep.st3[i] = cache->in_nb3[i];
+             }
++            if (rep.st[0] != nullptr && rep.st[0] == rep.pk) {
++                // see ggml_cuda_try_gdn_cache_fusion
++                rep.st_cnt = gdn_st_counters(ctx.device, H * n_seqs);
++            }
+         }
+     }
+ 
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 4ea6fb757..667c90c25 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -234,7 +234,15 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
+     ggml_tensor * cv  = ggml_reshape_4d(ctx0, spv,  S_v, H_v,   n_pend, spv->ne[1]);
+     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
+ 
++    // one cell in total: the pending rows are always in place and their inputs are stored after the op, so it reads the
++    // rows directly (the CUDA kernel, which also stores them, handles the overlap)
++    static const bool in_place_on = !getenv("KG_GDN_PEND_INPLACE") || atoi(getenv("KG_GDN_PEND_INPLACE")) != 0;
++    const bool in_place = in_place_on && spk->ne[1] == 1 && n_seqs == 1 && kv_head == 0;
++
+     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
++        if (in_place) {
++            return c;
++        }
+         // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
+         return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, true), c->ne[0], c->ne[1], c->ne[2], n_seqs);
+     };
+-- 
+2.39.5
+

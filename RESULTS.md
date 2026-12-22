@@ -1585,6 +1585,21 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - **VRAM:** 12126 of 12206 MiB after 70 varied requests at 32k with 0076, no failure, but only 80 MiB left.
 - In the case everything is ~0.7 % slower than on the open bench (IQ4_XS 65.6-65.8 vs 66.1); not looked into.
 
+### v3 head with 2 drafts on Q4_K experts (2026-12-22): still behind
+- Q4_K model, 4k context, t/s | tok/round | ms/round: stock n-max 1 66.29, 66.23 | 1.75 | 26.45; v3 n-max 1 66.72 | 1.76 | 26.4 (one
+  run, within the acceptance noise); v3 n-max 2 gate 0.8 63.74 | 2.09 | 32.7, gate 0.9 64.04, 64.07 | 2.03 | 31.7, gate 0.95 64.72 |
+  2.00 | 30.9. At 32k (gate 0.9) 63.85. **2.4-3.4 % behind n-max 1**, no better than on IQ4_XS.
+
+### Patch 0077: pending rows of the GDN replay read in place (2026-12-22): +1.5 %
+- Found with a fresh profile (0076): at n-max 1 the target runs 92 `k_get_rows_float` per round and card, 0.65 ms, plain decode
+  none. 90 of them are the 3 gathers (k, v, gate/beta) of the pending tokens in each of the 30 GDN layers.
+- **Why they existed:** the fused kernel stores the new inputs into the rows it replays. One head runs on 8 CTAs and each k head
+  serves 2 v heads, so one CTA could overwrite rows that another one still had to read.
+- **Fix:** the last CTA that has read a row stores over it (atomic counters per head and per k head, as in the gated norm at the
+  end of the same kernel). With one cell (`-np 1`) the op then gets the cache rows directly. `KG_GDN_PEND_INPLACE=0` = old.
+- Server, 6 prompts (off / on / on / off): 65.70 / **66.69 / 66.66** / 65.68 t/s, 27.0 -> **26.6 ms per round**; n-max 2 without gate
+  60.39 -> 61.42. Output hashes identical in all pairs.
+
 ### Decode at depth (0074, llama-bench tg128, MTP off, r = 2, 2026-12-22)
 - d0 51.41, d4096 50.33 (-2.1 %), d8192 49.76 (-3.2 %), d16384 48.38 (-5.9 %) t/s, +-0.1-0.7.
 - `bench/prof_depth.sh`, d0 -> d16384 per token: TOP_K +0.5 ms on both cards, QSA attention +0.48 / +0.39 ms, mask to index list
