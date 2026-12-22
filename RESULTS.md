@@ -1611,6 +1611,16 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   touches memory outside of its tensors. Not integrated, listed in TOTEST.
 - **Lesson:** small launches cost next to nothing in the replayed graph. The gathers of 0077 paid because of their 7 us each.
 
+### Card balance and what is left in a round (profile of 0076 / 0077, n-max 1, 2026-12-22)
+- Kernel time between two AllReduces, K40m / K40c, us (launch order from `KPROF_SEQ`, mean time per kernel; sums of the nine largest
+  kernels where the tail of the round falls into the same bucket): GDN segment 237 / 233, attention 364 / 361, MoE with Q4_K
+  experts ~268 / ~265, MoE with IQ4_XS ~287 / ~273.
+- **An uneven split could save at most ~0.2 ms per round (< 0.7 %)**, only in the 24 IQ4_XS layers, and nothing there with Q4_K
+  experts. Not built (`ffn_down_exps`, K = 512, does not allow it anyway).
+- The segments (~22 ms), 80 AllReduces with hc_post + norm (~3 ms) and the draft pass (~1.8 ms) add up to the whole round of
+  26.6 ms: no idle time to collect. What is left is time inside the kernels: dense q8r ~10 ms, experts ~6 ms, AllReduce ~3 ms,
+  hc_pre 1.7, GDN 1.5, router 1.2.
+
 ### Decode at depth (0074, llama-bench tg128, MTP off, r = 2, 2026-12-22)
 - d0 51.41, d4096 50.33 (-2.1 %), d8192 49.76 (-3.2 %), d16384 48.38 (-5.9 %) t/s, +-0.1-0.7.
 - `bench/prof_depth.sh`, d0 -> d16384 per token: TOP_K +0.5 ms on both cards, QSA attention +0.48 / +0.39 ms, mask to index list
