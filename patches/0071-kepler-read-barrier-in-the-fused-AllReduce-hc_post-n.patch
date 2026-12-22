@@ -1,0 +1,156 @@
+From da39b7af8f8861bc2b206b3c63199595c18fbde2 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 22 Dec 2026 00:28:14 +0100
+Subject: [PATCH] kepler: read barrier in the fused AllReduce + hc_post + norm
+ kernel (fixes a multi-token race)
+
+The kernel runs one block per token and writes its outputs as soon as its own reads are done. gallocr places the
+outputs over x in about 2/3 of the calls, so with 2-4 tokens a block could overwrite rows another block had not read
+yet. Seen as random logprob shifts on short prompts (25 of 1800 requests, 0 of 1800 with the barrier). MTP/SAM
+verification uses the same path, but showed no deviation in 600 requests; single-token decode is safe.
+
+Wait on a third device counter until all blocks have read their inputs when the outputs alias them. The variant
+without AllReduce has no counter and runs unfused in that case. KG_HC_BARRIER=0 restores the old behaviour (A/B only).
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/allreduce.cu  |  4 ++--
+ ggml/src/ggml-cuda/allreduce.cuh | 16 +++++++++++++++-
+ ggml/src/ggml-cuda/dsv4-hc.cu    | 23 ++++++++++++++++++++---
+ ggml/src/ggml-cuda/fusion.cu     |  2 +-
+ 4 files changed, 38 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index 1d84fba..4fa7fc0 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -597,8 +597,8 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+         for (size_t i = 0; ok && i < n_devices; ++i) {
+             ggml_cuda_set_device(p->devices[i]);
+             ok = p->dt_buf[i].alloc((size_t) 2 * KG_AR_DT_MAX_ELEMS * sizeof(float)) == cudaSuccess &&
+-                 cudaMalloc(reinterpret_cast<void **>(&p->dt_ctr[i]), 2*sizeof(int)) == cudaSuccess &&
+-                 cudaMemset(p->dt_ctr[i], 0, 2*sizeof(int)) == cudaSuccess &&
++                 cudaMalloc(reinterpret_cast<void **>(&p->dt_ctr[i]), 3*sizeof(int)) == cudaSuccess &&
++                 cudaMemset(p->dt_ctr[i], 0, 3*sizeof(int)) == cudaSuccess &&
+                  cudaDeviceSynchronize() == cudaSuccess;
+         }
+         if (!ok) {
+diff --git a/ggml/src/ggml-cuda/allreduce.cuh b/ggml/src/ggml-cuda/allreduce.cuh
+index 1ce1038..1f418d6 100644
+--- a/ggml/src/ggml-cuda/allreduce.cuh
++++ b/ggml/src/ggml-cuda/allreduce.cuh
+@@ -47,7 +47,7 @@ inline int kg_ar_dt_fmt() {
+ }
+ 
+ struct ggml_cuda_ar_dev_args {
+-    int         * ctr;        // device memory: [0] last token, [1] blocks done
++    int         * ctr;        // device memory: [0] last token, [1] blocks done, [2] blocks done reading (barrier)
+     float       * host_mine;  // slot s at + s*KG_AR_DT_MAX_ELEMS (device pointer of mapped host memory)
+     const float * host_other;
+     int         * arr_mine;   // slot s at + s*KG_AR_DT_SLOT_INTS
+@@ -167,6 +167,19 @@ static __device__ __forceinline__ void kg_ar_dt_exchange(const ggml_cuda_ar_dev_
+     __syncthreads();
+ }
+ 
++// wait until every block of this kernel has read its inputs: needed before writing outputs that alias another block's
++// inputs. No deadlock: gridDim.x <= KG_AR_DT_FLAGS blocks, all resident at once. kg_ar_dt_finish resets the counter.
++static __device__ __forceinline__ void kg_ar_dt_read_barrier(const ggml_cuda_ar_dev_args & a) {
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        __threadfence();
++        atomicAdd(a.ctr + 2, 1);
++        while (*(const volatile int *) (a.ctr + 2) < (int) gridDim.x) {
++        }
++    }
++    __syncthreads();
++}
++
+ // last block to finish publishes the token for the next kernel on this stream
+ static __device__ __forceinline__ void kg_ar_dt_finish(const ggml_cuda_ar_dev_args & a, const int token) {
+     __syncthreads();
+@@ -174,6 +187,7 @@ static __device__ __forceinline__ void kg_ar_dt_finish(const ggml_cuda_ar_dev_ar
+         __threadfence();
+         if (atomicAdd(a.ctr + 1, 1) == (int) gridDim.x - 1) {
+             a.ctr[1] = 0;
++            a.ctr[2] = 0;
+             a.ctr[0] = token;
+             __threadfence();
+         }
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index d33c095..4e6daec 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -549,7 +549,7 @@ static __global__ void __launch_bounds__(BS) dsv4_hc_post_rms_norm_split_f32(
+ // x is written back (it is the AR result) unless the allocator let dst / xn reuse its memory (write_x = false).
+ template <int BS, int HC, int V4, int FMT>
+ static __global__ void __launch_bounds__(BS, 2) kg_ar_hc_post_rms_norm_f32(
+-        float * x, const bool write_x, const float * residual, const float * post, const float * gamma,
++        float * x, const bool write_x, const bool barrier, const float * residual, const float * post, const float * gamma,
+         float * dst, float * xn, const int n_embd,
+         const int64_t sr1, const int64_t sr2, const int64_t sp0, const int64_t sp1,
+         const int64_t sd1, const int64_t sd2, const int64_t sn1, const int64_t sn2, const int64_t sg1,
+@@ -609,7 +609,10 @@ static __global__ void __launch_bounds__(BS, 2) kg_ar_hc_post_rms_norm_f32(
+             red[tid/32][s] = ss[s];
+         }
+     }
+-    __syncthreads(); // all reads of x/residual/post are done past this point
++    __syncthreads(); // all of this block's reads of x/residual/post are done past this point
++    if (barrier) {   // the outputs alias rows another token's block reads
++        kg_ar_dt_read_barrier(a);
++    }
+     if (write_x) {
+ #pragma unroll
+         for (int k = 0; k < V4; ++k) {
+@@ -674,6 +677,17 @@ bool ggml_cuda_op_dsv4_hc_post_rms_norm(ggml_backend_cuda_context & ctx, ggml_te
+ 
+     const int64_t F = sizeof(float);
+ 
++    // One block per token: a block writes its outputs once its own inputs are read, but with several tokens they may lie
++    // on x / residual / post rows another block has not read yet (gallocr reuses x for mul in ~2/3 of the calls).
++    // KG_HC_BARRIER=0 restores the unguarded behaviour (A/B only).
++    static const bool barrier_env = !getenv("KG_HC_BARRIER") || atoi(getenv("KG_HC_BARRIER")) != 0;
++    const auto in_place = [&](const ggml_tensor * t) {
++        return t->data == residual->data && t->nb[1] == residual->nb[1] && t->nb[2] == residual->nb[2];
++    };
++    const bool cross_block = barrier_env && n_tokens > 1 &&
++        (kg_overlap(x, dst) || kg_overlap(x, mul) || kg_overlap(post, dst) || kg_overlap(post, mul) ||
++         (kg_overlap(residual, dst) && !in_place(dst)) || (kg_overlap(residual, mul) && !in_place(mul)));
++
+     if (ar != nullptr) {
+         if (!ggml_is_contiguous(x) || n_tokens > KG_AR_DT_FLAGS || ggml_nelements(x) > KG_AR_DT_MAX_ELEMS ||
+                 x->ne[2] != 1 || x->ne[3] != 1) {
+@@ -685,7 +699,7 @@ bool ggml_cuda_op_dsv4_hc_post_rms_norm(ggml_backend_cuda_context & ctx, ggml_te
+             ? (fmt == 1 ? kg_ar_hc_post_rms_norm_f32<BS, HC, 1, 1> : fmt == 2 ? kg_ar_hc_post_rms_norm_f32<BS, HC, 1, 2> : kg_ar_hc_post_rms_norm_f32<BS, HC, 1, 0>)
+             : (fmt == 1 ? kg_ar_hc_post_rms_norm_f32<BS, HC, 2, 1> : fmt == 2 ? kg_ar_hc_post_rms_norm_f32<BS, HC, 2, 2> : kg_ar_hc_post_rms_norm_f32<BS, HC, 2, 0>);
+         kf<<<n_tokens, BS, 0, ctx.stream()>>>(
+-                (float *) x->data, write_x, (const float *) residual->data, (const float *) post->data,
++                (float *) x->data, write_x, cross_block, (const float *) residual->data, (const float *) post->data,
+                 (const float *) gamma->data, (float *) dst->data, (float *) mul->data, (int) n_embd,
+                 residual->nb[1]/F, residual->nb[2]/F, post->nb[0]/F, post->nb[1]/F,
+                 dst->nb[1]/F, dst->nb[2]/F, mul->nb[1]/F, mul->nb[2]/F, gamma->nb[1]/F,
+@@ -719,6 +733,9 @@ bool ggml_cuda_op_dsv4_hc_post_rms_norm(ggml_backend_cuda_context & ctx, ggml_te
+             kg_overlap(dst, x), kg_overlap(mul, x), kg_overlap(mul, residual), kg_overlap(dst, residual), mul->data == residual->data,
+             mul->nb[1], residual->nb[1], mul->nb[2], residual->nb[2]);
+     }
++    if (cross_block) { // no device counter for a barrier here: run the ops unfused
++        return false;
++    }
+     auto kernel = n_embd == 4*BS ? dsv4_hc_post_rms_norm_f32<BS, HC, 1> : dsv4_hc_post_rms_norm_f32<BS, HC, 2>;
+     kernel<<<n_tokens, BS, 0, ctx.stream()>>>(
+             (const float *) x->data, (const float *) residual->data, (const float *) post->data,
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 1acd132..e73605b 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2522,7 +2522,7 @@ static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx,
+         return 0;
+     }
+     const ggml_tensor * gamma = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+-    // the kernel reads all inputs before writing, so only the outputs must not overlap each other or gamma
++    // each token's block reads its inputs before writing; aliasing across tokens is handled in the op (cross_block)
+     if (ggml_cuda_tensors_overlap(mul, post) || ggml_cuda_tensors_overlap(mul, gamma) || ggml_cuda_tensors_overlap(post, gamma)) {
+         return 0;
+     }
+-- 
+2.34.1
+

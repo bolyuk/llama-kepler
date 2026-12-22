@@ -1341,4 +1341,35 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   `bench/tail_run.sh`, 32 short-tail cases with MTP: cache on and off differ from a plain-decode reference in the same 8
   cases, and repeats agree inside each variant -> no sign of stale graphs.
 
+### Patch 0071: read barrier in the fused AllReduce + hc_post + norm kernel (multi-token race, 2026-12-21)
+- **Symptom:** identical requests (fixed prompt, 1 token, temperature 0, no prompt cache) sometimes returned different
+  logprobs, shifts up to ~2. `bench/det_test.py`, `det3_test.py`.
+- **Cause:** `kg_ar_hc_post_rms_norm_f32` (0046/0060) and its non-AR twin run one block per token, and a block writes its
+  outputs as soon as its *own* reads are done. gallocr puts the outputs over `x` in ~2/3 of the calls, so with 2-4 tokens
+  a block can overwrite rows that another block has not read yet. Exposed by the code: the last 1-4 prompt
+  tokens (seen) and MTP/SAM verification (not seen, below). Single-token decode has one block and is safe.
+- **Fix:** if the outputs alias another token's inputs, all blocks wait on a third device counter until every block has
+  read. The non-AR variant has no counter and runs unfused in that case. `KG_HC_BARRIER=0` = old behaviour (A/B only).
+- **Check** (`bench/det4_run.sh`, 6 alternating server runs x 600 requests): without the barrier 3 / 21 / 1 deviating
+  requests (**25 of 1800**), with it **0 of 1800**. The rate without it varies a lot between runs, so a short clean run
+  proves nothing. Still open: with the barrier the first 4 requests after a server start differ by <= 0.0016, the
+  same way in all 3 runs (deterministic, cause not checked).
+- **With MTP + SAM on the race was not seen** (`bench/mtpdet_run.sh`, 6 prompts x 50 x 64 tokens, off / on / off / on): tokens and
+  draft counts identical in all 1200 requests; without the barrier logprobs identical too. With it 6 of 300 requests, all
+  in the first two rounds and the same 6 in both runs, differ by 0.0001. Guess, not checked: right after the start the
+  non-AR variant is hit, which now runs unfused and rounds differently.
+- **Speed: no measurable cost** (`bench/spd71.sh`, order 0 1 1 0). Server MTP warm p1 / p2 / p3: 62.57-62.76 /
+  64.65-64.73 / 65.96-66.00 off, 62.57-62.76 / 64.61-64.72 / 65.95-66.05 on, identical output hashes and draft counts.
+  llama-bench off / on: pp3 91.58, 91.93 / 91.74, 91.74; pp4 101.04, 100.83 / 100.87, 100.87; tg128 52.11, 52.14 /
+  52.16, 52.17. (tg128 is below the 53.57 of the same day's baseline in both variants, cause not checked.)
+- **Earlier results:** from 0046 to 0070 any run with 2-4 token batches could contain such deviations, so a single output
+  difference in an A/B is weak evidence. KLD numbers taken with <= 4 token batches should be re-run.
+
+### q8r_exact (WIP, not merged, 2026-12-21): negative
+- 5 kernels in `kepler-gemv.cu` (`patches/wip-0071-q8r-exact.diff`; the number is only the file's old name, patch 0071 is
+  the barrier above). Alternating A/B on the Xeon, off -> on: tg128 53.57 -> 53.09 (-0.9 %), pp512 256.3 -> 256.0, CLI MTP
+  mean 62.78 -> 62.23 (-0.9 %), server MTP 64.65 -> 64.37 (-0.4 %), server plain 54.87 -> 54.41 (-0.8 %).
+- The microbench gain (230.8 vs 200 GB/s, NC=1, K40m) did not survive end to end. Dropped from the rig tree; the diff
+  and `tools/q8r-exact-mask.py` (per-kernel bit mask) stay for a possible retry.
+
 **Fastest config now (2026-12-18, patches up to 0070):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, `KG_MTP_SAM=1`, `KG_QSA_KPOOL_FUSE=1`, `KG_Q8R_MULTI=1` (all default ON), K40m CPU x16 + K40c CPU x4: **`llama-server` MTP + SAM up to 75.63+ t/s (peak `tg_3s = 85.15 t/s`!) on code editing** and **~61.7–62.1 t/s** on fresh chat prompts (p3 **63.1–63.4**), **`llama-server` plain (no MTP) 53.71 t/s** (peak **53.85**), **CLI MTP `p2` 64.22 t/s** / `p1` **60.69 t/s**, **`llama-bench tg128 @ d0` 50.26 t/s** (>50 t/s!), **`pp4` 100.27 t/s** (`39.89 ms`, >100 t/s!), **`@ d8192` 47.42–47.82**, **`@ d16384` 45.11**, pp512 ~250. Earlier: 0069 tg128 49.61 / plain server 53.21 / MTP 62.07; 0068 server MTP 61.12 / plain 51.99; 0065 61.3 / 51.11; 0064 60.76 / 50.78; 0063 60.24; 0062 59.14 / 50.16; 0061 56.82; 0060 54.94 / 46.37; layer split started at 35.1.

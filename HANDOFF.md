@@ -7,26 +7,22 @@ between items; push after each finished item; everything (negatives too) goes in
 ## Rig state
 - gpu-rig 10.0.1.174, user bolyuk0. Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0 PCIe Gen3 x16, K40c (cc 3.7, GK210) CPU 00:06.0 Gen2 x4. Driver 470.256.02, CUDA 11.8.
-- Tree `/opt/llm/llama.cpp-master`, HEAD `289ee59` (= patch 0070) **plus the uncommitted WIP 0071** (q8r_exact,
-  `kepler-gemv.cu`, saved as `patches/wip-0071-q8r-exact.diff`). build-rig was built with it (default on).
+- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0071 (read barrier), clean; build-rig is built from it. The old q8r_exact
+  WIP is dropped (negative), diff in `patches/wip-0071-q8r-exact.diff`.
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
   /health): frozen binaries in `/opt/llm/serve/bin` (`/opt/llm/serve/VERSION`), env adds `KG_Q8R_EXACT=0`, port 8080,
   alias `qwen4-35b-a3b`, `-c 32768 -np 1`, MTP n-max 1. Holds ~11.6 GB VRAM per card -> **`sudo systemctl stop
-  llama-server` before any benchmark**, start it again afterwards. Currently stopped. Update = stop, copy
+  llama-server` before any benchmark**, start it again afterwards. Currently stopped. **Its frozen binaries are still 0070, without the 0071 fix.** Update = stop, copy
   `llama-server` + `lib*.so*` from build-rig/bin into /opt/llm/serve/bin, start.
 - gpu-watchdog (82 C kill, 90 C / nvidia-smi failure power-off) and gpu-fan run as units.
 
 ## Baseline (0070 on the Xeon, 2026-12-21, `bench/hwab.sh`, log `/opt/llm/tmp/hwab.log`)
 server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55, p2 67.22), tg128 53.57, pp512 256.
-PLAN.md "Status" still shows the Celeron numbers - update it.
 
 ## Next, in order
-1. Decide 0071 (q8r_exact): full A/B negative (-0.4..-0.9 %), see TOTEST.md. Optional per-kernel check with
-   `tools/q8r-exact-mask.py`; otherwise commit with default off or drop, record the negative.
-2. Cheap TOTEST checks: `bench/tmuq8.cu` (TMU int8 dequant exactness/throughput + BC4 availability on driver 470; build
-   `nvcc -O3 -arch=sm_35 -o tmuq8 tmuq8.cu`, run `./tmuq8 0` and `./tmuq8 1`), scan the dense Q8_0 tensors for -128,
-   PLE resident in RAM (`--no-mmap`, 10.7 GiB of 16 GB; owner asked, disk IO alerts) -> then the server unit.
+1. Chain-tuned MTP heads (TOTEST v5 item 1): `bench/mtp-graft.cpp` builds the models, `bench/head_run.sh` compares them.
+2. KLD on the new texts with `-ub 1`, `-ub 2` and default, and at 8k+ depth (0061/0062 are lossy).
 3. Then PLAN.md queue.
 
 ## Conventions that bit before
