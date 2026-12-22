@@ -1570,6 +1570,21 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   | 80 | - | 65.68 |
 - ~260 MiB of growth remain that do not depend on the limit (cause not looked at).
 
+### Q4_K gate/up experts made from BF16, layers 0-23 (2026-12-22)
+- `bench/st_exps.py` (stream the BF16 experts), `exps-graft.cpp` (requantize into a GGUF copy), `exps_kld.sh`, `exps_speed.sh`.
+  Plain Q4_K without an importance matrix. Squared weight error against BF16: 0.0061 (IQ4_XS as shipped) -> 0.0054 (-13 %).
+- **Quality: equal.** Reference = the same model with Q8_0 experts in these layers, 6 chunks of 2048, `-ub 1`, exact lm_head,
+  `-sm layer` in all runs (`-sm tensor` asserts when part of the experts is on the CPU):
+
+  | experts | KLD | same top-1 | TV after top-40 | PPL ratio |
+  |---|---|---|---|---|
+  | IQ4_XS | 0.0198 +- 0.0007 | 95.5 +- 0.3 % | 0.0435 | 0.998 |
+  | Q4_K | 0.0196 +- 0.0009 | 95.1 +- 0.3 % | 0.0429 | 0.997 |
+- **Speed** at 32k, order A B B A: server 65.56 / 66.21 / 66.33 / 65.74 t/s (**+0.9 %**), 26.95 -> **26.45 ms/round (-1.9 %)**;
+  acceptance 77.4 vs 75.2 % because the texts differ. pp3 91.5 -> 93.4, pp4 104.3 -> 108.0, tg128 53.65 -> 54.1, pp512 same.
+- **VRAM:** 12126 of 12206 MiB after 70 varied requests at 32k with 0076, no failure, but only 80 MiB left.
+- In the case everything is ~0.7 % slower than on the open bench (IQ4_XS 65.6-65.8 vs 66.1); not looked into.
+
 ### Decode at depth (0074, llama-bench tg128, MTP off, r = 2, 2026-12-22)
 - d0 51.41, d4096 50.33 (-2.1 %), d8192 49.76 (-3.2 %), d16384 48.38 (-5.9 %) t/s, +-0.1-0.7.
 - `bench/prof_depth.sh`, d0 -> d16384 per token: TOP_K +0.5 ms on both cards, QSA attention +0.48 / +0.39 ms, mask to index list
