@@ -104,3 +104,8 @@ Already done or refuted here:
 - 5/6-bit dense q6r/q5r (closed by our KLD gate 2026-12-18, DONE.md).
 - W4A4 / q8_1 activations (basalt: KLD 0.0718 -> 0.1074; no dp4a on GK110).
 - TEAL activation sparsity (needs K-major q8r; risk of SER-like failure; at most a 1-hour KLD test).
+
+## Open question from 2026-12-22
+- `bench/qsa-glue.diff` with `KG_QSA_GLUE=1` (constants shared by the QSA layers) changes 3 of 6 greedy texts although no arithmetic
+  changes. Rule out a kernel that writes outside of its tensor: compare the constants after the round with their fill value, and
+  the list of fusions taken with and without it.

@@ -1,0 +1,85 @@
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 49595a911..29d11e390 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -8,6 +8,13 @@
+ #include <cinttypes>
+ #include <cstring>
+ 
++// fewer small launches around the QSA attention: constants shared by the layers, no copy of the gate
++// KG_QSA_GLUE: 1 = shared constants, 2 = gate without a copy
++static bool qsa_glue(int bit) {
++    static const int mask = getenv("KG_QSA_GLUE") ? atoi(getenv("KG_QSA_GLUE")) : 3;
++    return (mask & bit) != 0;
++}
++
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+ static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
+     if (value == 0) {
+@@ -755,6 +762,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
+ // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
+ class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
+ public:
++    // constants that the QSA layers of one graph share, built by the first of them
++    ggml_tensor * c_weights = nullptr;
++    ggml_tensor * c_keep    = nullptr;
++
+     llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool) : mctx(mctx), kpool(kpool) {}
+     virtual ~llm_graph_input_kpool() = default;
+ 
+@@ -1111,7 +1122,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+ 
+     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+     // which is the lightning indexer with every head weight set to that scale
+-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
++    // the weights and the empty mask row below are the same constants in every QSA layer: one fill per graph
++    ggml_tensor * weights = qsa_glue(1) ? inp_kpool->c_weights : nullptr;
++    if (weights == nullptr) {
++        weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
++        inp_kpool->c_weights = weights;
++    }
+     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+     cb(score, "indexer_score", il);
+ 
+@@ -1149,7 +1165,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+     if (cparams.fused_top_k_mask) {
+         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+ 
+-        ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
++        ggml_tensor * keep = qsa_glue(1) ? inp_kpool->c_keep : nullptr;
++        if (keep == nullptr) {
++            keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
++            inp_kpool->c_keep = keep;
++        }
+         ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
+         cb(sel, "indexer_sel", il);
+@@ -1335,8 +1355,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+         ggml_element_size(Qcur_full) * n_embd_head * 2,
+         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+         ggml_element_size(Qcur_full) * n_embd_head);
+-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+-    cb(gate, "gate_reshaped", il);
++    if (!qsa_glue(2)) {
++        gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
++        cb(gate, "gate_reshaped", il);
++    }
+ 
+     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+ 
+@@ -1369,7 +1391,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+     cb(gate_sigmoid, "gate_sigmoid", il);
+ 
+-    cur = ggml_mul(ctx0, cur, gate_sigmoid);
++    if (qsa_glue(2)) {
++        // per head, so that the gate is read from the packed rows without a copy
++        cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
++        cur = ggml_mul(ctx0, cur, gate_sigmoid);
++        cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
++    } else {
++        cur = ggml_mul(ctx0, cur, gate_sigmoid);
++    }
+     cb(cur, "attn_gated", il);
+ 
+     cur = build_lora_mm(model.layers[il].wo, cur);

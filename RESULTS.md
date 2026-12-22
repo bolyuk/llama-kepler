@@ -1600,6 +1600,17 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Server, 6 prompts (off / on / on / off): 65.70 / **66.69 / 66.66** / 65.68 t/s, 27.0 -> **26.6 ms per round**; n-max 2 without gate
   60.39 -> 61.42. Output hashes identical in all pairs.
 
+### 0077 at 32k: 70 varied requests, and with Q4_K experts (2026-12-22)
+- No failure; end of run 11923 MiB (IQ4_XS) and 12114 MiB (Q4_K) of 12206. Q4_K + 0077 at 32k, 6 prompts: **67.21, 67.29 t/s**,
+  26.1 ms per round (without 0077: 66.2-66.3, 26.45).
+
+### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
+- Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
+- The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
+  at n-max 1 (reproducible; none at n-max 2). Cause not found: either the other memory layout selects other fusions, or a kernel
+  touches memory outside of its tensors. Not integrated, listed in TOTEST.
+- **Lesson:** small launches cost next to nothing in the replayed graph. The gathers of 0077 paid because of their 7 us each.
+
 ### Decode at depth (0074, llama-bench tg128, MTP off, r = 2, 2026-12-22)
 - d0 51.41, d4096 50.33 (-2.1 %), d8192 49.76 (-3.2 %), d16384 48.38 (-5.9 %) t/s, +-0.1-0.7.
 - `bench/prof_depth.sh`, d0 -> d16384 per token: TOP_K +0.5 ms on both cards, QSA attention +0.48 / +0.39 ms, mask to index list
