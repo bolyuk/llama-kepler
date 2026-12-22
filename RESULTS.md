@@ -1450,6 +1450,27 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 ### Negative: FP16 AllReduce wire with MTP (`KG_AR_FMT=1`, 2026-12-22)
 - On top of 0073: 66.37, 66.37 vs 66.20, 66.12 t/s (+0.3 %), KLD 0.0045 vs a noise floor of ~0.0025. Stays off.
 
+### Negative: shared experts read once, x kept in registers (`bench/moepx.cu`, 2026-12-22)
+- iq4_xs GLU, 256 experts x [2048 x 256], 8 experts per token. One 64-thread block covers all of K, holds its x in registers for
+  every row it walks and unpacks a weight once for both tokens. Outputs match the production kernel to ~1e-7 relative.
+- us per launch, K40m / K40c, best grid of each:
+
+  | case | production | x in registers |
+  |---|---|---|
+  | 1 token | 52.8 / 45.8 | **44.6 / 43.2** |
+  | 2 tokens, all 8 shared, kernel only for shared | 97.6 / 82.2 | **59.5 / 52.9** |
+  | 2 tokens, 0 shared, one kernel for both cases | 97.6 / 82.2 | 105.3 / 86.1 |
+  | 2 tokens, 3 shared | 97.6 / 82.3 | 93.4 / 77.7 |
+  | 2 tokens, 4 shared | 97.6 / 82.4 | 88.4 / 74.3 |
+  | 2 tokens, 3 / 4 shared, two launches (single, shared) | 97.6 / 82.4 | 96.8 / 94.2 on K40m, 87.0 / 86.4 on K40c |
+- **Why:** the fully shared case is 36-39 % faster, but we share 3-4 of 8. The 2-token path needs 113 registers against 82, so
+  fewer blocks fit on an SMX and the single experts in the same kernel pay for it. In two launches the few shared experts
+  do not fill the card.
+- At 3-4 shared it saves ~6.5 us x 24 layers = ~0.16 ms per round (0.6 %), before any end-to-end loss like the one of `KG_XR`.
+  Not integrated. q4_K GLU and down were not measured.
+- Left open: the 1-token kernel (-16 % / -6 %) would help plain decoding only, ~0.2 ms per token at best.
+- Grid size matters: at 8 experts x 16 blocks = 128 blocks on 120 slots the last 8 run alone (74 us against 62 us at grid 15).
+
 **Fastest config now (2026-12-22, 0073): server MTP n-max 1 66.2 t/s** (6-prompt mean, `bench/head_test.py`). Before that:
 
 **Fastest config now (2026-12-18, patches up to 0070):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, `KG_MTP_SAM=1`, `KG_QSA_KPOOL_FUSE=1`, `KG_Q8R_MULTI=1` (all default ON), K40m CPU x16 + K40c CPU x4: **`llama-server` MTP + SAM up to 75.63+ t/s (peak `tg_3s = 85.15 t/s`!) on code editing** and **~61.7–62.1 t/s** on fresh chat prompts (p3 **63.1–63.4**), **`llama-server` plain (no MTP) 53.71 t/s** (peak **53.85**), **CLI MTP `p2` 64.22 t/s** / `p1` **60.69 t/s**, **`llama-bench tg128 @ d0` 50.26 t/s** (>50 t/s!), **`pp4` 100.27 t/s** (`39.89 ms`, >100 t/s!), **`@ d8192` 47.42–47.82**, **`@ d16384` 45.11**, pp512 ~250. Earlier: 0069 tg128 49.61 / plain server 53.21 / MTP 62.07; 0068 server MTP 61.12 / plain 51.99; 0065 61.3 / 51.11; 0064 60.76 / 50.78; 0063 60.24; 0062 59.14 / 50.16; 0061 56.82; 0060 54.94 / 46.37; layer split started at 35.1.

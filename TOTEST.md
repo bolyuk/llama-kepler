@@ -25,6 +25,7 @@ Its 88-103 t/s target is an estimate with a 1.5 ms draft step and 2.5 ms per ext
    Later option: train on our own target's outputs (recipe and dump tool on the card).
 2. **A2 expert dedup**: useful criterion, dedup wins only if unique-byte share u(n) < bandwidth ratio r(n). Ours: 19-27 %
    repeats at 2 tokens -> u(2) = 0.73-0.81; the first attempt was -3 %. Measure u(3), u(4) first, then x-in-smem microbench.
+   x-in-registers microbench done 2026-12-22 (RESULTS): ~0.6 % per round at our 3-4 shared of 8, not integrated.
 3. **B3 adaptive length**: `KG_MTP_P_NEXT` already gates on top-1; entropy gate + offline simulator on logged
    (p, entropy, accepted) is new and cheap. Do it after 1.
 4. **B5 block verification** (T > 0 only): needs the draft's true sampling distribution; check it against the sketch lm_head.
