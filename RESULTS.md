@@ -1635,6 +1635,48 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - v3 head with 2 drafts (gate 0.9, 24 prompts) after 0079: 66.53 vs 68.04 t/s at n-max 1. Both got faster, the gap stays 2.2 %.
 - Peak temperatures of the runs: K40m 62 C, K40c 76 C.
 
+### Patch 0081: cold instruction caches (2026-12-22)
+- **Finding:** a microbenchmark that repeats one kernel measures it with warm instruction caches. In the decode graph every kernel runs
+  after ~10 other kernels and megabytes of weights, so its code is fetched from DRAM at each launch, ~800 launches per round and card.
+  Straight-line code costs 1-12 us per launch that way. hc_down: 19.5 us warm, 27.2 in the live profile.
+- `bench/cold.cuh` reproduces it: before every launch it runs 12 other kernels and reads 4 MB. **Tune kernels with `cold_time`, not
+  with a loop over one kernel.** `bench/codesize.py <lib> [regex]` lists code bytes and registers per kernel.
+- How it was found: an hc_down setting (6 rows per block) that was 23 -> 19.6 us in the warm benchmark made the server slower
+  (67.58, 67.60 -> 67.46, 67.46 t/s; n-max 2 62.73 -> 62.52; dropped). Ruled out by test: TLB misses (weights spread over 10 GB: same time),
+  x freshly written, alignment, a different compile (same machine code).
+- Change: fewer unrolled rows / smaller blocks, chosen per card with the cold benchmark. us per launch, K40m / K40c:
+
+  | kernel, 2 tokens | old | new |
+  |---|---|---|
+  | router + top-8 | 22.5 / 22.1 | 20.4 / 20.0 |
+  | shexp GLU | 18.6 / 18.3 | 16.2 / 14.6 |
+  | hc_down | 26.2 / 25.8 | 24.9 / 22.8 |
+  | attention output | 35.9 / 32.5 | 31.7 / 30.7 |
+  | joint attention projection (GDN layers) | 82.0 / 79.8 | 78.0 / 72.2 |
+  | joint attention projection (QSA layers) | 66.5 / 62.5 | 60.8 / 57.3 |
+  | experts gate/up IQ4_XS, K40m | 103 | 100 |
+  | experts down q4_K / q5_K, K40c | 49.2 / 59.6 | 44.5 / 57.1 |
+  | experts gate/up q4_K, K40c | 75.2 | 70.6 |
+
+  3 tokens: shexp GLU 29.3 / 23.7 -> 17.0 / 17.2, attention output 47.4 / 46.2 -> 40.4 / 36.4.
+- Server, off -> on (`KG_COLD_CFG=0` restores the old settings):
+
+  | test | ms per round | t/s |
+  |---|---|---|
+  | 6 prompts, Mix-33G, n-max 1, off/on/on/off | 25.9 -> 25.0 | 67.73, 67.69 -> **70.44, 70.25** |
+  | 6 prompts, Mix-33G, n-max 2 | 34.1 -> 33.1 | 62.89 -> 64.63 |
+  | 24 prompts, Q4_K experts, n-max 1 | 25.55 -> 24.72 | 68.44 -> **71.03** (acceptance 74.9 -> 75.6 %, part of it is luck) |
+
+  Some texts change by rounding; prompts with the same text gain 3.3 %.
+- KLD against the exact 1-token base (Mix-33G): 0.00217 +- 0.00012 (`-ub 2`), 0.00213 +- 0.00010 (`-ub 3`), old settings 0.0024: noise.
+  Top-1 98.9 / 98.7 %.
+- v3 head with 2 drafts, 24 prompts: gate 0.9 68.92 t/s (29.54 ms, acceptance 71.6 %), gate 0.8 68.37, vs 71.03 at n-max 1: 3.0 % behind.
+  The second draft did not get cheaper relative to the round.
+- Peak temperatures: K40m 62 C, K40c 76 C.
+- Next candidates: GDN (9.3 KB of code, and ~90 registers per thread, so the K40m holds 75 of its 128 blocks at once: ~56 us vs 44 on
+  the K40c; `bench/cold3.cu`), the fused AllReduce + hc_post + norm (4.8 KB, most of it behind the exchange; `bench/arhc.cu` tries helper
+  blocks that pull that code into L2 during the exchange, not run yet).
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
@@ -1658,6 +1700,7 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   about +0.27 ms. The profile subtracts two runs with an 80 s prefill, so prefill kernels leave noise of several ms; the last
   one may be part of it. The parts add up to the measured 1.2 ms per token. Nothing to gain at normal chat length.
 
-**Fastest config now (2026-12-22, 0073): server MTP n-max 1 66.2 t/s** (6-prompt mean, `bench/head_test.py`). Before that:
+**Fastest config now (2026-12-22, 0081): server MTP n-max 1 70.3 t/s** (6-prompt mean, `bench/head_test.py`), 71.0 with Q4_K experts
+(24 prompts, `bench/head_test2.py`). 0073: 66.2 t/s (6-prompt mean, `bench/head_test.py`). Before that:
 
 **Fastest config now (2026-12-18, patches up to 0070):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, `KG_MTP_SAM=1`, `KG_QSA_KPOOL_FUSE=1`, `KG_Q8R_MULTI=1` (all default ON), K40m CPU x16 + K40c CPU x4: **`llama-server` MTP + SAM up to 75.63+ t/s (peak `tg_3s = 85.15 t/s`!) on code editing** and **~61.7–62.1 t/s** on fresh chat prompts (p3 **63.1–63.4**), **`llama-server` plain (no MTP) 53.71 t/s** (peak **53.85**), **CLI MTP `p2` 64.22 t/s** / `p1` **60.69 t/s**, **`llama-bench tg128 @ d0` 50.26 t/s** (>50 t/s!), **`pp4` 100.27 t/s** (`39.89 ms`, >100 t/s!), **`@ d8192` 47.42–47.82**, **`@ d16384` 45.11**, pp512 ~250. Earlier: 0069 tg128 49.61 / plain server 53.21 / MTP 62.07; 0068 server MTP 61.12 / plain 51.99; 0065 61.3 / 51.11; 0064 60.76 / 50.78; 0063 60.24; 0062 59.14 / 50.16; 0061 56.82; 0060 54.94 / 46.37; layer split started at 35.1.

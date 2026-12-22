@@ -7,22 +7,21 @@ between items; push after each finished item; everything (negatives too) goes in
 ## Rig state
 - gpu-rig 10.0.1.174, user bolyuk0. Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0 PCIe Gen3 x16, K40c (cc 3.7, GK210) CPU 00:06.0 Gen2 x4. Driver 470.256.02, CUDA 11.8.
-- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0080, clean; build-rig is built from it. The old q8r_exact
+- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0081, clean; build-rig is built from it. The old q8r_exact
   WIP is dropped (negative), diff in `patches/wip-0071-q8r-exact.diff`.
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
   /health): frozen binaries in `/opt/llm/serve/bin` (`/opt/llm/serve/VERSION`), env adds `KG_Q8R_EXACT=0`, port 8080,
   alias `qwen4-35b-a3b`, `-c 32768 -np 1`, MTP n-max 1. Holds ~11.6 GB VRAM per card -> **`sudo systemctl stop
-  llama-server` before any benchmark**, start it again afterwards. Currently stopped. Frozen binaries = 0076 since 2026-12-22,
-  checked by hand with the unit's settings (32k context, port 8099): 66.2 t/s, same outputs as build-rig
-  (previous ones in `/opt/llm/serve/bin.bak-20261222-0074`). Update = stop, copy
+  llama-server` before any benchmark**, start it again afterwards. Started 2026-12-22 23:30 for the owner to test. Frozen binaries = 0081 since 2026-12-22
+  (previous ones in `/opt/llm/serve/bin.bak-20261222-0076`). Update = stop, copy
   `llama-server` + `lib*.so*` from build-rig/bin into /opt/llm/serve/bin, start.
 - gpu-watchdog (82 C kill, 90 C / nvidia-smi failure power-off) and gpu-fan run as units.
 
 ## Baseline (0070 on the Xeon, 2026-12-21, `bench/hwab.sh`, log `/opt/llm/tmp/hwab.log`)
 server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55, p2 67.22), tg128 53.57, pp512 256.
 
-## State (2026-12-22, after 0080)
+## State (2026-12-22, after 0081)
 - The rig is in a case since 2026-12-22, blower tach is now fan1. 8 min of server load: K40m max 62 C, K40c 72-75 C, CPU 57 C,
   875 MHz throughout, 65.8 t/s. Log temperatures during long runs (`bench/heat.sh`, stops the load at 78 C).
 - After power-on `llama-server` starts by itself (unit is enabled): stop it before benchmarks. The rig wakes by WoL.
@@ -30,11 +29,12 @@ server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55,
   logits `/opt/llm/tmp/kld/ref-bf16.bin`, tools in `/opt/llm/tmp/i8r/`. All 23 BF16 shards are on the NAS, checksums ok.
 - Q4_K gate/up experts: -2 % ms per round, made from BF16 (`Mix-q4k.gguf`), same KLD, fits at 32k only with 0076
   (~80 MiB left). v3 with 2 drafts is still 2.4-3.4 % behind on it: closed.
-- The frozen server is 0076 since 2026-12-22 17:35 (previous one in `/opt/llm/serve/bin.bak-20261222-0074`); 0077-0080 are not in it yet
-  (0078 and 0079 change texts by rounding, KLD at the noise floor).
+- The frozen server is 0081 since 2026-12-22 23:31 (owner asked for it; previous one in `/opt/llm/serve/bin.bak-20261222-0076`), Mix-33G,
+  71.5 / 75.9 t/s in a first check with the unit's settings.
 
 ## Next, in order
-1. More kernels with the pattern of 0078-0080 (far more time than their bytes need), then v3 with 2 drafts again (2.2 % behind).
+1. More kernels with cold instruction caches (RESULTS, 0081): GDN (`bench/cold3.cu`), AllReduce + hc_post + norm (`bench/arhc.cu`), hc_post
+   split, ssm_conv_state, settings for 1 and 4 tokens. Benchmark with `bench/cold.cuh`. v3 with 2 drafts is 3.0 % behind after 0081.
 2. BF16 items once the download is complete.
 3. Then PLAN.md queue.
 

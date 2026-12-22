@@ -1,0 +1,255 @@
+From d53e5485920efb7e73969ab771cab1f4b1a571fd Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 22 Dec 2026 22:30:51 +0000
+Subject: [PATCH] cuda: launch settings tuned for cold instruction caches
+
+In the decode graph a kernel runs after ~10 others and megabytes of
+weights, so its code comes from DRAM at every launch. Straight-line code
+then costs 1-12 us that a benchmark repeating one kernel does not show.
+Fewer unrolled rows and smaller blocks for the router top-8, the shexp GLU,
+hc_down with its epilogue, the attention output, the joint attention
+projections, the narrow GEMV (cc 3.5) and the MoE experts with 2-3 tokens.
+Server MTP n-max 1: 67.7 -> 70.3 t/s (25.9 -> 25.0 ms per round),
+n-max 2: 62.9 -> 64.6. KG_COLD_CFG=0 restores the old settings.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 95 ++++++++++++++++++++++++++-----
+ 1 file changed, 80 insertions(+), 15 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 7177fbbf9..5b671c037 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -1408,14 +1408,25 @@ static int kg_narrow_nb() {
+     return v;
+ }
+ 
++// Launch settings for 2-3 tokens tuned with cold instruction caches. In the decode graph a kernel runs after ~10 other
++// kernels and several MB of weights, so its code comes from DRAM in every launch: straight-line code costs 1-12 us that a
++// benchmark which repeats one kernel does not show. Fewer unrolled rows win there (bench/cold.cuh). 0 = settings before that
++static bool kg_cold_cfg() {
++    static const bool en = !getenv("KG_COLD_CFG") || atoi(getenv("KG_COLD_CFG")) != 0;
++    return en;
++}
++
+ // cc 3.5 (GK110/GK110B, e.g. K40m) has half the registers (64K) and shared memory (48 KB) per SM of cc 3.7 (GK180/GK210,
+ // K40c/K80): launch configs tuned on the K40c fit half as many blocks per SM there. Config index -> (R, NW, MINB);
+ // KG_Q45_CFG overrides (tuning).
+-static int kg_q45_cfg(const int cc) {
++static int kg_q45_cfg(const int cc, const bool narrow = false, const int channels = 0) {
+     static const int env = getenv("KG_Q45_CFG") ? atoi(getenv("KG_Q45_CFG")) : -1;
+     if (env >= 0) {
+         return env;
+     }
++    if (cc != 350 && narrow && channels >= 16 && kg_cold_cfg()) {
++        return 7; // MoE down, 2-3 tokens, K40c: q4_K 49 -> 45 / 67 -> 60 us, q5_K 60 -> 57 / 82 -> 78 us
++    }
+     return cc == 350 ? 7 : 0; // 9B tg128 on K40m: 22.51 -> 23.30 (R4 NW2 MINB10, 96 regs, 20 warps/SM); K40c keeps 0
+ }
+ 
+@@ -2306,7 +2317,7 @@ bool ggml_cuda_kepler_q8r_hc_pre(ggml_backend_cuda_context & ctx, const ggml_ten
+ // 104-344 B/thread stack spills in the 1-lane/block narrow kernel) and unpacks int8 -> float once across NC columns.
+ // TE > 0 (= a.t_ne, with a.t_dst): the MoE tail's expert reads are issued before the product and used after it, so their
+ // latency overlaps with it (bench/narrow2.cu); same result.
+-template <int L, int NW, int RPW, int MINB, int NC, int TE = 0>
++template <int L, int NW, int RPW, int MINB, int NC, int TE = 0, int UR = RPW>
+ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_narrow_t2(const kg_args a) {
+     constexpr int L2  = 2 * L;
+     constexpr int S   = 32 / L2;
+@@ -2342,7 +2353,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_narrow_t2(
+     const int blk_row0 = blockIdx.x * RPB;
+     const int rbase = blk_row0 + warp * RPW * S;
+     if (rbase < a.nrows) {
+-#pragma unroll
++#pragma unroll UR
+         for (int it = 0; it < RPW; ++it) {
+             const int row = rbase + it*S + subw;
+             if (rbase + it*S >= a.nrows) {
+@@ -2435,9 +2446,9 @@ template <int V> struct kg_p2 {
+ // folds VP = pow2(RT*NC) accumulators in 5 shuffles into double-buffered smem (1 __syncthreads per RPW rows).
+ // bench/q8rmc.cu on K40m / K40c (NC = 1..4): attn_qkv_gate [6144x2048] 1.20x / 1.14x / 1.62x / 2.00x on K40m,
+ // wo [2048x4096] 1.05x / 1.50x / 1.53x / 1.97x, hc_down [260x8192] 1.10x / 1.61x / 1.97x, shexp GLU 1.17x-2.49x.
+-template <int NW, int RPW, int RB, int MINB, int NC, bool PF, bool GLU, bool FUSED = false>
++template <int NW, int RPW, int RB, int MINB, int NC, bool PF, bool GLU, bool FUSED = false, bool GATE = GLU>
+ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2(const kg_args a) {
+-    if constexpr (GLU) {
++    if constexpr (GLU && GATE) {
+         if (a.gd_w != nullptr && blockIdx.x == gridDim.x - 1) {
+             kg_gate_dot_block<NC>(a);
+             return;
+@@ -2466,7 +2477,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2(const k
+     }
+ 
+     const int ngroups = (nrows + RPW - 1) / RPW;
+-    const int ngrid   = (GLU && a.gd_w != nullptr) ? gridDim.x - 1 : gridDim.x;
++    const int ngrid   = (GLU && GATE && a.gd_w != nullptr) ? gridDim.x - 1 : gridDim.x;
+     int buf = 0;
+ 
+     uint4 pfq[RB];
+@@ -2628,6 +2639,10 @@ static void kg_launch_q8r_nc(const kg_args & a, const int cc, const int nsm, cud
+                 if (early && a.nb == 8 && a.t_dst != nullptr && a.t_ne == 8) {
+                     // cc 3.5: 64 blocks are all resident at once, 128 are not
+                     if (cc == 350 || NC == 4) {
++                        if (kg_cold_cfg()) { // a loop over the row steps instead of 4 copies
++                            kepler_gemv_q8r_narrow_t2<8, 4, 4, 4, NC, 8, 1><<<(a.nrows + 31) / 32, 128, 0, stream>>>(a);
++                            return;
++                        }
+                         kepler_gemv_q8r_narrow_t2<8, 4, 4, 4, NC, 8><<<(a.nrows + 31) / 32, 128, 0, stream>>>(a);
+                     } else {
+                         kepler_gemv_q8r_narrow_t2<8, 4, 2, 4, NC, 8><<<(a.nrows + 15) / 16, 128, 0, stream>>>(a);
+@@ -2662,6 +2677,13 @@ static void kg_launch_q8r_nc(const kg_args & a, const int cc, const int nsm, cud
+     int cfg = NC > 1 && cfg_mc_env >= 0 ? cfg_mc_env : cfg_env;
+     if (cfg < 0 && kg_q8r_t2_enabled()) {
+         if (a.nb == 64 && !a.fused_out) {
++            if constexpr (NC == 2 || NC == 3) {
++                if (kg_cold_cfg() && a.nrows >= 256) {
++                    const int occ = NC == 2 ? (cc == 350 ? 6 : 10) : (cc == 350 ? 4 : 8);
++                    kepler_gemv_q8r_t2<4, 4, 2, 4, NC, true, false, false><<<std::min((a.nrows + 3)/4, nsm*occ), 128, 0, stream>>>(a);
++                    return;
++                }
++            }
+             if constexpr (NC == 2) {
+                 if (cc == 350 && a.nrows >= 256) {
+                     kg_launch_q8r_t2_cfg<4, 8, 2, 6, 2, false, false>(a, nsm*kg_q8r_t2_occ(cc), stream);
+@@ -2697,6 +2719,14 @@ static void kg_launch_q8r_nc(const kg_args & a, const int cc, const int nsm, cud
+             }
+         } else if (a.nb == 256 && a.nrows >= 64) {
+             if constexpr (NC == 2) {
++                if (kg_cold_cfg()) {
++                    if (cc == 350) {
++                        kg_launch_q8r_t2_cfg<16, 2, 1, 2, 2, false, false, true>(a, nsm, stream);
++                    } else {
++                        kepler_gemv_q8r_t2<16, 2, 1, 1, 2, true, false, true><<<std::min((a.nrows + 1)/2, 2*nsm), 512, 0, stream>>>(a);
++                    }
++                    return;
++                }
+                 kg_launch_q8r_t2_cfg<16, 4, 2, 2, 2, false, false, true>(a, nsm*kg_q8r_t2_occ(cc), stream);
+                 return;
+             } else if constexpr (NC == 3) {
+@@ -2749,7 +2779,18 @@ static void kg_launch_q8r(kg_args a, const int ncols, const int cc, const int ns
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+-static void kg_launch_q8r_glu(const kg_args & a, const int ncols, const int nsm, cudaStream_t stream) {
++static void kg_launch_q8r_glu(const kg_args & a, const int ncols, const int cc, const int nsm, cudaStream_t stream) {
++    if (kg_cold_cfg() && kg_q8r_t2_enabled() && (ncols == 2 || ncols == 3) && a.nb == 64 && a.nrows >= 64 && a.gd_w == nullptr) {
++        if (ncols == 3) {
++            kepler_gemv_q8r_t2<4, 1, 2, 6, 3, false, true, false, false><<<std::min(a.nrows, 6*nsm), 128, 0, stream>>>(a);
++        } else if (cc == 350) {
++            kepler_gemv_q8r_t2<4, 1, 2, 6, 2, false, true, false, false><<<std::min(a.nrows, 6*nsm), 128, 0, stream>>>(a);
++        } else {
++            kepler_gemv_q8r_t2<4, 2, 2, 8, 2, false, true, false, false><<<std::min((a.nrows + 1)/2, 16*nsm), 128, 0, stream>>>(a);
++        }
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
+     if (kg_q8r_t2_enabled() && ncols >= 2 && a.nb == 64 && a.nrows >= 64) {
+         switch (ncols) {
+             case 4:  kg_launch_q8r_t2_cfg<4, 2, 2, 4, 4, false, true>(a, nsm, stream); break;
+@@ -4627,7 +4668,19 @@ bool ggml_cuda_kepler_gemv_q8r_multi(ggml_backend_cuda_context & ctx, ggml_tenso
+ 
+     cudaStream_t stream = ctx.stream();
+     const bool use_t2 = kg_q8r_t2_enabled() && ((nt == 2 && cc == 350) || nt >= 3);
+-    if (use_t2) {
++    if (kg_cold_cfg() && kg_q8r_t2_enabled() && (nt == 2 || nt == 3)) {
++        constexpr int RPW = 4;
++        a.ng0 = (a.nr0 + RPW - 1) / RPW;
++        a.ng1 = a.ng0 + (a.nr1 + RPW - 1) / RPW;
++        a.ng2 = a.ng1 + (n_mats > 2 ? (a.nr2 + RPW - 1) / RPW : 0);
++        const int occ  = nt == 2 ? (cc == 350 ? 6 : 10) : 8;
++        const int grid = std::min(n_mats == 2 ? a.ng1 : a.ng2, nsm * occ);
++        if (nt == 2) {
++            kepler_gemv_q8r_t2_multi<4, RPW, 2, 4, 2, true><<<grid, 4*32, 0, stream>>>(a);
++        } else {
++            kepler_gemv_q8r_t2_multi<4, RPW, 2, 4, 3, true><<<grid, 4*32, 0, stream>>>(a);
++        }
++    } else if (use_t2) {
+         constexpr int RPW = 8;
+         a.ng0 = (a.nr0 + RPW - 1) / RPW;
+         a.ng1 = a.ng0 + (a.nr1 + RPW - 1) / RPW;
+@@ -4796,10 +4849,10 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+     cudaStream_t stream = ctx.stream();
+     switch (src0->type) {
+         case GGML_TYPE_Q4_K: {
+-            kg_launch_q45_cfg<false>(a, channels, stream, kg_q45_cfg(ggml_cuda_info().devices[ctx.device].cc));
++            kg_launch_q45_cfg<false>(a, channels, stream, kg_q45_cfg(ggml_cuda_info().devices[ctx.device].cc, a.nb < kg_narrow_nb(), channels));
+         } break;
+         case GGML_TYPE_Q5_K: {
+-            kg_launch_q45_cfg<true>(a, channels, stream, kg_q45_cfg(ggml_cuda_info().devices[ctx.device].cc));
++            kg_launch_q45_cfg<true>(a, channels, stream, kg_q45_cfg(ggml_cuda_info().devices[ctx.device].cc, a.nb < kg_narrow_nb(), channels));
+         } break;
+         case GGML_TYPE_Q6_K: {
+             constexpr int R = 4, NW = 4, MINB = 4;
+@@ -5132,7 +5185,7 @@ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tenso
+             a.gd_out = tr.g;
+             tr.gd_done = true;
+         }
+-        kg_launch_q8r_glu(a, (int) src1->ne[1], ggml_cuda_info().devices[ctx.device].nsm, ctx.stream());
++        kg_launch_q8r_glu(a, (int) src1->ne[1], ggml_cuda_info().devices[ctx.device].cc, ggml_cuda_info().devices[ctx.device].nsm, ctx.stream());
+         return;
+     }
+     if (src0->type == GGML_TYPE_Q8_0 && up->op == GGML_OP_MUL_MAT) {
+@@ -5151,7 +5204,7 @@ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tenso
+                 a.gd_out = tr.g;
+                 tr.gd_done = true;
+             }
+-            kg_launch_q8r_glu(a, (int) src1->ne[1], ggml_cuda_info().devices[ctx.device].nsm, ctx.stream());
++            kg_launch_q8r_glu(a, (int) src1->ne[1], ggml_cuda_info().devices[ctx.device].cc, ggml_cuda_info().devices[ctx.device].nsm, ctx.stream());
+             return;
+         }
+     }
+@@ -5162,11 +5215,19 @@ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tenso
+     cudaStream_t stream = ctx.stream();
+     switch (src0->type) {
+         case GGML_TYPE_IQ4_XS: { // 2 up + 2 gate rows per warp: the register footprint of the R = 4 kernel
++            if (channels >= 16 && kg_cold_cfg() && ggml_cuda_info().devices[ctx.device].cc == 350) { // 2-3 tokens: 103 -> 100 us
++                kepler_gemv_iq4_xs<2, 4, 8, true><<<dim3((a.nrows + 3)/4, channels), 128, 0, stream>>>(a);
++                break;
++            }
+             constexpr int R = 4, NW = 4, MINB = 4; // K40c, Qwen4 MoE gate/up: 72.0 -> 68.5 us vs 8 warps x 2
+             const dim3 grid(((a.nrows + R/2 - 1)/(R/2) + NW - 1) / NW, channels);
+             kepler_gemv_iq4_xs<R, NW, MINB, true><<<grid, NW*32, 0, stream>>>(a);
+         } break;
+         case GGML_TYPE_Q4_K: {
++            if (channels >= 16 && kg_cold_cfg() && ggml_cuda_info().devices[ctx.device].cc != 350) { // 2-3 tokens: 75 -> 71 us
++                kg_launch_q4_glu<4, 4, 4>(a, channels, stream);
++                break;
++            }
+             switch (kg_q45_cfg(ggml_cuda_info().devices[ctx.device].cc)) {
+                 case 1:  kg_launch_q4_glu<4, 8, 3>(a, channels, stream); break;
+                 case 2:  kg_launch_q4_glu<2, 8, 3>(a, channels, stream); break;
+@@ -5562,7 +5623,7 @@ static __global__ void __launch_bounds__(NW * 32) kepler_router_f16_topk8_kernel
+ // Same op, one block per 4 rows covering all of K: a lane keeps its 8 floats of x per token in registers and reads one
+ // 16-byte word per row, the shexp gate row has its own block instead of running behind the top-8, and a top-8 round
+ // exchanges values only (the owner comes from a ballot; ties go to the lowest index as above). bench/router2.cu
+-template <int NC>
++template <int NC, int UR>
+ static __global__ void __launch_bounds__(256, 4) kepler_router_f16_topk8_xreg_kernel(
+         const uint4 * __restrict__ W16, const float4 * __restrict__ x4, const int64_t sx4, float * __restrict__ y_tmp,
+         float * __restrict__ wout, int32_t * __restrict__ ids, const float scale_val, unsigned * __restrict__ cnt,
+@@ -5671,6 +5732,7 @@ static __global__ void __launch_bounds__(256, 4) kepler_router_f16_topk8_xreg_ke
+     }
+     float zsel = 0.0f, zmax = 0.0f;
+     int   isel = 0;
++#pragma unroll UR
+     for (int k = 0; k < TOPK; ++k) {
+         float bv = fmaxf(fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])), fmaxf(fmaxf(v[4], v[5]), fmaxf(v[6], v[7])));
+ #pragma unroll
+@@ -5808,8 +5870,11 @@ bool ggml_cuda_kepler_router_f16_topk8(ggml_backend_cuda_context & ctx, const gg
+     const float4 * wsh4 = (w_shexp != nullptr && g_shexp != nullptr && (uintptr_t) w_shexp % 16 == 0) ? (const float4 *) w_shexp : nullptr;
+     static const bool xreg = !getenv("KG_ROUTER_XREG") || atoi(getenv("KG_ROUTER_XREG")) != 0; // 0 = x re-read per row
+     if (xreg) {
+-        auto kf = nc == 1 ? kepler_router_f16_topk8_xreg_kernel<1> : nc == 2 ? kepler_router_f16_topk8_xreg_kernel<2> :
+-                  nc == 3 ? kepler_router_f16_topk8_xreg_kernel<3> : kepler_router_f16_topk8_xreg_kernel<4>;
++        auto kf = kg_cold_cfg() ?
++            (nc == 1 ? kepler_router_f16_topk8_xreg_kernel<1, 1> : nc == 2 ? kepler_router_f16_topk8_xreg_kernel<2, 1> :
++             nc == 3 ? kepler_router_f16_topk8_xreg_kernel<3, 1> : kepler_router_f16_topk8_xreg_kernel<4, 1>) :
++            (nc == 1 ? kepler_router_f16_topk8_xreg_kernel<1, 8> : nc == 2 ? kepler_router_f16_topk8_xreg_kernel<2, 8> :
++             nc == 3 ? kepler_router_f16_topk8_xreg_kernel<3, 8> : kepler_router_f16_topk8_xreg_kernel<4, 8>);
+         kf<<<64 + (wsh4 != nullptr ? 1 : 0), 256, 0, stream>>>(W16, (const float4 *) x->data, sx4, sc.y_tmp, (float *) weights->data,
+                 (int32_t *) ids->data, scale_val, sc.cnt, wsh4, g_shexp);
+         CUDA_CHECK(cudaGetLastError());
+-- 
+2.39.5
+

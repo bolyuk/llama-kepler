@@ -4,8 +4,9 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-22, patches up to 0080)
-- **0073: server MTP 66.2 t/s** (6 prompts, `bench/head_test.py`; 64.9 before).
+## Status (2026-12-22, patches up to 0081)
+- **0081: server MTP 70.3 t/s**, 25.0 ms per round (6 prompts), 71.0 with Q4_K experts (24 prompts).
+- 0073: server MTP 66.2 t/s (6 prompts, `bench/head_test.py`; 64.9 before).
 - **Baseline on the Xeon E3-1220 v2** (`bench/hwab.sh`): server MTP **64.65** t/s, server plain **54.87**, CLI MTP 6-prompt
   mean 62.78, tg128 **53.57**, pp512 256. The numbers below are from the Celeron G1610 (2026-12-18).
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
