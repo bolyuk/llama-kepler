@@ -1501,6 +1501,20 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   | noise floor (`-ub 2`) | 0.0024 | 99.0 % | 0.0121 | |
 - **This is the distance to Q8_0, not the damage:** Q8_0 has its own rounding error against BF16, which this test cannot see. Even
   128-weight groups move the output almost as much as rows do. The real gate needs a reference with BF16 dense weights.
+- **Against BF16 dense weights** (`bench/st_extract.py`, `st_index.py`, `dense-graft.cpp`, `i8r_ref.sh`; everything else equal, exact
+  lm_head). The mapping is proven: requantizing from BF16 reproduces 100 % of the blocks of our 412 Q8_0 weights.
+
+  | dense weights | KLD | same top-1 | TV top-k 40 | PPL ratio |
+  |---|---|---|---|---|
+  | BF16, repeat | 0 | 100 % | 0.00001 | 1.0005 |
+  | **Q8_0 (ours)** | **0.0108** | 96.4 % | 0.0319 | 0.9986 +- 0.0023 |
+  | one scale per 256 | 0.0143 | 96.1 % | 0.0354 | 0.9996 +- 0.0026 |
+  | one scale per 512 | 0.0149 | 96.0 % | 0.0366 | 1.0019 +- 0.0027 |
+  | one scale per row | 0.0167 | 96.1 % | 0.0392 | 0.9999 +- 0.0030 |
+- The errors do not add up: one scale per row only on the HC, the wide attention, or the small matrices gives 0.0123 / 0.0126 /
+  0.0106 against Q8_0, all together 0.0166. Any small weight change costs ~0.01 here.
+- **Decision: not integrated.** KLD against BF16 grows by ~55 % (row), PPL does not move. One scale per 512 weights read per warp was
+  even slower than today (-1 to -4 %: the load sits right before the barrier). The gain is available without loss, see 0075.
 
 ### Decode at depth (0074, llama-bench tg128, MTP off, r = 2, 2026-12-22)
 - d0 51.41, d4096 50.33 (-2.1 %), d8192 49.76 (-3.2 %), d16384 48.38 (-5.9 %) t/s, +-0.1-0.7.
