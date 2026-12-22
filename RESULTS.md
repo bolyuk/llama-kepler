@@ -1471,6 +1471,19 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Left open: the 1-token kernel (-16 % / -6 %) would help plain decoding only, ~0.2 ms per token at best.
 - Grid size matters: at 8 experts x 16 blocks = 128 blocks on 120 slots the last 8 run alone (74 us against 62 us at grid 15).
 
+### Negative: texture fetch in the dense q8r kernel (`bench/q8tex.cu`, 2026-12-22)
+- Follow-up to `bench/tmuq8.cu`: `tex1Dfetch<float4>` (normalized char4) inside a copy of `kepler_gemv_q8r_t2`. "Loads only" keeps
+  the loads and drops decode + FMA, so it bounds any faster decode with this layout. us, K40m / K40c; outputs agree to ~2e-7.
+
+  | shape, tokens, <NW, RPW, MINB> | LDG + PRMT (production decode) | texture | loads only |
+  |---|---|---|---|
+  | 6144 x 2048, 2, <4, 8, 6> (production) | **69.8 / 71.4** | 75.8 / 78.2 | 58.2 / 59.1 |
+  | 2048 x 4096, 2, <8, 8, 3> (production) | **49.3 / 49.9** | 54.3 / 55.5 | 43.3 / 43.6 |
+  | 6144 x 2048, 1, <4, 8, 6> | 65.0 / 65.8 | 65.1 / 66.1 | 57.4 / 58.2 |
+  | 2048 x 4096, 1, <8, 8, 3> | 47.8 / 48.4 | 45.4 / 46.6 | 41.0 / 41.8 |
+- 8-10 % slower in both 2-token production configs. It wins (+5-8 %) mostly in configs with fewer blocks, which are slower anyway.
+- **What is left in the dense decode:** at 2 tokens even a free decode + FMA would give 14-21 % on these shapes.
+
 **Fastest config now (2026-12-22, 0073): server MTP n-max 1 66.2 t/s** (6-prompt mean, `bench/head_test.py`). Before that:
 
 **Fastest config now (2026-12-18, patches up to 0070):** `-sm tensor -ts 50/50 -fa 1`, MTP `n-max 1`, `KG_MTP_SKETCH=1`, `KG_MTP_SAM=1`, `KG_QSA_KPOOL_FUSE=1`, `KG_Q8R_MULTI=1` (all default ON), K40m CPU x16 + K40c CPU x4: **`llama-server` MTP + SAM up to 75.63+ t/s (peak `tg_3s = 85.15 t/s`!) on code editing** and **~61.7–62.1 t/s** on fresh chat prompts (p3 **63.1–63.4**), **`llama-server` plain (no MTP) 53.71 t/s** (peak **53.85**), **CLI MTP `p2` 64.22 t/s** / `p1` **60.69 t/s**, **`llama-bench tg128 @ d0` 50.26 t/s** (>50 t/s!), **`pp4` 100.27 t/s** (`39.89 ms`, >100 t/s!), **`@ d8192` 47.42–47.82**, **`@ d16384` 45.11**, pp512 ~250. Earlier: 0069 tg128 49.61 / plain server 53.21 / MTP 62.07; 0068 server MTP 61.12 / plain 51.99; 0065 61.3 / 51.11; 0064 60.76 / 50.78; 0063 60.24; 0062 59.14 / 50.16; 0061 56.82; 0060 54.94 / 46.37; layer split started at 35.1.

@@ -37,8 +37,8 @@ Already done or refuted here:
 - "cc 3.7 = half a K80" is wrong for our K40c: 15 SMX with 128K registers.
 
 ## v4 claims to check first (cheap, no BF16 needed)
-1. (2026-12-21: exactness confirmed, speed inconclusive - next step is the fetch inside the production q8r kernel,
-   see RESULTS.) **TMU int8 dequant: `tex1Dfetch<float4>` with `cudaReadModeNormalizedFloat` for q8r weights** (PDF priority 1,
+1. (**closed 2026-12-22**: exact, but 8-10 % slower inside the production 2-token kernel, `bench/q8tex.cu`, see RESULTS.)
+   **TMU int8 dequant: `tex1Dfetch<float4>` with `cudaReadModeNormalizedFloat` for q8r weights** (PDF priority 1,
    +1-2 % plain / +3-6 % with dense_i8 and on verify NC=2..4). Pending: `bench/tmuq8.cu` (ldg + 0x4B000000 vs tex,
    [6144 x 2048], NC=1/2/4, both cards) - exactness of c/127 (PDF says exact; `(c/127)*127 == c` is not guaranteed in
    fp32 -> expect a gate by KLD / greedy match, not md5), and throughput (16 TMU/SMX = 64 weights/clk/SMX vs ~20
