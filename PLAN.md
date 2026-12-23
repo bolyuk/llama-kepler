@@ -72,6 +72,12 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
        measure the CPU split first (the disk part is <= ~2 %, RESULTS).
 16. [ ] **Keep the last chat over a server restart** (tested 2026-12-23, RESULTS): `--slot-save-path` in the unit, save in `ExecStop`, restore in
        `ExecStartPost`. Waits for the owner's word: chat texts would lie on the rig's disk.
+26. [ ] **MTP head tuned on our own target** (owner has Google Colab, 2026-12-23). Code and recipe: github.com/zengjiajun0623/qwen4-mtp-chaintune (v3 / v5 of
+       RESULTS): 2.6M generated tokens, 52M trained weights, < 1 h on an RTX 3090. Its author got nothing from tuning step 1 alone, the gain is in drafts
+       2-4. So the aim is n-max 2 ahead of n-max 1 (today 3 % behind). v3 step 2 here: 0.45 / 0.77 = ~58 % accepted, the card says 69.5 % (English,
+       original model, expected acceptance at T = 1, so not the same measure). Calculated: 69.5 % would give 2.31 tokens per round without a gate = about
+       break-even. **Check first:** v3 step 2 per language on our model; Russian is not in its training data.
+       Hidden states are 16 KB per token (42 GB for 2.6M tokens): generate and dump on Colab, not on the rig.
 15. [~] **Tooling**: kprof3 works with the deferred AllReduce since 2026-12-22 (RESULTS).
        [x] AVX: the rig has a Xeon E3-1220 v2 now (AVX + F16C, no AVX2 / FMA), build.sh is right as it is; build-rig has them on since 2026-12-23, so its files can be copied to production as they are.
        [x] (2026-12-23, `tools/spillgate.py`, baseline in `tools/spill-baseline.txt`) Spill gate: `cuobjdump --dump-resource-usage` over libggml-cuda.so after a build, fail on any Kepler kernel with
