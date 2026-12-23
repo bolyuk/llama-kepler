@@ -1,0 +1,164 @@
+From 8a29470399bf13d70ef09a53139915a64a15a907 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 16:33:34 +0000
+Subject: [PATCH] cuda: Kepler SGEMMs with few weight rows are split along K
+
+A 256-260 row weight gives cuBLAS too few blocks for the 15 SMX of a K40, part
+of the card waits. Split along K into 8 parts that run as one strided batch, and
+add the parts up. cuBLAS works in 128 rows, so 260 rows cost as much as 384: the
+4 rows of the hc inject weights past the 256 get a small kernel of their own.
+
+260 x 8192 weight, 1024 tokens: 2.45 -> 1.80 ms (K40m), 2.44 -> 1.68 ms (K40c).
+2x K40, Qwen4-35B-A3B, -ub 1024, pp4096: 351.4 -> 357.2 t/s (+1.6 %), at depth
+32768 326.9 -> 331.7 t/s. KLD at 16k context below the noise floor.
+
+KG_GEMM_SPLIT=0 turns it off.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu  | 97 ++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/kepler-gemv.cuh |  4 ++
+ ggml/src/ggml-cuda/mm.cu           |  4 +-
+ 3 files changed, 104 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 9924b87bb..d18431e6d 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -1968,6 +1968,103 @@ static __global__ void kg_q8r_dequant_t(const char * GGML_CUDA_RESTRICT W, float
+     }
+ }
+ 
++// Narrow SGEMMs (256 weight rows): cuBLAS makes too few blocks for 15 SMX and part of the card waits. The product is split along K into
++// KG_GN_C parts, which run as one strided batch, and added up here: dst[token][row] = sum of P[part][token][row]. bench/gemmsplit.cpp
++static constexpr int KG_GN_C = 8;
++static constexpr int KG_GN_M = 256;
++
++static __global__ void kg_gemm_sum_parts(const float * GGML_CUDA_RESTRICT P, char * GGML_CUDA_RESTRICT dst, const int n_token, const int64_t nb1) {
++    const int64_t part = (int64_t) n_token*KG_GN_M;
++    for (int t = blockIdx.x; t < n_token; t += gridDim.x) {
++        const float4 * p = (const float4 *) (P + (int64_t) t*KG_GN_M) + threadIdx.x;
++        float4 s = __ldg(p);
++#pragma unroll
++        for (int c = 1; c < KG_GN_C; ++c) {
++            const float4 v = __ldg((const float4 *) ((const float *) p + c*part));
++            s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
++        }
++        ((float4 *) (dst + t*nb1))[threadIdx.x] = s;
++    }
++}
++
++// The up to 4 weight rows past the 256, A[k*lda + 0..3]. A warp takes 8 tokens at once, so the weights are read once for all of them, a lane
++// 4 of the K at once. bench/gemmrest.cu
++static __global__ void kg_gemm_rest_rows(const float * GGML_CUDA_RESTRICT A, const int lda, const char * GGML_CUDA_RESTRICT B,
++        const int64_t nb1b, char * GGML_CUDA_RESTRICT dst, const int64_t nb1, const int K, const int n_rows, const int n_token) {
++    constexpr int NT = 8;
++    const int lane = threadIdx.x & 31;
++    const int t0 = (blockIdx.x*(blockDim.x/32) + (threadIdx.x >> 5))*NT;
++    if (t0 >= n_token) {
++        return;
++    }
++    float4 s[NT];
++#pragma unroll
++    for (int j = 0; j < NT; ++j) {
++        s[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    }
++    // tokens past the end (n_token not a multiple of 8) read the last one and are not written
++    const char  * b0 = B + t0*nb1b + lane*sizeof(float4);
++    const float * a0 = A + (int64_t) lane*4*lda;
++    const int n_live = min(NT, n_token - t0);
++    for (int k = 0; k < K; k += 128) {
++        float4 a[4];
++#pragma unroll
++        for (int v = 0; v < 4; ++v) {
++            a[v] = __ldg((const float4 *) (a0 + v*lda));
++        }
++        const char * bp = b0;
++#pragma unroll
++        for (int j = 0; j < NT; ++j) {
++            const float4 b = __ldg((const float4 *) bp);
++            s[j].x += a[0].x*b.x; s[j].y += a[0].y*b.x; s[j].z += a[0].z*b.x; s[j].w += a[0].w*b.x;
++            s[j].x += a[1].x*b.y; s[j].y += a[1].y*b.y; s[j].z += a[1].z*b.y; s[j].w += a[1].w*b.y;
++            s[j].x += a[2].x*b.z; s[j].y += a[2].y*b.z; s[j].z += a[2].z*b.z; s[j].w += a[2].w*b.z;
++            s[j].x += a[3].x*b.w; s[j].y += a[3].y*b.w; s[j].z += a[3].z*b.w; s[j].w += a[3].w*b.w;
++            bp += j + 1 < n_live ? nb1b : 0;
++        }
++        b0 += 512;
++        a0 += (int64_t) 128*lda;
++    }
++#pragma unroll
++    for (int j = 0; j < NT; ++j) {
++        // reduce and scatter: lane l ends with row l % 4
++        const bool l1 = lane & 1, l2 = lane & 2;
++        const float x = (l1 ? s[j].y : s[j].x) + __shfl_xor(l1 ? s[j].x : s[j].y, 1);
++        const float z = (l1 ? s[j].w : s[j].z) + __shfl_xor(l1 ? s[j].z : s[j].w, 1);
++        float r = (l2 ? z : x) + __shfl_xor(l2 ? x : z, 2);
++        r += __shfl_xor(r, 4);
++        r += __shfl_xor(r, 8);
++        r += __shfl_xor(r, 16);
++        if (lane < n_rows && j < n_live) {
++            ((float *) (dst + (t0 + j)*nb1))[lane] = r;
++        }
++    }
++}
++
++bool ggml_cuda_kepler_gemm_narrow_supported(const int64_t m, const int64_t n, const int64_t k) {
++    static const bool on = !getenv("KG_GEMM_SPLIT") || atoi(getenv("KG_GEMM_SPLIT")) != 0;
++    return on && m >= KG_GN_M && m <= KG_GN_M + 4 && n >= 256 && k >= 2048 && k % (32*KG_GN_C) == 0;
++}
++
++// dst = A * B, A from ggml_cuda_kepler_q8r_to_transposed (lda), B contiguous F32 rows with stride nb1b
++void ggml_cuda_kepler_gemm_narrow(ggml_backend_cuda_context & ctx, const float * A, const int64_t lda, const ggml_tensor * src1, const float * B,
++        const int64_t ldb, ggml_tensor * dst) {
++    const int m = (int) dst->ne[0], n = (int) dst->ne[1], k = (int) src1->ne[0];
++    const int kc = k/KG_GN_C;
++    const float one = 1.0f, zero = 0.0f;
++    ggml_cuda_pool_alloc<float> parts(ctx.pool(), (size_t) KG_GN_M*n*KG_GN_C);
++    cudaStream_t stream = ctx.stream();
++    CUBLAS_CHECK(cublasSgemmStridedBatched(ctx.cublas_handle(), CUBLAS_OP_N, CUBLAS_OP_N, KG_GN_M, n, kc, &one, A, (int) lda, (long long) lda*kc,
++        B, (int) ldb, kc, &zero, parts.get(), KG_GN_M, (long long) KG_GN_M*n, KG_GN_C));
++    kg_gemm_sum_parts<<<std::min(n, 1024), KG_GN_M/4, 0, stream>>>(parts.get(), (char *) dst->data, n, (int64_t) dst->nb[1]);
++    CUDA_CHECK(cudaGetLastError());
++    if (m > KG_GN_M) {
++        kg_gemm_rest_rows<<<(n + 15)/16, 64, 0, stream>>>(A + KG_GN_M, (int) lda, (const char *) B, ldb*(int64_t) sizeof(float),
++            (char *) dst->data + KG_GN_M*sizeof(float), (int64_t) dst->nb[1], k, m - KG_GN_M, n);
++        CUDA_CHECK(cudaGetLastError());
++    }
++}
++
+ void ggml_cuda_kepler_q8r_to_transposed(const ggml_tensor * src0, float * y, const int64_t ldy, cudaStream_t stream) {
+     const int64_t nrows = ggml_nrows(src0);
+     const int nb = (int) (src0->ne[0]/QK8_0);
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cuh b/ggml/src/ggml-cuda/kepler-gemv.cuh
+index ebca845ba..298b7dcb8 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cuh
++++ b/ggml/src/ggml-cuda/kepler-gemv.cuh
+@@ -47,6 +47,10 @@ void ggml_cuda_kepler_q8r_unpack_host(const ggml_tensor * t, void * data);
+ template <typename T> void ggml_cuda_kepler_q8r_to(const ggml_tensor * src0, T * y, cudaStream_t stream);
+ // F32 with the rows of src0 as columns: y[k*ldy + row], ldy = multiple of 32
+ void ggml_cuda_kepler_q8r_to_transposed(const ggml_tensor * src0, float * y, int64_t ldy, cudaStream_t stream);
++// SGEMM with 256-260 weight rows (transposed as above), split along K so that all SMX get work
++bool ggml_cuda_kepler_gemm_narrow_supported(int64_t m, int64_t n, int64_t k);
++void ggml_cuda_kepler_gemm_narrow(ggml_backend_cuda_context & ctx, const float * A, int64_t lda, const ggml_tensor * src1, const float * B,
++        int64_t ldb, ggml_tensor * dst);
+ bool ggml_cuda_kepler_q8r_get_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+ 
+ // Kepler MUL_MAT_ID for many tokens (prefill): grouped expert GEMM with in-kernel dequantization, see kepler-gemv.cu
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 990d853c2..4f778e838 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -271,7 +271,9 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
+     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
+     //     probably because the internal kernel selection logic is suboptimal.
+-    if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
++    if (src0_t && !scale_alpha && nb10 == sizeof(float) && ggml_cuda_kepler_gemm_narrow_supported(ne01, ne11, ne10) && (uintptr_t) dst->data % 16 == 0 && nb1 % 16 == 0) {
++        ggml_cuda_kepler_gemm_narrow(ctx, (const float *) src0_ptr, s01, src1, (const float *) src1_ptr, s11, dst);
++    } else if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
+         CUBLAS_CHECK(
+             cublasSgemm(cublas_h, src0_t ? CUBLAS_OP_N : CUBLAS_OP_T, CUBLAS_OP_N,
+                     ne01, ne11, ne10,
+-- 
+2.39.5
+

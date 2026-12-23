@@ -2071,6 +2071,24 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - KLD 0.000000, same top 1 100 % over 8192 positions: as far as this test sees, the same numbers. `KG_GEMM_T=0` = before.
 - Computing C' = B' x A instead is not faster. F32 weights (router, `m 256 k 2048`) still go the old way.
 
+### 0100: narrow SGEMMs split along K, prefill +1.6 % (`bench/gemmsplit.cpp`, `gemmrest.cu`, `ab128.sh`-`ab130.sh`, 2026-12-23)
+- A 260 x 8192 weight times 1024 tokens runs at 1.8 of ~3.3 TFLOPS. The step-like times over the row count (`gemmshape.cpp`) fit a small number of
+  blocks for 15 SMX. Split along K into 8 parts in one `cublasSgemmStridedBatched`, all SMX get work; a small kernel adds the parts up.
+- cuBLAS works in 128 rows: 260 rows cost as much as 384. So the SGEMM takes 256 rows and an own kernel the 4 left over.
+
+| ms, 1024 tokens | K40m | K40c |
+|---|---|---|
+| 256-260 x 8192: one SGEMM | 2.45 | 2.44 |
+| split in 8, in the model | 1.59 | 1.46 |
+| + sum of the parts | 0.04 | 0.04 |
+| + 4 rows: 8 tokens per warp, 4 of the K per lane (one of the K: 0.28) | 0.17 | 0.18 |
+| 256 x 2048: one SGEMM / split in 8 | 0.65 / 0.47 | 0.66 / 0.44 |
+
+- pp4096 at `-ub 1024`: 351.5 / 351.4 -> **357.7 / 356.6 t/s (+1.6 %)**; at depth 32768 326.90 -> **331.74**. The first version of the 4-row kernel spilled
+  registers: +0.8 %.
+- KLD over 8192 positions of a 16k context 0.001565, same top 1 99.524 % (yardstick 0.0020 / 99.4 %).
+- Splitting the tokens instead of K is slower. Wider weights (2048 rows and more) lose with the split. `KG_GEMM_SPLIT=0` = before.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

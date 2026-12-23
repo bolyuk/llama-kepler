@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <dlfcn.h>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <tuple>
@@ -69,6 +70,23 @@ extern "C" cublasStatus_t cublasSgemm_v2(cublasHandle_t h, cublasOperation_t ta,
     return st;
 }
 
+// the strided batches of patch 0100 show up with k = parts * k of one part and n negative
+extern "C" cublasStatus_t cublasSgemmStridedBatched(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k, const float * alpha,
+        const float * A, int lda, long long sa, const float * B, int ldb, long long sb, const float * beta, float * C, int ldc, long long sc, int count) {
+    static auto real = (decltype(&cublasSgemmStridedBatched)) dlsym(RTLD_NEXT, "cublasSgemmStridedBatched");
+    std::lock_guard<std::mutex> lock(mtx);
+    int d = 0;
+    cudaGetDevice(&d);
+    cudaStream_t s;
+    cublasGetStream_v2(h, &s);
+    rec r = { key(d, m, -n, k*count), get(d), get(d) };
+    cudaEventRecord(r.a, s);
+    const cublasStatus_t st = real(h, ta, tb, m, n, k, alpha, A, lda, sa, B, ldb, sb, beta, C, ldc, sc, count);
+    cudaEventRecord(r.b, s);
+    pending.push_back(r);
+    return st;
+}
+
 __attribute__((destructor)) static void report() {
     drain(true);
     double sum[8] = {};
@@ -76,7 +94,7 @@ __attribute__((destructor)) static void report() {
         const auto [d, m, n, k] = e.first;
         const auto [c, ms] = e.second;
         sum[d & 7] += ms;
-        fprintf(stderr, "GEMM dev %d m %5d n %5d k %5d calls %6ld ms %9.2f avg %7.3f gflops %7.1f\n", d, m, n, k, c, ms, ms/c, 2e-6*m*n*k*c/ms);
+        fprintf(stderr, "GEMM dev %d m %5d n %5d k %5d calls %6ld ms %9.2f avg %7.3f gflops %7.1f\n", d, m, n, k, c, ms, ms/c, 2e-6*m*abs(n)*k*c/ms);
     }
     fprintf(stderr, "GEMM total ms: dev0 %.1f dev1 %.1f\n", sum[0], sum[1]);
 }
