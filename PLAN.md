@@ -4,8 +4,8 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-23, patches up to 0087)
-- **0083-0087: 88k context** with K/V q8_0 (`-c 90112`), long prompts 200-208 t/s, decode 69.0-69.5 t/s (f16: 70.1), 54.8 t/s at 86k depth.
+## Status (2026-12-23, patches up to 0088)
+- **0083-0088: 100k context** with K/V q8_0 (`-c 102400`), long prompts 200-208 t/s, decode 69.0-69.5 t/s (f16: 70.1), 55.4 t/s at 98k depth.
 - **0081: server MTP 70.3 t/s**, 25.0 ms per round (6 prompts), 71.0 with Q4_K experts (24 prompts).
 - 0073: server MTP 66.2 t/s (6 prompts, `bench/head_test.py`; 64.9 before).
 - **Baseline on the Xeon E3-1220 v2** (`bench/hwab.sh`): server MTP **64.65** t/s, server plain **54.87**, CLI MTP 6-prompt
@@ -42,7 +42,9 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
    - [x] c. (0084) **One F16 copy of the MoE router**, -82 MiB per card.
    - [x] d. (0085, 0086, 0087) top-k above 44.8k in one launch; sparse prefill 156 -> 208 t/s at 38k; **`-c 90112` passes the full test**,
          102400 runs out of memory after the 98k prompt.
-   - [~] e. (0088, in test) **Attention over cell lists instead of a mask over the whole cache**: the mask is 1 MiB per 1k cells and card.
+   - [x] e. (0088) **Attention over cell lists instead of a mask over the whole cache**: 8.2 -> 6.4 MiB per 1k; **`-c 102400` passes the full test**.
+   - What is left per 1k tokens and card: KV q8_0 5.84, indexer cache 0.7, indexer scores + pool mask of a 512-token batch 0.75 at most.
+         The rest is in the KV: only a 4-bit cache (quality, item 13) goes further.
    - Last resort, only on the owner's word: smaller experts (quality), K80 (PSU, cooling, no 4-way split of `ffn_down_exps`).
 5. [~] (2026-12-18: tested `kepler_qsa_dec_v2` [`B=4` double-buffered 8 KB smem, `NSPLITS=60/30`, all 4 kernels `STACK:0`]
        in `fattn-tile.cuh` vs post-`0049` `flash_attn_tile` [`nbatch_K=64`]: neutral within noise — `tg128 @ d8192`

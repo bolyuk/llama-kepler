@@ -1,0 +1,389 @@
+From e950c5b610be3870e94aa9bb77ebeb8c5a98b419 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 04:49:22 +0000
+Subject: [PATCH] cuda, llama: QSA attention over cell lists instead of a mask
+ over the whole cache
+
+For every token of a batch the graph built a mask over the whole cache (1 MiB per 1k cells with 512 tokens), and the attention turned it
+back into a list of the 2051 selected cells. Now one kernel writes that list directly (ggml_internal_top_k_rows with n_group 0) and
+ggml_flash_attn_ext_rows takes it without a mask: the last column of a list is its length. One instance of the tile kernel reads it.
+Below 3 (decode) / 4 (prefill) times the selection the dense kernel over the mask stays, it is faster there. KG_QSA_LISTS=0 = old.
+
+Bit-identical to the mask with fusions off.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/include/ggml.h                 |  2 +
+ ggml/src/ggml-cpu/ops.cpp           |  2 +
+ ggml/src/ggml-cuda/fattn-common.cuh |  5 +-
+ ggml/src/ggml-cuda/fattn-tile.cuh   | 28 +++++++--
+ ggml/src/ggml-cuda/fattn.cu         | 11 ++++
+ ggml/src/ggml-cuda/top-k-mask.cu    | 97 +++++++++++++++++++++++++++++
+ ggml/src/ggml.c                     |  3 +-
+ src/models/qwen4exp.cpp             | 37 +++++++++--
+ 8 files changed, 173 insertions(+), 12 deletions(-)
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 85b13dfa1..993f65508 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2310,6 +2310,8 @@ extern "C" {
+     // mask:    [n_kv,     n_batch, ne32,      ne3]
+     // kv_rows: [n_kv,     ne3] I32, mask column i of slice i3 uses row kv_rows[i, i3] of k and v
+     // negative rows are padding, their mask entries must be -inf
++    // mask == NULL (CUDA before Volta, one query per slice): kv_rows is [n_max + 1, ne3], the visible rows come first, the last
++    // column is their number
+     GGML_API struct ggml_tensor * ggml_flash_attn_ext_rows(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * q,
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 47a65b528..8f2174dfb 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12103,6 +12103,8 @@ static void ggml_compute_forward_top_k_rows(
+     const ggml_tensor * extra  = dst->src[3];
+ 
+     GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
++    // n_group 0: compact lists with their length, CUDA only
++    GGML_ASSERT(ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1) > 0);
+ 
+     if (ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1) > 1) {
+         ggml_compute_forward_top_k_rows_grouped(params, dst);
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 34b8c918c..ce9b57394 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -771,8 +771,11 @@ void launch_fattn(
+     const ggml_tensor * bias_idxs = bias_indexed ? dst->src[7] : nullptr;
+ 
+     // with kv_rows the kernel iterates over the mask columns and reads K/V rows through kv_rows
+-    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : K->ne[1];
++    // kv_rows without a mask: compact lists, the last column is their length
++    const bool    kv_lists  = kv_rows && !mask;
++    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] - (kv_lists ? 1 : 0) : K->ne[1];
+     GGML_ASSERT(!kv_rows || !use_sparse);
++    GGML_ASSERT(!kv_lists || ((!need_f16_K || K->type == GGML_TYPE_F16) && (!need_f16_V || V->type == GGML_TYPE_F16)));
+ 
+     ggml_tensor * KQV = dst;
+ 
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 2938caea2..1fe3291ae 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -612,7 +612,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+             }
+ 
+             if (!oob_check || i_KQ < k_VKQ_sup) {
+-                if (bias_indexed || ncols2 > 1 || mask) {
++                if ((bias_indexed || ncols2 > 1 || mask) && !(use_sparse && !mask)) {
+                     const int k = use_sparse ? rows[k_VKQ_0 + i_KQ] : k_VKQ_0 + i_KQ;
+                     __builtin_assume(k >= 0); // avoid sign extension and register spills on RDNA
+                     const float m = __half2float(mask[int64_t(j)*stride_mask + k]);
+@@ -818,7 +818,8 @@ static __global__ void flash_attn_tile(
+     }
+ #endif // defined(GGML_USE_HIP) && !defined(GCN)
+ 
+-    static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed && !use_kv_rows), "bad sparse configuration");
++    static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed), "bad sparse configuration");
++    constexpr bool use_lists = use_sparse && use_kv_rows; // compact lists of kv_rows, their length follows them, no mask
+ 
+     if ((use_logit_softcap && !(DV == 128 || DV == 256 || DV == 512))) {
+         GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
+@@ -880,7 +881,7 @@ static __global__ void flash_attn_tile(
+     const int head0 = blockIdx.z*ncols2 - sequence*ne02; // == blockIdx.z % (ne02/ncols2)
+     // For sparse attention, ne11 is the capacity of each index list, not the KV cache length.
+     const int64_t list = use_sparse ? int64_t(sequence % ne33)*gridDim.x + blockIdx.x : 0;
+-    const int32_t * rows = use_sparse ? KV_max + list*ne11 :
++    const int32_t * rows = use_lists ? KV_rows_ptr + int64_t(sequence)*(ne11 + 1) : use_sparse ? KV_max + list*ne11 :
+         use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
+     __builtin_assume(!use_kv_rows || rows != nullptr);
+     const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, head0) : bias;
+@@ -889,7 +890,7 @@ static __global__ void flash_attn_tile(
+     const T_K   * K_h2 = K + s13*sequence + s12*(head0 / gqa_ratio);
+     const T_V   * V_h2 = V + s23*sequence + s22*(head0 / gqa_ratio); // K and V have same shape
+ 
+-    const half * maskh = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head0 % ne32) : nullptr;
++    const half * maskh = !use_lists && (bias_indexed || mask) ? mask + s33*(sequence % ne33) + s32*(head0 % ne32) : nullptr;
+ 
+     const int stride_K2   = s11;
+     const int stride_V2   = s21;
+@@ -982,7 +983,7 @@ static __global__ void flash_attn_tile(
+     __syncthreads();
+ 
+     // Main loop over KV cache:
+-    const int k_VKQ_max = use_sparse ? KV_max[int64_t(gridDim.x)*ne33*ne11 + list] :
++    const int k_VKQ_max = use_lists ? rows[ne11] : use_sparse ? KV_max[int64_t(gridDim.x)*ne33*ne11 + list] :
+         KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+     if (ncols2 == 1 || use_sparse) {
+         // Branch with out-of-bounds checks.
+@@ -1314,6 +1315,23 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
+     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
+     const int gqa_ratio = Q->ne[2] / K->ne[2];
+ 
++#ifndef GGML_USE_HIP
++    if constexpr (DKQ == 256 && DV == 256 && !use_logit_softcap && type_K == type_V && (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0)) {
++        if (dst->src[5] && !mask) {
++            using T_K = decltype(ggml_cuda_fattn_kv_dtype<type_K>());
++            using T_V = decltype(ggml_cuda_fattn_kv_dtype<type_V>());
++            constexpr int  warp_size = 32;
++            constexpr bool need_f16  = type_K == GGML_TYPE_F16;
++            const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++            const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (type_K, type_V, DKQ, DV, 8, cc) / warp_size;
++            const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, 8, cc);
++            fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, 1, 8, false, false, type_K, type_V, true, true>;
++            launch_fattn<DV, 1, 8, T_K, T_V>(ctx, dst, fattn_kernel, nwarps, 0, nbatch_fa, need_f16, need_f16, false, false, warp_size);
++            return;
++        }
++    }
++#endif // GGML_USE_HIP
++
+     // On NVIDIA (Pascal and older) the GQA optimizations seem to be detrimental in some cases.
+     // However, for DKQ == 576, DV == 512 only the kernel variant with GQA optimizations is implemented.
+     const bool nvidia = GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 3a6bfc293..b11a90287 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -921,6 +921,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+         return BEST_FATTN_KERNEL_NONE;
+     }
+ 
++    // compact row lists without a mask: one instance of the tile kernel, see launch_fattn_tile_switch_ncols2
++    if (kv_rows && !mask) {
++        float logit_softcap;
++        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
++        const bool ok = GGML_CUDA_CC_IS_NVIDIA(cc) && !volta_mma_available(cc) && Q->ne[0] == 256 && V->ne[0] == 256 && gqa_ratio == 8 &&
++            Q->ne[1] == 1 && max_bias == 0.0f && logit_softcap == 0.0f && !ggml_flash_attn_ext_has_bias(dst) && !dst->src[4] &&
++            ((K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) ||
++             (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst)));
++        return ok ? BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
++    }
++
+     // the tile and vec kernels implement the indexed bias, the mma kernel does not
+     if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
+         float logit_softcap;
+diff --git a/ggml/src/ggml-cuda/top-k-mask.cu b/ggml/src/ggml-cuda/top-k-mask.cu
+index fd9192f07..727757980 100644
+--- a/ggml/src/ggml-cuda/top-k-mask.cu
++++ b/ggml/src/ggml-cuda/top-k-mask.cu
+@@ -395,7 +395,104 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+             extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+ }
+ 
++// n_group 0: one compact list per row for ggml_flash_attn_ext_rows without a mask: the cells of the live picks in pick order, the
++// row's extra cells in reverse, -1 up to n_res - 1, and in the last column the number of cells
++template <int block_size>
++static __global__ void top_k_lists_kernel(
++        const int32_t * top_k, const float * score, const int4 * blocks, const int32_t * extra, int32_t * dst,
++        const int n_res, const int n_kv, const int n_top, const int n_pick, const int n_extra,
++        const int sk1, const int ss1, const int se1) {
++    constexpr int warp_size = 32;
++    constexpr int n_warps   = block_size / warp_size;
++    __shared__ int warp_count[n_warps];
++
++    const int tid  = threadIdx.x;
++    const int lane = tid % warp_size;
++    const int warp = tid / warp_size;
++
++    const int64_t ir  = blockIdx.x;
++    int32_t *     out = dst + ir*n_res;
++
++    int4 c = make_int4(-1, -1, -1, -1);
++    if (tid < n_top) {
++        const int32_t p = top_k[ir*sk1 + tid];
++        if (p >= 0 && p < n_pick && score[ir*ss1 + p] > -INFINITY) {
++            c = blocks[p];
++        }
++    }
++    const bool k0 = c.x >= 0 && c.x < n_kv;
++    const bool k1 = c.y >= 0 && c.y < n_kv;
++    const bool k2 = c.z >= 0 && c.z < n_kv;
++    const bool k3 = c.w >= 0 && c.w < n_kv;
++
++    const int n = int(k0) + int(k1) + int(k2) + int(k3);
++    int sum = n; // inclusive
++#pragma unroll
++    for (int off = 1; off < warp_size; off <<= 1) {
++        const int v = __shfl_up_sync(0xffffffff, sum, off, warp_size);
++        if (lane >= off) {
++            sum += v;
++        }
++    }
++    if (lane == warp_size - 1) {
++        warp_count[warp] = sum;
++    }
++    __syncthreads();
++    int e     = sum - n;
++    int total = 0;
++    for (int w = 0; w < n_warps; ++w) {
++        e     += w < warp ? warp_count[w] : 0;
++        total += warp_count[w];
++    }
++    if (k0) { out[e++] = c.x; }
++    if (k1) { out[e++] = c.y; }
++    if (k2) { out[e++] = c.z; }
++    if (k3) { out[e++] = c.w; }
++
++    for (int i = total + tid; i < n_res - 1; i += block_size) {
++        out[i] = -1;
++    }
++    __syncthreads();
++
++    if (tid == 0) {
++        for (int i = n_extra - 1; i >= 0; --i) { // the tail comes newest first: ascending cells, the order of the list made from a mask
++            const int32_t t = extra[ir*se1 + i];
++            if (t >= 0 && t < n_kv) {
++                out[total++] = t;
++            }
++        }
++        out[n_res - 1] = total;
++    }
++}
++
++static void top_k_lists_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * top_k  = dst->src[0];
++    const ggml_tensor * score  = dst->src[1];
++    const ggml_tensor * blocks = dst->src[2];
++    const ggml_tensor * extra  = dst->src[3];
++
++    constexpr int block_size = 512;
++    GGML_ASSERT(dst->type == GGML_TYPE_I32 && ggml_is_contiguous(dst));
++    GGML_ASSERT(top_k && score && blocks && extra && ggml_is_matrix(top_k) && ggml_is_matrix(score) && ggml_is_matrix(extra));
++    GGML_ASSERT(top_k->ne[0] <= block_size && blocks->ne[0] == 4 && ggml_is_contiguous(blocks));
++    GGML_ASSERT(dst->ne[0] == 4*top_k->ne[0] + extra->ne[0] + 1);
++
++    const dim3 block_dims(block_size, 1, 1);
++    const dim3 grid_dims(ggml_nrows(dst), 1, 1);
++    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
++    ggml_cuda_kernel_launch(top_k_lists_kernel<block_size>, launch_params,
++            (const int32_t *) top_k->data, (const float *) score->data, (const int4 *) blocks->data, (const int32_t *) extra->data,
++            (int32_t *) dst->data,
++            (int) dst->ne[0], (int) ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0),
++            (int) top_k->ne[0], (int) blocks->ne[1], (int) extra->ne[0],
++            (int) (top_k->nb[1]/sizeof(int32_t)), (int) (score->nb[1]/sizeof(float)), (int) (extra->nb[1]/sizeof(int32_t)));
++}
++
+ void ggml_cuda_op_top_k_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    if (ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1) == 0) {
++        top_k_lists_cuda(ctx, dst);
++        return;
++    }
+     switch (dst->type) {
+         case GGML_TYPE_I32:
+             top_k_rows_cuda<int32_t>(ctx, dst);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 2fb0da7c8..a615c2a36 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5572,7 +5572,8 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
+ 
+     if (kv_rows) {
+         // k and v are shared by all q slices, kv_rows picks the rows of each slice
+-        GGML_ASSERT(mask && mask->ne[0] == kv_rows->ne[0]);
++        // without a mask the lists are compact and end with their length, see ggml.h
++        GGML_ASSERT(!mask || mask->ne[0] == kv_rows->ne[0]);
+         GGML_ASSERT(kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows));
+         GGML_ASSERT(kv_rows->ne[1] == q->ne[3] && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
+         GGML_ASSERT(k->ne[3] == 1);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 875f42988..95cd519d0 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -846,6 +846,7 @@ public:
+         res &= n_kv              == idx->get_n_kv();
+         res &= n_new             == mctx->get_n_kpool_new();
+         res &= n_group           == sel_group(params.cparams, params.ubatch);
++        res &= lists             == sel_lists(params.cparams, params.ubatch, n_kv, n_sel);
+ 
+         return res;
+     }
+@@ -864,7 +865,7 @@ public:
+     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
+     // the growing graphs of a prompt then re-plan it at every ubatch
+     static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+-        if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
++        if (lists_enabled() || !cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
+             return 0;
+         }
+         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+@@ -886,6 +887,19 @@ public:
+     uint32_t n_sel = 0;
+     uint32_t n_kv  = 0;
+     uint32_t n_group = 0; // see sel_group
++    bool     lists   = false; // see sel_lists
++
++    // Kepler: one compact cell list per token and no mask at all (the mask over the cache is 1 MiB per 1k cells with 512 tokens).
++    // KG_QSA_LISTS=0: the mask. Below 3 (decode) / 4 (prefill) times the selection the dense kernel over the mask is faster, these are
++    // the limits of ggml_cuda_flash_attn_ext_tile_nv_shall_use_sparse
++    static bool lists_enabled() {
++        static const bool on = !getenv("KG_QSA_LISTS") || atoi(getenv("KG_QSA_LISTS")) != 0;
++        return on;
++    }
++    static bool sel_lists(const llama_cparams & cparams, const llama_ubatch & ubatch, uint32_t n_kv, uint32_t n_sel) {
++        return lists_enabled() && cparams.flash_attn && cparams.fused_kv_rows && cparams.fused_top_k_mask &&
++            n_kv >= (ubatch.n_tokens <= 4 ? 3 : 4)*n_sel;
++    }
+ };
+ 
+ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
+@@ -918,6 +932,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+     // the top blocks plus the tail
+     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
++    inp->lists   = llm_graph_input_kpool::sel_lists(cparams, ubatch, inp->n_kv, inp->n_sel);
+ 
+     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
+     ggml_set_input(inp->new_pool_idxs);
+@@ -984,10 +999,11 @@ static ggml_tensor * qsa_top_k_rows(
+     GGML_ASSERT(blocks->ne[1] == score->ne[0] && blocks->ne[2] == 1 && blocks->ne[3] == 1);
+     GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
+     // a group marks its rows in the bits of one 32-bit word per pick
+-    GGML_ASSERT(n_group >= 1 && n_group <= 32);
++    // n_group 0: compact lists that end with their length, for ggml_flash_attn_ext_rows without a mask
++    GGML_ASSERT(n_group >= 0 && n_group <= 32);
+     GGML_ASSERT(n_res >= std::min(blocks->ne[1], n_group*top_k->ne[0])*blocks->ne[0] + n_group*extra->ne[0]);
+ 
+-    const int64_t n_grp1 = (top_k->ne[1] + n_group - 1)/n_group;
++    const int64_t n_grp1 = n_group == 0 ? top_k->ne[1] : (top_k->ne[1] + n_group - 1)/n_group;
+     const int64_t ne1    = type == GGML_TYPE_I32 ? n_grp1 : n_grp1*n_group;
+ 
+     ggml_tensor * args[] = { top_k, score, blocks, extra };
+@@ -1134,6 +1150,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+ 
+     // keep the cells of the live picked pools and the tail, -inf elsewhere
+     // all retained cells are in the token's sequence, so the kq_mask is not needed
++    if (inp_kpool->lists) {
++        GGML_ASSERT(sel_rows != nullptr);
++        *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
++                inp_kpool->n_kv, inp_kpool->n_sel + 1, 0, GGML_TYPE_I32); // [n_sel + 1, n_tokens]
++        cb(*sel_rows, "indexer_sel_rows", il);
++        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
++        return nullptr;
++    }
++
+     if (inp_kpool->n_group > 0) {
+         GGML_ASSERT(sel_rows != nullptr);
+         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+@@ -1265,7 +1290,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+ 
+     ggml_tensor * cur = nullptr;
+-    if (sel_rows) {
++    if (sel_rows && !sel) {
++        cur = build_attn_mha(q, k, v, nullptr, sel_rows, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
++    } else if (sel_rows) {
+         // one slice per group of tokens over the group's list of cells, K/V are shared by the slices
+         const int64_t n_group  = sel->ne[1]/sel_rows->ne[1];
+         const int64_t n_tokens = q->ne[2];
+@@ -1367,7 +1394,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+         Kcur = ggml_pad(ctx0, Kcur, 0, 0, n_kv_pad, 0);
+         Vcur = ggml_pad(ctx0, Vcur, 0, 0, n_kv_pad, 0);
+         cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+-    } else if (sel) {
++    } else if (sel || sel_rows) {
+         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
+     } else {
+         cur = build_attn(inp,
+-- 
+2.39.5
+

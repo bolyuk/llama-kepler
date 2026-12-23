@@ -139,6 +139,7 @@ Closed items moved out of PLAN.md (open work stays there). Numbers and negatives
       Dense `q8_0 ->` linear 6-bit (`q6r_opt`).
 
 ## Patch log (details in RESULTS.md)
+- 2026-12-23: **0088** attention over cell lists, no mask over the cache: 8.2 -> 6.4 MiB per 1k tokens, **`-c 102400` passes the full test** (98k-token prompt), decode at 38k depth 60.9 -> 62.4 t/s, bit-identical.
 - 2026-12-23: **0083-0087** context 56k -> **88k** (`-c 90112`, K/V q8_0, 86k-token prompt + image + 40 requests ok) and **prefill of long prompts 156 -> 208 t/s**:
   0083 K/V cache q8_0 (KLD against BF16 unchanged, -1.2 % speed), 0084 one F16 copy of the MoE router (-82 MiB), 0085 top-k above 44.8k cells in one
   launch, 0086 sparse attention in the prefill, 0087 no partial attention results.

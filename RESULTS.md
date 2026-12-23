@@ -1747,6 +1747,17 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 | **90112** | **11716** | **12130** | full test ok: 86k-token prompt (427 s, 202 t/s, then 54.8 t/s), image before and after, state test, 40 varied requests |
 | 102400 | 11837 | 12136 | 98k-token prompt ok, then **out of memory** in the requests after it |
 
+### Patch 0088: QSA attention over cell lists, 88k -> 100k context (2026-12-23)
+- The graph built a mask over the whole cache per token (1 MiB per 1k cells at 512 tokens), the attention turned it back into a list of the
+  2051 selected cells. Now one kernel writes the list and the attention reads it, no mask. `KG_QSA_LISTS=0` = old.
+- **Bit-identical** (`GGML_CUDA_DISABLE_FUSION=1` on both sides, 4 prompts of ~9k tokens, all logprobs). The first version was not: the
+  tail cells come newest first, the mask gives ascending order, and the order of the list is the order of the sums.
+- VRAM per card: 8.2 -> 6.4 MiB per 1k tokens of context; at 49k 11314 -> 11276 MiB.
+- Speed: short prompts unchanged (69.09 vs 69.07 t/s, same texts, they use the dense path), at 38k depth 60.9 -> 62.4 t/s decode, prefill
+  182 vs 185 s (other blocks order, about noise).
+- **`-c 102400` passes the full test** with the image projector: 11644 MiB at load, 12057 at the end (149 left). 98k-token prompt 500 s
+  (196 t/s), then 55.4 t/s, word found; image before and after; state test; 40 varied requests; 69.0 / 69.5 t/s on the 6 prompts.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
