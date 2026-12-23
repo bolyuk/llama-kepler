@@ -12,9 +12,8 @@ between items; push after each finished item; everything (negatives too) goes in
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
   /health): frozen binaries in `/opt/llm/serve/bin` (`/opt/llm/serve/VERSION`), env adds `KG_Q8R_EXACT=0`, port 8080,
-  alias `qwen4-35b-a3b`, `-c 40960 -np 1` (drop-in, below), MTP n-max 1. Holds ~11.6 GB VRAM per card -> **`sudo systemctl stop
-  llama-server` before any benchmark**, start it again afterwards. Started 2026-12-22 23:30 for the owner to test. Frozen binaries = 0081 since 2026-12-22
-  (previous ones in `/opt/llm/serve/bin.bak-20261222-0076`). Update = stop, copy
+  alias `qwen4-35b-a3b`, `-c 102400 -np 1` (drop-in, below), MTP n-max 1. Holds ~11.6-12.1 GB VRAM per card -> **`sudo systemctl stop
+  llama-server` before any benchmark**, start it again afterwards. Started 2026-12-22 23:30 for the owner to test. Frozen binaries = 0088 since 2026-12-23. Update = stop, copy
   `llama-server` + `lib*.so*` from build-rig/bin into /opt/llm/serve/bin, start.
 - **Image input** since 2026-12-22 (owner asked): drop-in `/etc/systemd/system/llama-server.service.d/mmproj.conf` repeats the whole
   launch line (change both) + `--mmproj /opt/llm/models/qwen4/mmproj/mmproj-F16.gguf --no-mmproj-offload --image-max-tokens 1024`.
@@ -22,9 +21,10 @@ between items; push after each finished item; everything (negatives too) goes in
   MTP keep their speed (72.7 / 75.9 t/s). `libggml-cpu` in `serve/bin` is an AVX + F16C build of the same tree
   (`/opt/llm/tmp/build-cpuavx`), the build-rig one has no AVX; the old file is `/opt/llm/serve/libggml-cpu.so.1.2.0.sse-bak`.
   **A plain copy from build-rig overwrites it.**
-- **Context 40960 since 2026-12-23** (same drop-in, 32k version in `/opt/llm/serve/mmproj.conf.bak-32k`) + `--no-reasoning-preserve`.
-  38.5k-token prompt ok (159 t/s, 242 s), 58 t/s at that depth, 40 varied requests ok, 12107 of 12206 MiB at most: do not raise it
-  before PLAN item 0.
+- **Context 102400 since 2026-12-23 05:50** (same drop-in) with `-ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0`, frozen binaries 0088 (0081 in
+  `/opt/llm/serve/bin.bak-20261223-0081`, drop-in with 40k in `/opt/llm/serve/mmproj.conf.bak-40k`). 98k-token prompt 500 s (196 t/s), then
+  55 t/s; 12057 of 12206 MiB at most, do not raise `-c`. F16 instead of q8_0 K/V fits up to about 60k (not measured since 0088).
+- **Back to 40k:** stop, `bin` <- the backup, drop-in <- the backup, daemon-reload, start (the old binaries also run without the q8_0 flags only).
 - gpu-watchdog (82 C kill, 90 C / nvidia-smi failure power-off) and gpu-fan run as units.
 
 ## Baseline (0070 on the Xeon, 2026-12-21, `bench/hwab.sh`, log `/opt/llm/tmp/hwab.log`)
@@ -38,8 +38,6 @@ server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55,
   logits `/opt/llm/tmp/kld/ref-bf16.bin`, tools in `/opt/llm/tmp/i8r/`. All 23 BF16 shards are on the NAS, checksums ok.
 - Q4_K gate/up experts: -2 % ms per round, made from BF16 (`Mix-q4k.gguf`), same KLD, fits at 32k only with 0076
   (~80 MiB left). v3 with 2 drafts is still 2.4-3.4 % behind on it: closed.
-- The frozen server is 0081 since 2026-12-22 23:31 (owner asked for it; previous one in `/opt/llm/serve/bin.bak-20261222-0076`), Mix-33G,
-  71.5 / 75.9 t/s in a first check with the unit's settings.
 
 ## Next, in order
 0. **PLAN item 0: longer context** (owner, 2026-12-23): 100k reached with 0083-0088, flags `-c 102400 -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0`.
