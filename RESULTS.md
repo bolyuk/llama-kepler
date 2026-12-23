@@ -2151,6 +2151,37 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   t/s (+1.7 %). TOP_K 534/534, LIGHTNING_INDEXER 292/292 on both cards. No spills. `KG_QSA_INDEX_DEC=0`, `KG_TOPK_SAMPLE=0` = old.
 - Profile at 95k: target model 29.44 / 28.09 -> 25.4 / 24.9 ms per round (24.9 / 23.6 at 1k). What is left of the growth is the QSA attention itself (1.3 / 1.0 ms).
 
+### Down experts of layers 24-39 in Q4_K: twice the error of Q5_K (`ab141.sh`, 2026-12-23)
+- Reference = our model with Q8_0 down experts there (from BF16), 6 x 2048 tokens, decode path. Q5_K as shipped **0.0027 +- 0.0002**, same top 1 98.6 %;
+  Q4_K with the importance matrix **0.0062 +- 0.0003**, 97.5 %. (Q5_K repeated from BF16: 98.1 % identical blocks.)
+- With Q4_K gate/up in layers 0-23 (0.0201 -> 0.0185) the sum is 0.0228 -> 0.0247 (added up, not measured together), about the same VRAM, and an estimated
+  -2.7 % ms per round. Not done: costs quality. Owner's choice. Rebuild with `exps-graft` from `bf16/down-24-39.bin`.
+
+### Prefill after the move to x8: wire formats and profile (`ab142.sh`, 2026-12-23)
+- pp4096 at `-ub 1024`, two runs: int16 wire **392.4 / 392.3**, F32 388.6 / 387.8, int8 395.7 / 396.5, int16 without duplex 388.6 / 387.2 t/s. The wire is no longer
+  a lever: int16 is worth 1.1 % (was 5.4 %), int8 another 1 %. Defaults stay.
+- pp at depth 41k-45k 357 t/s = 2.87 s per 1024 tokens. Own kernels K40m / K40c 1805 / 1398 ms, plus ~1060 ms of cuBLAS on each (measured earlier): the K40m is
+  busy all the time, the K40c waits ~400 ms for it. ms per 1024 tokens:
+
+| kernel | K40m | K40c |
+|---|---|---|
+| grouped expert GEMM | 810 | 624 |
+| sparse attention | 372 | 197 |
+| GDN | 176 | 177 |
+| indexer scores | 105 | 92 |
+| top-k | 54 | 38 |
+| ssm_conv + concat | 43 | 28 |
+| shared-expert tail | 37 | 31 |
+
+### Negative: sharing the cells of neighbouring queries (`rowdump.py`, `rowunion.cpp`, `ab143.sh`, 2026-12-23)
+- 49k tokens of code / Russian, batches of 1024, 2050 cells per query. Union of the lists of 2 / 4 / 8 / 32 neighbouring tokens divided by one list:
+  1.25-1.39 / 1.6-1.95 / 2.1-2.8 / 3.6-5.5, growing with depth; worst layer at 41k 1.5 / 2.2 / 3.4 / 7.1. The whole batch reads 7-17 lists' worth.
+- A GEMM over the union would have to run at 3-5x the ~0.28 TFMA/s of the sparse kernel only to break even. Closed.
+
+### Negative, final: uneven split between the cards (`ab144.sh`, 2026-12-23)
+- Tried again because the K40c lost its slow link. `-ts 49/51` already asks for 15.1 GB on the K40c: heads and expert groups round to large steps. Out of memory at any
+  context. Together with the GDN-only split of 2026-12-18 (-2 to -4 %): **do not try again**, whatever the profile says about waiting.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

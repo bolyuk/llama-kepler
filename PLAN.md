@@ -179,7 +179,7 @@ Gains are in t/s (24 -> 18.5 ms = +30 % t/s, -23 % latency) and overlap (launch 
 q8r and experts share the GEMV budget): they do not add up.
 
 ## Stage 3 - approach change: formats
-- [ ] Experts iq4_xs -> q4_K for the 24 iq4_xs gate/up layers: q4_K GLU is 21 % faster per call (41.8 vs 52.9 us
+- [ ] (owner decides, 2026-12-23: needs 237 MiB per card, so less context, or Q4_K down experts in 24-39, which costs quality; ~-2 % ms per round) Experts iq4_xs -> q4_K for the 24 iq4_xs gate/up layers: q4_K GLU is 21 % faster per call (41.8 vs 52.9 us
       K40m, bench/moeprod.cu) despite +6 % bytes; ~-0.27 ms/token on the K40m (~1 %), +~190 MB VRAM per card (less
       context). Needs the BF16 source (re-quantising iq4_xs -> q4_K compounds the error), then KLD vs the current Mix.
       If VRAM is tight, apply **DynaExq / MODE** hot-expert mixed precision (convert only frequently-activated experts
