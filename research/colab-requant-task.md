@@ -31,21 +31,34 @@ Together they fit into today's memory (12067 of 12206 MiB used at 100k). The sec
   Q4_K 0.0196 +- 0.0009. Relative squared weight error 0.0061 and 0.0054. So a 13 % smaller weight error did not show in the KLD:
   **judge by the KLD of the output, not by the weight error.**
 
+## How to run it on an L4 (22.5 GiB VRAM, 53 GB RAM, ~200 GB disk; facts from the Colab session, 2026-12-23)
+- The BF16 model (113.6 GB with the n-gram table) fits neither VRAM nor RAM. No end-to-end BF16 run is needed:
+  - **Reference for every KLD = our GGUF with Q8_0 experts in all layers**, everything else unchanged, about 48 GB (computed), layers on the
+    GPU as far as they fit, the rest on the CPU. Same method as our own expert test, so the numbers are comparable.
+  - Make it by streaming the expert tensors from the safetensors, layer by layer (`bench/st_exps.py`, `bench/exps-graft.cpp`; both know only gate/up
+    today, down has to be added). First check: requantizing Q4_K / IQ4_XS from the safetensors must be close to the blocks we ship (same
+    relative squared error). If it is far off, the source is the wrong one: stop.
+- Activations: from the quantized GGUF, new run; the pilot dumps do not contain them. The token ids of the pilot answers are good calibration text
+  (1.24M tokens, code/en/ru, with thinking), the test answers (373k) are the held-out text.
+- An expert sees about 8/256 of the tokens. 256k calibration tokens give ~8k per expert on average, far fewer for rare ones.
+  Keep all sums for the importance matrix, and at most 4096 input vectors per expert for the learned rounding (one layer at a time).
+- Quantizer: ggml through its C API (`ggml_quantize_chunk` with the importance vector), as in `exps-graft.cpp`; gguf-py has none for these types.
+
 ## Part 1: fitted experts, small first
 1. Layers 0, 12 and 23, gate and up, target **Q4_K**, plus down of layers 24, 32 and 39, target **Q4_K**.
 2. Two variants from the same activations: (a) importance matrix per expert (mean of squared inputs) with the normal ggml
-   quantizer; (b) learned rounding (AutoRound style: rounding offsets and scales trained on the output error of the expert),
-   with the result written into real Q4_K blocks, including their 6-bit scales and minima. Skip (b) if (a) already does it.
+   quantizer; (b) codes and scales fitted to the output error of the expert (AutoRound style: start from (a), then change codes and scales),
+   with the result written into real Q4_K blocks, including their 6-bit scales and minima; needs an own block writer. Skip (b) if (a) already does it.
 3. Experts that see few calibration tokens: fall back to the plain fit and report how many there were.
 4. Calibration text: code, English and Russian, with and without thinking, in the chat template. **Not** wikitext-2 test,
    not Russian Wikipedia: those are in our test set. Keep a held-out part of your own.
-5. Check on Colab: KLD of the whole model against BF16 with only these tensors replaced: plain vs (a) vs (b), on held-out text,
+5. Check on Colab: KLD of the whole model against the Q8_0-expert reference, all other experts Q8_0, only these tensors replaced: plain vs (a) vs (b), on held-out text,
    per language, with the standard error over chunks.
 6. **Go on to all layers only if** the KLD added by these tensors drops by at least 20 % against the plain fit and the difference is
    larger than twice its standard error. Otherwise stop and report; that is a result too.
 
 ## Part 2: sensitivity map
-For groups of layers (0-7, 8-15, 16-23, 24-31, 32-39), separately for gate/up and for down: KLD against BF16 when only this
+For groups of layers (0-7, 8-15, 16-23, 24-31, 32-39), separately for gate/up and for down: KLD against the Q8_0-expert reference when only this
 group is quantized, once as in production and once in the other format of {IQ4_XS, Q4_K, Q5_K}. Same held-out text everywhere.
 Output: one table, `group, tensors, format, MiB, KLD, standard error`. It shows where bits can be taken away and where they are needed.
 Part 2 can run first if that is cheaper: it needs no training and tells Part 1 which layers matter.
