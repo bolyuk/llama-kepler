@@ -4,7 +4,7 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-23, patches up to 0090)
+## Status (2026-12-23, patches up to 0091)
 - **0083-0088: 100k context** with K/V q8_0 (`-c 102400`), long prompts 200-208 t/s, decode 69.0-69.5 t/s (f16: 70.1), 55.4 t/s at 98k depth.
 - **0081: server MTP 70.3 t/s**, 25.0 ms per round (6 prompts), 71.0 with Q4_K experts (24 prompts).
 - 0073: server MTP 66.2 t/s (6 prompts, `bench/head_test.py`; 64.9 before).
@@ -60,7 +60,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
        reduce-scattered in one shuffle tree; `qsa_dec_fused_body.inc`: norm + partial M-RoPE + KV append in one kernel.
 11. [ ] **Shape autotuner**: every real GEMV shape x config per device (sm_35 vs sm_37) at load, cached to a file;
        replaces hand-written row-count heuristics (configs differ up to 2.2x). Fold in:
-       - per-device `mmid` threshold (`kepler_mmid_gemm` is 2.5x slower on K40m than K40c -> GEMV for all batch sizes on K40m);
+       - [x] (2026-12-23: GEMV for all batches is 256 -> 207 t/s, closed; 0090 fixed the K40m kernel instead) per-device `mmid` threshold (`kepler_mmid_gemm` is 2.5x slower on K40m than K40c -> GEMV for all batch sizes on K40m);
        - **SMX memory knobs**: 8-byte smem bank mode (`cudaSharedMemBankSizeEightByte`, already +8 % on `q6_K` in 0026)
          and 3 L1/smem splits (`48/16`, `16/48`, `32/32 KB`) for `q8r_t2` and QSA decode;
        - **selective `sm_37` fatbin** ONLY for register-heavy kernels (`q6_K_kq`, `q8r_t2 NC=3..4`, `flash_attn_tile`)
@@ -68,11 +68,13 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
 12. [x] **Prefill**: (2026-12-23) `-ub 1024 --spec-draft-n-ubatch 128` at 100k, 98k prompt 500 -> 421 s; 2048 does not fit. 0090 on top.
 13. [x] (0083: q8_0, see item 0b) **KV q4_0** stays open only if q8_0 is not enough: needs a FWHT-256 rotation and its own KLD run (basalt:
        +0.0063 vs int8 for a 4-bit format on this model). K is more sensitive than V.
-14. [ ] **PLE rows from mapped pinned host memory** (UVA, gathered in-kernel) instead of the CPU get_rows split;
+14. [x] (2026-12-23: closed, the CPU split and the disk cost <= ~1 % of prefill, RESULTS) **PLE rows from mapped pinned host memory** (UVA, gathered in-kernel) instead of the CPU get_rows split;
        measure the CPU split first (the disk part is <= ~2 %, RESULTS).
+16. [ ] **Keep the last chat over a server restart** (tested 2026-12-23, RESULTS): `--slot-save-path` in the unit, save in `ExecStop`, restore in
+       `ExecStartPost`. Waits for the owner's word: chat texts would lie on the rig's disk.
 15. [~] **Tooling**: kprof3 works with the deferred AllReduce since 2026-12-22 (RESULTS).
-       build.sh: add `-DGGML_AVX=OFF` (G1610 has no AVX).
-       Spill gate: `cuobjdump --dump-resource-usage` over libggml-cuda.so after a build, fail on any Kepler kernel with
+       [x] AVX: the rig has a Xeon E3-1220 v2 now (AVX + F16C, no AVX2 / FMA), build.sh is right as it is; build-rig has them on since 2026-12-23, so its files can be copied to production as they are.
+       [x] (2026-12-23, `tools/spillgate.py`, baseline in `tools/spill-baseline.txt`) Spill gate: `cuobjdump --dump-resource-usage` over libggml-cuda.so after a build, fail on any Kepler kernel with
        STACK/LOCAL > 0 that was 0 before (spills silently broke moe-dedup / moe4k V6 earlier).
 20. [ ] Small kernel items from research v3 (checked): (a) CSA / Harley-Seal reduction of the scorer's 20 POPC per
        group to ~10 - POPC 32/clk vs LOP 160/clk, but each CSA costs ~5 LOP issue slots, so expect issue-bound

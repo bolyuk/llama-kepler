@@ -1,0 +1,100 @@
+From 46c5d57aeb96446578ac7d361ec4411da5cab708 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 08:14:18 +0000
+Subject: [PATCH] cuda: AllReduce copy path sends and receives at the same time
+
+Large reductions (prefill) sent the whole tensor and received the peer's one
+after it, on one stream. PCIe is full duplex and the K40 has two copy engines:
+the receives go to a stream of their own, the add waits for both.
+KG_AR_DUPLEX=0: old order.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/allreduce.cu | 26 +++++++++++++++++++++-----
+ 1 file changed, 21 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index 4fa7fc03f..c6aa97d69 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -315,6 +315,8 @@ struct ggml_cuda_ar_pipeline {
+     ggml_cuda_ar_host_mapping host_large[GGML_CUDA_MAX_DEVICES]; // pinned staging (copy-engine)
+     char *                    dev_tmp[GGML_CUDA_MAX_DEVICES];    // device scratch for copy-engine path
+     cudaStream_t             streams[GGML_CUDA_MAX_DEVICES];   // non-blocking
++    // H2D of the copy path (KG_AR_DUPLEX=0: the same stream as D2H): PCIe is full duplex and a K40 has two copy engines
++    cudaStream_t             recv_streams[GGML_CUDA_MAX_DEVICES];
+     ggml_cuda_ar_event_slot  ev_pool[GGML_CUDA_MAX_DEVICES][GGML_CUDA_AR_POOL_SIZE];
+ 
+     // Copy-engine: per-device "I finished reading my peer's host_large"
+@@ -521,6 +523,12 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+             return nullptr;
+         }
+         p->streams[i] = stream;
++        static const bool duplex = getenv("KG_AR_DUPLEX") == nullptr || atoi(getenv("KG_AR_DUPLEX")) != 0;
++        p->recv_streams[i] = stream;
++        if (duplex && cudaStreamCreateWithFlags(&p->recv_streams[i], cudaStreamNonBlocking) != cudaSuccess) {
++            (void) cudaGetLastError();
++            p->recv_streams[i] = stream;
++        }
+ 
+         for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
+             bool ok =
+@@ -663,6 +671,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+         if (p->streams[i]) {
+             ggml_cuda_set_device(p->devices[i]);
+             CUDA_CHECK(cudaStreamSynchronize(p->streams[i]));
++            CUDA_CHECK(cudaStreamSynchronize(p->recv_streams[i]));
+         }
+     }
+ 
+@@ -692,6 +701,9 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+         }
+         if (p->streams[i]) {
+             ggml_cuda_set_device(p->devices[i]);
++            if (p->recv_streams[i] != p->streams[i]) {
++                CUDA_CHECK(cudaStreamDestroy(p->recv_streams[i]));
++            }
+             CUDA_CHECK(cudaStreamDestroy(p->streams[i]));
+         }
+     }
+@@ -787,7 +799,7 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+         // finish reading dev_tmp before our H2D overwrites it.  No-op on the
+         // first copy_impl call.
+         if (p->dev_tmp_kernel_done_valid) {
+-            CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->dev_tmp_kernel_done[i]));
++            CUDA_CHECK(cudaStreamWaitEvent(p->recv_streams[i], p->dev_tmp_kernel_done[i]));
+         }
+ 
+         for (size_t c = 0; c < copy_chunks; ++c) {
+@@ -795,20 +807,24 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+             const size_t this_bytes = (nbytes - offset) < chunk_bytes ?
+                 (nbytes - offset) : chunk_bytes;
+ 
+-            CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->ev_pool[peer][slot].cpy[c]));
++            CUDA_CHECK(cudaStreamWaitEvent(p->recv_streams[i], p->ev_pool[peer][slot].cpy[c]));
+             CUDA_CHECK(cudaMemcpyAsync(
+                 p->dev_tmp[i] + offset, p->host_large[peer].host + offset, this_bytes,
+-                cudaMemcpyHostToDevice, p->streams[i]));
++                cudaMemcpyHostToDevice, p->recv_streams[i]));
+         }
+ 
+         // Mark our reads of host_large[peer] complete so peer's next AR can
+         // safely overwrite it.
+-        CUDA_CHECK(cudaEventRecord(p->host_large_read_done[i], p->streams[i]));
++        CUDA_CHECK(cudaEventRecord(p->host_large_read_done[i], p->recv_streams[i]));
+ 
+         // Hand off from AR stream (copy engine) to compute stream: compute
+         // stream waits for all H2Ds to finish, then runs the add_kernel.
+-        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].h2d, p->streams[i]));
++        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].h2d, p->recv_streams[i]));
+         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].h2d));
++        if (p->recv_streams[i] != p->streams[i]) {
++            // the add writes the tensor that our own D2H reads
++            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].cpy[copy_chunks - 1]));
++        }
+ 
+         const int block_size = 256;
+         int n_blocks = (int) ((ne + block_size - 1) / block_size);
+-- 
+2.39.5
+

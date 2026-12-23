@@ -1820,6 +1820,65 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - The K40m has 2 pages retired for double-bit errors in its InfoROM, date unknown; with ECC off no new errors are counted. Repeat the test
   (4 minutes, server stopped) if texts ever look wrong.
 
+### Prefill profile at depth 41k-45k, batches of 1024 (2026-12-23, `bench/ab105.sh`)
+
+| ms per 1024 tokens | K40m | K40c |
+|---|---|---|
+| grouped expert GEMM | 805 | 611 |
+| sparse attention, `flash_attn_tile<256,256,1,8>` | 536 | 350 |
+| lightning indexer | 187 | 103 |
+| GDN kernels | 175 | 148 |
+| hc_post | 122 | 121 |
+| top-k rows | 60 | 44 |
+| q8r dequant for the dense GEMMs | 50 | 50 |
+| shared-expert tail | 36 | 31 |
+| all kernels kprof3 sees | 2127 | 1605 |
+
+- Wall time is ~3.7 s per 1024 tokens. kprof3 does not see the cuBLAS SGEMMs of the dense weights; they should be most of the rest
+  (inferred, not measured), the AllReduce was 0.5-0.8 s of it before 0091.
+- llama-bench with kprof, before 0091: pp40960 271 t/s, pp45056 270.5 t/s over the whole prompt, against 302 for pp4096 without kprof.
+
+### Patch 0091: AllReduce copy path sends and receives at the same time (2026-12-23)
+- Batches go through host memory. A card first sent its half and then received the other one. Both cards have a separate copy engine per
+  direction, so the receive now runs on its own stream; the add waits for the own last send chunk. `KG_AR_DUPLEX=0` = old.
+- `bench/pcie2.cu`: K40m 12.3 GB/s one way, 9.7 each way when both run; K40c (Gen2 x4) 1.68 out, 1.56 in, 1.43 each way. An 8 MB AllReduce:
+  10.47 -> **6.17 ms**. The K40c slot sets the pace: a wider slot would help prefill only.
+- `-ub 512` pp4096 271.5 -> 280; `-ub 1024` **302 -> 317 t/s (+5 %)**; server, 38k prompt 148 -> 144 s (265 t/s). Decode unchanged (69.1 t/s, it
+  uses the small-tensor path). Texts and logprobs identical.
+
+### Neutral: PLE rows gathered by the server instead of a CPU graph split (2026-12-23, PLAN 14)
+- Idea from chonk.cpp. `bench/fake-plehost.diff`: the input's `set_input()` reads and dequantises the rows, the graph gets a plain F32 input.
+- The table on disk is not the limit either (`bench/plepp.py`, one prompt twice, 13.6k and 15.8k tokens):
+
+| t/s | new text | same text again |
+|---|---|---|
+| CPU split (as before) | 269.0 / 271.6 | 273.2 / 272.8 |
+| host gather | 268.1 / 271.1 | 272.8 / 272.4 |
+
+- Decode 69.5 in both, same texts. So the CPU split costs nothing measurable and pinned host memory cannot gain more than the ~1 % of disk
+  reads. Reverted, item closed. ~1 CPU core is busy during prefill in all four cases, so that is not the gather.
+
+### Other projects checked: chonk.cpp, ds4-recipe (2026-12-23, read only)
+- **chonk.cpp** (MIT, large MoE on one 24 GB RTX card): PLE host gather tested above. Expert streaming, tensor-core and AVX-512 kernels do not
+  apply (all experts are in VRAM). DFlash-2 drafts: 1295 of 3000 drafts accepted at 4 per round there = ~2.7 tokens per round; with ~45 ms for a
+  5-token pass here ~58 t/s against 69 (calculated, not measured), stays closed.
+- **ds4-recipe** (notes on DeepSeek V4.1 Flash on Strix Halo): two heads per K/V load gave a tie in production there; skipping fully masked tiles
+  only helps short or ragged rows, and since 0088 we read cell lists without masked rows. Their confidence / cost scheduler for the draft
+  length: every refinement on top of it topped out near +2 %, so our calibrator item is low priority. Persistent K/V files are the useful idea.
+
+### Saving a long chat to disk and loading it after a server restart (`bench/slottest.py`, `ab109.sh`, 2026-12-23)
+- llama-server can do it already: `--slot-save-path <dir>`, then `POST /slots/0?action=save` or `restore` with `{"filename": "x.bin"}`. The file has the
+  target state, the context checkpoints and the draft state. Production flags at 100k, image projector loaded:
+
+| chat | file | save | restore | next turn | without the file |
+|---|---|---|---|---|---|
+| 12331 tokens | 430 MiB | 0.4 s | not run | | 46 s prompt |
+| 98331 tokens | 1477 MiB | 1.7 s | **4.0 s** | 6.7 s in total, 251 new tokens | ~7 minutes |
+
+- After the restart the second turn gave the same 128-token text as before it, and an edited second turn was served from a checkpoint (15 new tokens).
+  The logprobs of the two runs are not bit-identical; how far apart they are was not measured.
+- Not automatic: something has to call save before a stop and restore after a start. The files hold the chat text in the clear.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
