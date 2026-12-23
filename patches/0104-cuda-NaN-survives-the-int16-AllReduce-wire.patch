@@ -1,0 +1,31 @@
+From b2b116b8cdfc1426a479eca1501f6e755e5698d4 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 23:21:23 +0000
+Subject: [PATCH] cuda: NaN survives the int16 AllReduce wire
+
+The block maximum skips NaN and the integer conversion turns it into 0, so a NaN on one card
+vanished in the sum and hid its cause. The scale of such a block is NaN now, as with F32.
+No change for finite values.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/allreduce.cu | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index e5b07f386..f2adbe915 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -244,6 +244,9 @@ static __global__ void kg_ar_bfp_pack_kernel(const float * __restrict__ src, T *
+             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+         }
+         const float inv = m > 0.0f ? (float) qmax/m : 0.0f;
++        if (__ballot_sync(0xffffffffu, (__float_as_uint(x) & 0x7fffffffu) > 0x7f800000u) != 0) { // no x != x: the build uses fast math
++            m = NAN; // fmaxf skips NaN and the integers cannot hold it: without this a NaN would silently become 0
++        }
+         q[b*KG_AR_BFP_BLOCK + lane] = (T) max(-qmax, min(qmax, __float2int_rn(x*inv)));
+         if (lane == 0) {
+             scale[b] = m*(1.0f/(float) qmax);
+-- 
+2.39.5
+

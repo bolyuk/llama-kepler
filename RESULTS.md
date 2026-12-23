@@ -2189,6 +2189,30 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - ms per 1024 tokens, K40m / K40c: 43 / 28 -> **5.4 / 5.5**. pp4096 off / on / on / off: 393.3 / **396.3 / 399.2** / 390.7 t/s. KLD on vs off exactly 0.
   `KG_CONV_LONG=0` = old.
 
+### Joint KLD of the production configuration, and its noise floor (`ab145.sh`, `ab147.sh`, 2026-12-23)
+- Reference: same weights, F16 K/V, F32 wire, generic kernels, no sketch. Against it the full production set (q8_0 K/V, int16 wire, 0083-0102 on):
+
+| text, path | KLD | same top 1 | TV after top-k 40 | perplexity |
+|---|---|---|---|---|
+| mixed, 6 x 2048, decode path | 0.0056 +- 0.0002 | 97.7 % | 0.0220 | +0.02 +- 0.16 % |
+| same, with the lm_head sketch | 0.0468 +- 0.0016 | 97.6 % | 0.0241 | +5.5 +- 0.7 % |
+| code, 16k prompt | 0.0020 +- 0.0002 | 99.4 % | 0.0060 | +0.19 +- 0.13 % |
+| English prose, 16k prompt | 0.0099 +- 0.0004 | 96.4 % | 0.0295 | +0.09 +- 0.19 % |
+| Russian prose, 16k prompt | 0.0080 +- 0.0003 | 96.8 % | 0.0275 | -0.13 +- 0.18 % |
+
+- The sketch only changes the tail behind the likely tokens, as known (0062): with top-k it costs 0.002 of TV. `KG_TARGET_SKETCH=0` for sampling from the full vocabulary.
+- English prose taken apart, against the same reference: other rounding order (0099 + 0100) 0.0049, `-ub 256` instead of 512 0.0063 = **the noise floor**; all own kernels
+  with F16 K/V **0.0068**; q8_0 K/V alone **0.0100**. So the kernels are at the floor and the K/V format is the only measurable part, the price of 100k context.
+- Prose is 3-5x more sensitive than code. Gates on code alone hide things: use all three.
+
+### 0104: NaN survives the int16 wire (`bench/nanwire.cu`, 2026-12-24)
+- From the review: the block maximum skips NaN and the integer cast makes it 0. The scale of such a block is NaN now. Finite values unchanged. The test looks at the bits,
+  `x != x` is not safe with `-use_fast_math`.
+
+### Deployed: 0001-0104 (`ab148.sh`, 2026-12-24)
+- Same settings and test as before: 98k prompt 305 -> **276 s (355 t/s)**, then 57.4 -> **64.4 t/s**, needle found, text md5 `fce3d510`; 6 prompts 70.1 t/s, 40 of 40
+  varied requests, 12066 of 12206 MiB, at most 73 C. Live service after the start: 70.3 t/s, same texts.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

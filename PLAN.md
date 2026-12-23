@@ -4,7 +4,7 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-23, patches up to 0103)
+## Status (2026-12-23, patches up to 0104)
 - **0083-0088: 100k context** with K/V q8_0 (`-c 102400`), long prompts 200-208 t/s, decode 69.0-69.5 t/s (f16: 70.1), 55.4 t/s at 98k depth.
 - **0081: server MTP 70.3 t/s**, 25.0 ms per round (6 prompts), 71.0 with Q4_K experts (24 prompts).
 - 0073: server MTP 66.2 t/s (6 prompts, `bench/head_test.py`; 64.9 before).
@@ -45,7 +45,9 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
    - [x] e. (0088) **Attention over cell lists instead of a mask over the whole cache**: 8.2 -> 6.4 MiB per 1k; **`-c 102400` passes the full test**.
    - What is left per 1k tokens and card: KV q8_0 5.84, indexer cache 0.7, indexer scores + pool mask of a 512-token batch 0.75 at most.
          The rest is in the KV: only a 4-bit cache (quality, item 13) goes further.
-   - Last resort, only on the owner's word: smaller experts (quality), K80 (PSU, cooling, no 4-way split of `ffn_down_exps`).
+   - Last resort, only on the owner's word: smaller experts (quality), K80 (770 W of cards vs 700 W PSU, only the Gen2 x4 slot is free, no Above 4G option in the BIOS,
+     cooling, no 4-way split of `ffn_down_exps`, so layer split at a fraction of the speed).
+   - Cheapest way past 100k: Q4_K down experts in layers 24-39 free 256 MiB per card = ~+40k context (calculated at 6.4 MiB per 1k, not run); KLD 0.0027 -> 0.0062 (RESULTS).
 5. [~] (2026-12-18: tested `kepler_qsa_dec_v2` [`B=4` double-buffered 8 KB smem, `NSPLITS=60/30`, all 4 kernels `STACK:0`]
        in `fattn-tile.cuh` vs post-`0049` `flash_attn_tile` [`nbatch_K=64`]: neutral within noise — `tg128 @ d8192`
        `47.82 vs 47.67 t/s` [-0.3 %], `tg128 @ d16384` `45.11 vs 45.21 t/s` [+0.2 %]; after `0049`+`0056..0066`,
