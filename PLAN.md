@@ -40,7 +40,8 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
    - [ ] b. **KV q8_0, ~58k alone, ~90-100k with a.** Needs q8_0 rows in the sparse FA (item 13). KLD run needed.
    - [ ] c. **Drop duplicate router weights**, ~80 MiB per card (~+10k with a + b): the F32 `ffn_gate_inp` stays in VRAM next to its F16
          copy (0061). Check first that nothing reads the F32 one any more.
-   - [ ] d. Then: speed below 40k depth, prefill time of a full context (38.5k took 242 s, 159 t/s), new `-c` for the server.
+   - [ ] d. Then: the QSA top-k above ~44.8k falls back to a 10-launch radix select (0048, shared memory): needs a two-pass version;
+         speed below 40k depth, prefill time of a full context (38.5k took 242 s, 159 t/s), new `-c` for the server.
    - Last resort, only on the owner's word: smaller experts (quality), K80 (PSU, cooling, no 4-way split of `ffn_down_exps`).
 5. [~] (2026-12-18: tested `kepler_qsa_dec_v2` [`B=4` double-buffered 8 KB smem, `NSPLITS=60/30`, all 4 kernels `STACK:0`]
        in `fattn-tile.cuh` vs post-`0049` `flash_attn_tile` [`nbatch_K=64`]: neutral within noise — `tg128 @ d8192`
