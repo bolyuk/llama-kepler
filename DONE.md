@@ -140,6 +140,7 @@ Closed items moved out of PLAN.md (open work stays there). Numbers and negatives
 
 ## Patch log (details in RESULTS.md)
 - 2026-12-23: slot save / restore tested across a restart: 98k tokens back in 4 s instead of ~7 minutes. No code needed.
+- 2026-12-23: **0093** sparse prefill attention with register tiles: 299 -> 313 t/s at 16k depth (+4.7 %), KLD below the noise floor.
 - 2026-12-23: **0092** AllReduce of prompt batches in block-scaled int16: pp4096 317 -> 335 t/s (+5.4 %), KLD at the noise floor. int8 (+9.9 %) rejected on quality.
 - 2026-12-23: **0091** AllReduce copy path in both directions at once: prefill +5 % (`-ub 1024` pp4096 302 -> 317 t/s), identical.
 - 2026-12-23: PLE host gather: neutral, reverted. chonk.cpp and ds4-recipe read.

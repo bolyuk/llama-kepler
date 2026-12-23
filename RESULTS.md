@@ -1904,6 +1904,38 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - The report of 2026-12-23 expected int8 with a scale per 32 values to be more accurate than a 16-bit float wire. Measured the other way round.
 - KLD runs need `-b 512 -ub 512`: with 1024 the perplexity tool runs out of memory in every variant.
 
+### 0093: sparse prefill attention with K, V and Q in registers (`bench/qsapp.cu`, `ab115.sh`, 2026-12-23)
+- Why the tile kernel was slow: every head reads K, V and Q from shared memory again, ~5 bytes per FMA (counted from the code). The new kernel keeps
+  4 heads x 8 dims per lane in registers; a cell is loaded and decoded once per warp from the read-only cache. Scores: reduce-scatter over the lanes.
+
+| ms, 1024 queries x 2051 cells, 8 heads | K40m | K40c | registers |
+|---|---|---|---|
+| tile kernel in the model (profile at 41k) | 49-53 | 32-35 | |
+| first version (a loop kept its array on the stack) | 46.0 | 27.6 | 128 |
+| no stack, 8 cells at once | 35.4 | 19.1 | 128 |
+| **4 cells at once, `__launch_bounds__(64, 8)`** | **31.2** | **17.2** | 125 |
+| 8 heads per warp | 40.7 | 19.4 | 195 |
+| 2 / 4 warps share the cells of a head | 40.3 / 45.9 | 17.6 / 18.4 | 121-128 |
+| fewer registers (96 / 80 / 64), more blocks | 36.4 / 41.1 / 81.6 | 20.4 / 25.5 / 57.9 | spills |
+| half the dims per warp, 4 warps per block (`qsapp2.cu`) | 37.2 | 21.7 | 95 |
+
+- Model, pp4096 at depth 16384, `-ub 1024`: 299.1 / 299.5 -> **314.1 / 312.5 t/s (+4.7 %)**.
+- KLD over 8192 positions of a 16k context against the tile kernel: 0.0010, same top 1 99.6 %. Yardstick: 0.0020 / 99.5 % for 0092 on / off.
+- `KG_QSA_PP=N`: used from N blocks (tokens x K/V heads) on, default 256, 0 = off. Not tried yet: 128 (the draft head's prompt batches).
+
+### Draft head with only the end of a long prompt: worse drafts (`bench/wintest.py`, `ab114.sh`, 2026-12-23)
+- 3 documents of 24k tokens, 3 questions each, 320 tokens per answer, no suffix drafts. All texts identical, only the drafts change:
+
+| prompt tokens the head sees | prompt t/s | accepted: code / en / ru | generation t/s |
+|---|---|---|---|
+| all | 275 | 82.1 / 85.4 / 85.8 % | 64.72 |
+| last 8192 | 291 (+5.9 %) | 72.9 / 80.5 / 80.2 % | 63.16 |
+| last 4096 | 295 | 72.1 / 79.5 / 80.2 % | 62.76 |
+| last 2048 | 297 | 70.4 / 77.2 / 79.2 % | 62.32 |
+
+- The loss hardly depends on the window, so the length is not the main cause. Guess, not tested yet: the start of the sequence is missing.
+  Next: first N + last W tokens (`ab116.sh`).
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
