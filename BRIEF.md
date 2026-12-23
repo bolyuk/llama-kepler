@@ -1,4 +1,4 @@
-# llama-kepler in one page (state 2026-12-23, patches 0001-0101)
+# llama-kepler in one page (state 2026-12-23, patches 0001-0102)
 
 Compact context for reviewers with a small context window. Full numbers: RESULTS.md, open items: PLAN.md.
 
@@ -21,6 +21,7 @@ Compact context for reviewers with a small context window. Full numbers: RESULTS
 |---|---|---|
 | server, MTP, short context | 28 (without MTP) | ~70 |
 | server, MTP, after a 24k prompt | - | ~65 |
+| server, MTP, after a 98k prompt | - | ~65 (0102) |
 | prefill, pp4096 at depth 0 / 32k, `-ub 1024` | 143 (pp512) | 394 / 332 (0100, old slots) |
 | context | 32k | 102400 (12.06 of 12.2 GB per card) |
 

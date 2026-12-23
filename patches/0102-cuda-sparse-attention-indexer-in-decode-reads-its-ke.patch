@@ -1,0 +1,410 @@
+From b85a99ba9b507b711c06045257314073af776bef Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 20:39:40 +0000
+Subject: [PATCH] cuda: sparse attention indexer in decode reads its keys once,
+ top-k through a sampled bound
+
+At 95k context the indexer scores 25k keys and picks 512, ten times per draft round.
+
+Scores: the generic vec kernel takes one token per block, so every token of a round reads all
+keys again. New kernel for 1 to 4 tokens: every warp has its own keys and holds all tokens in
+registers. 24640 keys, 2 tokens: K40m 0.218 -> 0.058 ms, K40c 0.206 -> 0.052 ms.
+
+Top-k of rows that do not fit in shared memory: a sample of at most 2048 columns gives a bound
+a little below the k-th value, one pass keeps the ~900 columns above it, the exact selection
+runs on these. Too few or too many: the old passes, so the result is always exact and the
+same. 2 rows of 24640: 0.211 -> 0.080 ms; 1024 rows: 9.5 -> about 3.7 ms.
+
+2x K40, Qwen4-35B-A3B with MTP, 98k-token prompt: generation 58.7 -> 64.9 t/s (+10.6 %), same
+text. Short context unchanged. KG_QSA_INDEX_DEC=0 and KG_TOPK_SAMPLE=0 turn them off.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-qsa.cu |  81 +++++++++-
+ ggml/src/ggml-cuda/top-k.cu      | 251 ++++++++++++++++++++++++++++++-
+ 2 files changed, 328 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-qsa.cu b/ggml/src/ggml-cuda/kepler-qsa.cu
+index 3e3187cd9..f92fe48b2 100644
+--- a/ggml/src/ggml-cuda/kepler-qsa.cu
++++ b/ggml/src/ggml-cuda/kepler-qsa.cu
+@@ -309,14 +309,81 @@ static __global__ void __launch_bounds__(32*KI_W, 6) kepler_qsa_index_f16(
+     }
+ }
+ 
++// Indexer scores in decode (1 to 4 tokens, a draft round has 2). The generic vec kernel takes one token per block and every token reads all
++// keys again: at 95k context 25k keys, 6 MB, 10 times per round. Here every warp has its own keys and all tokens in registers, so a key is
++// read once. T*KB*KI_NH = 32 values per reduction. Benchmark: bench/idxdec.cu
++template <int T>
++static __global__ void __launch_bounds__(32*KI_W, T == 4 ? 4 : 6) kepler_qsa_index_dec_f16(
++        const char * GGML_CUDA_RESTRICT Q, const char * GGML_CUDA_RESTRICT K, const char * GGML_CUDA_RESTRICT W,
++        const char * GGML_CUDA_RESTRICT M, char * GGML_CUDA_RESTRICT dst, const int n_token, const int n_key, const int warp_keys,
++        const int64_t nbq1, const int64_t nbq2, const int64_t nbk2, const int64_t nbw1, const int64_t nbm1, const int64_t nb1) {
++    constexpr int KB = 32/(T*KI_NH); // keys at once
++    static_assert(T*KB*KI_NH == 32, "one value per lane");
++    const int lane = threadIdx.x & 31;
++
++    // lane = key, token, head
++    const int h = lane % KI_NH;
++    const int t = lane/KI_NH % T;
++    const int k = lane/(KI_NH*T);
++    const bool live = h == 0 && t < n_token;
++
++    float4 q[T][KI_NH];
++#pragma unroll
++    for (int a = 0; a < T; ++a) {
++#pragma unroll
++        for (int b = 0; b < KI_NH; ++b) {
++            q[a][b] = __ldg((const float4 *) (Q + min(a, n_token - 1)*nbq2 + b*nbq1) + lane);
++        }
++    }
++    const int t1 = min(t, n_token - 1);
++    const float w = __ldg((const float *) (W + t1*nbw1) + h);
++    const half * m = (const half *) (M + t1*nbm1);
++    float      * d = (float *) (dst + t1*nb1);
++
++    const int k0 = (blockIdx.x*KI_W + (threadIdx.x >> 5))*warp_keys;
++    const int k9 = min(k0 + warp_keys, n_key);
++    for (int kk = k0; kk < k9; kk += KB) {
++        float4 x[KB];
++        float  s[32];
++#pragma unroll
++        for (int j = 0; j < KB; ++j) {
++            const uint2 r = __ldg((const uint2 *) (K + min(kk + j, n_key - 1)*nbk2) + lane);
++            half2 a, b;
++            *(uint32_t *) &a = r.x;
++            *(uint32_t *) &b = r.y;
++            const float2 fa = __half22float2(a);
++            const float2 fb = __half22float2(b);
++            x[j] = make_float4(fa.x, fa.y, fb.x, fb.y);
++        }
++#pragma unroll
++        for (int j = 0; j < KB; ++j) {
++#pragma unroll
++            for (int a = 0; a < T; ++a) {
++#pragma unroll
++                for (int b = 0; b < KI_NH; ++b) {
++                    s[(j*T + a)*KI_NH + b] = q[a][b].x*x[j].x + q[a][b].y*x[j].y + q[a][b].z*x[j].z + q[a][b].w*x[j].w;
++                }
++            }
++        }
++        kq_scatter<16>(s, lane);
++        float r = fmaxf(s[0], 0.0f)*w;
++        r += __shfl_xor(r, 1);
++        r += __shfl_xor(r, 2);
++        if (live && kk + k < n_key) {
++            d[kk + k] = r + __half2float(__ldg(m + kk + k));
++        }
++    }
++}
++
+ bool ggml_cuda_kepler_qsa_index_supported(const ggml_tensor * dst, int cc) {
+-    static const bool on = !getenv("KG_QSA_INDEX") || atoi(getenv("KG_QSA_INDEX")) != 0;
++    static const bool on  = !getenv("KG_QSA_INDEX")     || atoi(getenv("KG_QSA_INDEX"))     != 0;
++    static const bool dec = !getenv("KG_QSA_INDEX_DEC") || atoi(getenv("KG_QSA_INDEX_DEC")) != 0;
+     const ggml_tensor * q = dst->src[0];
+     const ggml_tensor * k = dst->src[1];
+     const ggml_tensor * w = dst->src[2];
+     const ggml_tensor * m = dst->src[3];
+     return on && GGML_CUDA_CC_IS_NVIDIA(cc) && cc < 500 && k->type == GGML_TYPE_F16 && q->ne[0] == KI_D && q->ne[1] == KI_NH &&
+-        q->ne[2] >= 64 && q->ne[3] == 1 && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && k->nb[2] % 8 == 0 &&
++        (q->ne[2] >= 64 || (dec && q->ne[2] <= 4)) && q->ne[3] == 1 && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && k->nb[2] % 8 == 0 &&
+         (uintptr_t) q->data % 16 == 0 && (uintptr_t) k->data % 8 == 0 && m->ne[1] >= q->ne[2] && w->ne[1] >= q->ne[2];
+ }
+ 
+@@ -327,6 +394,16 @@ void ggml_cuda_kepler_qsa_index(ggml_backend_cuda_context & ctx, ggml_tensor * d
+     const ggml_tensor * m = dst->src[3];
+     const int n_token = q->ne[2];
+     const int n_key   = k->ne[2];
++    if (n_token <= 4) {
++        const int warp_keys = n_key < 8192 ? 16 : 32;
++        const int n_block   = (n_key + KI_W*warp_keys - 1)/(KI_W*warp_keys);
++        auto * kernel = n_token == 1 ? kepler_qsa_index_dec_f16<1> : n_token == 2 ? kepler_qsa_index_dec_f16<2> : kepler_qsa_index_dec_f16<4>;
++        kernel<<<n_block, 32*KI_W, 0, ctx.stream()>>>(
++            (const char *) q->data, (const char *) k->data, (const char *) w->data, (const char *) m->data, (char *) dst->data, n_token, n_key,
++            warp_keys, q->nb[1], q->nb[2], k->nb[2], w->nb[1], m->nb[1], dst->nb[1]);
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
+     const dim3 grid((n_key + KI_KV - 1)/KI_KV, (n_token + KI_T*KI_W - 1)/(KI_T*KI_W));
+     kepler_qsa_index_f16<<<grid, 32*KI_W, 0, ctx.stream()>>>(
+         (const char *) q->data, (const char *) k->data, (const char *) w->data, (const char *) m->data, (char *) dst->data, n_token, n_key,
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index 3e0374b29..eb7dff7a4 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -254,7 +254,7 @@ static __global__ void top_k_radix_gather(
+ // at the threshold filled from the lowest column - deterministic, one launch.
+ // STAGED = false: the row does not fit in shared memory (QSA indexer above ~45k cells), every pass reads it from global memory (L2).
+ template<int BLOCK_SIZE, bool STAGED>
+-static __global__ void k_top_k_r16_oneblock(const float * __restrict__ src, int * __restrict__ dst, int ncols, int k) {
++static __device__ __forceinline__ void top_k_r16_row(const float * __restrict__ src, int * __restrict__ dst, int ncols, int k) {
+     constexpr int warp_size = 32;
+     constexpr int nwarps    = BLOCK_SIZE / warp_size;
+     extern __shared__ uint32_t keys[];
+@@ -388,6 +388,248 @@ static __global__ void k_top_k_r16_oneblock(const float * __restrict__ src, int
+     }
+ }
+ 
++template<int BLOCK_SIZE, bool STAGED>
++static __global__ void k_top_k_r16_oneblock(const float * __restrict__ src, int * __restrict__ dst, int ncols, int k) {
++    top_k_r16_row<BLOCK_SIZE, STAGED>(src, dst, ncols, k);
++}
++
++struct top_k_select {
++    int      wsum[16][16];
++    uint32_t wor[16], wand[16];
++    uint32_t prefix, mask; // bin of the k-th largest key
++    int      rank, cnt;    // keys to take from this bin, keys in it
++    int      high;         // number of low bits that are not the same in all keys
++};
++
++// radix-16 select over n keys in shared memory, starting below the bits that all keys share, at most n_digits passes
++template<int BLOCK_SIZE>
++static __device__ __forceinline__ void top_k_select_smem(const uint32_t * keys, top_k_select & st, const int n, const int k, const int n_digits) {
++    constexpr int warp_size = 32;
++    constexpr int nwarps    = BLOCK_SIZE / warp_size;
++    static_assert(nwarps <= 16, "size of top_k_select");
++    const int tid  = threadIdx.x;
++    const int lane = tid % warp_size;
++    const int warp = tid / warp_size;
++
++    uint32_t any = 0;
++    uint32_t all = 0xffffffffu;
++    for (int c = tid; c < n; c += BLOCK_SIZE) {
++        any |= keys[c];
++        all &= keys[c];
++    }
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        any |= __shfl_xor_sync(0xffffffff, any, off, warp_size);
++        all &= __shfl_xor_sync(0xffffffff, all, off, warp_size);
++    }
++    if (lane == 0) {
++        st.wor[warp]  = any;
++        st.wand[warp] = all;
++    }
++    __syncthreads();
++    if (tid == 0) {
++        for (int w = 0; w < nwarps; ++w) {
++            any |= st.wor[w];
++            all &= st.wand[w];
++        }
++        const int high = 32 - __clz(any ^ all);
++        st.high   = high;
++        st.mask   = high == 32 ? 0u : ~0u << high;
++        st.prefix = all & st.mask;
++        st.rank   = k;
++        st.cnt    = n;
++    }
++    __syncthreads();
++
++    int shift = st.high;
++    for (int digit = 0; digit < n_digits && shift > 0; ++digit) {
++        if (st.cnt == st.rank) {
++            break; // the whole bin is taken
++        }
++        const int bits = min(4, shift);
++        shift -= bits;
++        const uint32_t prefix = st.prefix;
++        const uint32_t mask   = st.mask;
++        const uint32_t dmask  = (1u << bits) - 1;
++        int cnt[16];
++#pragma unroll
++        for (int b = 0; b < 16; ++b) {
++            cnt[b] = 0;
++        }
++        for (int c = tid; c < n; c += BLOCK_SIZE) {
++            const uint32_t key = keys[c];
++            if ((key & mask) == prefix) {
++                const uint32_t d = (key >> shift) & dmask;
++#pragma unroll
++                for (int b = 0; b < 16; ++b) {
++                    cnt[b] += d == (uint32_t) b;
++                }
++            }
++        }
++#pragma unroll
++        for (int b = 0; b < 16; ++b) {
++            int v = cnt[b];
++#pragma unroll
++            for (int off = 16; off > 0; off >>= 1) {
++                v += __shfl_xor_sync(0xffffffff, v, off, warp_size);
++            }
++            if (lane == 0) {
++                st.wsum[warp][b] = v;
++            }
++        }
++        __syncthreads();
++        if (warp == 0) {
++            int total = 0;
++            if (lane < 16) {
++                for (int w = 0; w < nwarps; ++w) {
++                    total += st.wsum[w][lane];
++                }
++            }
++            // inclusive suffix sum over bins >= lane
++            int s = total;
++#pragma unroll
++            for (int off = 1; off < 16; off <<= 1) {
++                const int v = __shfl_down_sync(0xffffffff, s, off, warp_size);
++                if (lane + off < 16) {
++                    s += v;
++                }
++            }
++            const int rank    = st.rank;
++            const int greater = s - total;
++            if (lane < 16 && greater < rank && s >= rank) {
++                st.prefix = prefix | ((uint32_t) lane << shift);
++                st.mask   = mask | (dmask << shift);
++                st.rank   = rank - greater;
++                st.cnt    = total;
++            }
++        }
++        __syncthreads();
++    }
++}
++
++// Rows that do not fit in shared memory (QSA indexer above ~40k context): one block per row. A sample of at most 2048 columns gives a value
++// that is almost surely a little below the k-th largest, one pass over the row keeps the columns at or above it, and the exact selection
++// runs on these ~900. Fewer than k or more than 2048 of them (many ties): the row takes the passes over global memory, so the result is
++// always exact and the same as k_top_k_r16_oneblock. Benchmark: bench/topkdec.cu
++static __global__ void k_top_k_sampled(const float * __restrict__ src, int * __restrict__ dst, int ncols, int k) {
++    constexpr int BLOCK_SIZE = 512;
++    constexpr int warp_size  = 32;
++    constexpr int nwarps     = BLOCK_SIZE / warp_size;
++    constexpr int CAP        = 2048;
++    constexpr int PER        = 8;    // columns per thread and tile
++    __shared__ uint32_t     keys[CAP];
++    __shared__ int          cols[CAP];
++    __shared__ top_k_select st;
++    __shared__ int          wg[nwarps], wt[nwarps];
++
++    const int tid  = threadIdx.x;
++    const int lane = tid % warp_size;
++    const int warp = tid / warp_size;
++    const float * row_src = src + (int64_t) blockIdx.x * ncols;
++    int * row_dst = dst + (int64_t) blockIdx.x * k;
++
++    // lower bound: the expected rank of the k-th value in the sample plus 4 standard deviations
++    const int step    = max(8, (ncols + CAP - 1) / CAP);
++    const int nsample = ncols / step;
++    const int expect  = k / step;
++    const int srank   = min(nsample, expect + 4 * (int) ceilf(sqrtf((float) expect)) + 4);
++    for (int i = tid; i < nsample; i += BLOCK_SIZE) {
++        keys[i] = top_k_float_to_ordered(row_src[i * step + ((i * 5) & 7)]);
++    }
++    __syncthreads();
++    top_k_select_smem<BLOCK_SIZE>(keys, st, nsample, srank, 5);
++    const uint32_t low = st.prefix;
++
++    // the columns at or above it, in ascending order
++    int n = 0;
++    for (int tile = 0; tile < ncols; tile += BLOCK_SIZE * PER) {
++        const int c0 = tile + tid * PER;
++        uint32_t key[PER];
++        bool     take[PER];
++        int      mine = 0;
++#pragma unroll
++        for (int j = 0; j < PER; ++j) {
++            key[j]  = c0 + j < ncols ? top_k_float_to_ordered(row_src[c0 + j]) : 0;
++            take[j] = c0 + j < ncols && key[j] >= low;
++            mine   += take[j];
++        }
++        int incl = mine;
++#pragma unroll
++        for (int off = 1; off < warp_size; off <<= 1) {
++            const int v = __shfl_up_sync(0xffffffff, incl, off, warp_size);
++            if (lane >= off) {
++                incl += v;
++            }
++        }
++        if (lane == warp_size - 1) {
++            wg[warp] = incl;
++        }
++        __syncthreads();
++        int pos = n + incl - mine;
++#pragma unroll
++        for (int w = 0; w < nwarps; ++w) {
++            const int v = wg[w];
++            if (w < warp) {
++                pos += v;
++            }
++            n += v;
++        }
++#pragma unroll
++        for (int j = 0; j < PER; ++j) {
++            if (take[j]) {
++                if (pos < CAP) {
++                    keys[pos] = key[j];
++                    cols[pos] = c0 + j;
++                }
++                ++pos;
++            }
++        }
++        __syncthreads();
++    }
++    if (n < k || n > CAP) {
++        top_k_r16_row<BLOCK_SIZE, false>(src, dst, ncols, k);
++        return;
++    }
++
++    top_k_select_smem<BLOCK_SIZE>(keys, st, n, k, 8);
++    const uint32_t thr  = st.prefix;
++    const uint32_t mask = st.mask;
++    const int      rank = st.rank;
++    const uint32_t lt   = (1u << lane) - 1;
++    int sel_before  = 0;
++    int ties_before = 0;
++    for (int tile = 0; tile < n; tile += BLOCK_SIZE) {
++        const int c = tile + tid;
++        const uint32_t key = c < n ? keys[c] & mask : 0;
++        const bool g = c < n && key >  thr;
++        const bool t = c < n && key == thr;
++        const uint32_t bg = __ballot_sync(0xffffffff, g);
++        const uint32_t bt = __ballot_sync(0xffffffff, t);
++        if (lane == 0) {
++            wg[warp] = __popc(bg);
++            wt[warp] = __popc(bt);
++        }
++        __syncthreads();
++        int g_before = __popc(bg & lt), t_before = __popc(bt & lt), g_tile = 0, t_tile = 0;
++#pragma unroll
++        for (int w = 0; w < nwarps; ++w) {
++            if (w < warp) {
++                g_before += wg[w];
++                t_before += wt[w];
++            }
++            g_tile += wg[w];
++            t_tile += wt[w];
++        }
++        const int ties_left = max(0, rank - ties_before);
++        if (g || (t && t_before < ties_left)) {
++            row_dst[sel_before + g_before + min(t_before, ties_left)] = cols[c];
++        }
++        sel_before  += g_tile + min(t_tile, ties_left);
++        ties_before += t_tile;
++        __syncthreads();
++    }
++}
++
+ static void top_k_radix_cuda(
+         ggml_cuda_pool & pool,
+         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+@@ -491,7 +733,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     static const bool kg_topk_wide = [] { const char * e = getenv("KG_TOPK_WIDE"); return e == nullptr || atoi(e) != 0; }();
+     if (kg_topk == 3 && kg_topk_wide && ncols <= 65536 && GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc) &&
+             !turing_mma_available(ggml_cuda_info().devices[device].cc)) {
+-        k_top_k_r16_oneblock<512, false><<<nrows, 512, 0, stream>>>(src0_d, dst_d, ncols, k);
++        static const bool kg_topk_sample = [] { const char * e = getenv("KG_TOPK_SAMPLE"); return e == nullptr || atoi(e) != 0; }();
++        if (kg_topk_sample && ncols >= 8192 && k <= 640) {
++            k_top_k_sampled<<<nrows, 512, 0, stream>>>(src0_d, dst_d, ncols, k);
++        } else {
++            k_top_k_r16_oneblock<512, false><<<nrows, 512, 0, stream>>>(src0_d, dst_d, ncols, k);
++        }
+         CUDA_CHECK(cudaGetLastError());
+         return;
+     }
+-- 
+2.39.5
+

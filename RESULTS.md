@@ -2139,6 +2139,18 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 | top-k, one block per row (10 calls) | 0 -> 2.03 | 0 -> 1.99 |
 | QSA attention | 0.60 -> 1.33 | 0.41 -> 1.01 |
 
+### 0102: indexer and top-k of a draft round at long context, +10.6 % at 98k (`bench/idxdec.cu`, `bench/topkdec.cu`, `ab138.sh` - `ab140.sh`, 2026-12-23)
+- Scores: `lightning_indexer_kernel_vec` takes one token per block, so both tokens of a round read all keys. New kernel (1 to 4 tokens): every warp has its
+  own keys, all tokens x 4 heads in registers, reduce-scatter over the lanes. 24640 keys, K40m / K40c: 1 token 0.115 / 0.110 -> 0.035 / 0.036 ms,
+  **2 tokens 0.218 / 0.206 -> 0.058 / 0.052**, 3 tokens 0.320 / 0.306 -> 0.127 / 0.095. At 2112 keys (8k context) 0.030 -> 0.014 with 16 instead of 32 keys per warp.
+- Top-k of rows that do not fit in shared memory: a sample of at most 2048 columns gives a bound a little below the k-th value (rank k/step plus 4 standard
+  deviations), one pass keeps the ~900 columns above it, exact selection among them. Fewer than k or more than 2048 (ties): the old 8 passes. Always exact,
+  same order. 2 rows of 24640, k 512: 0.211 -> **0.080 ms**; 1024 rows (prompt): 9.5 / 9.1 -> 3.7 / 3.0 ms. Checked on smooth, tied, -inf, constant and rising rows.
+  A warm start from the previous round (arXiv 2604.22312) is not needed any more: the sample costs little and has no state.
+- Server, 98k prompt: generation 58.7 -> **64.9 t/s**, same text (md5 `fce3d510`); 6 prompts 70.30 -> 70.19 (noise). pp4096 at depth 64k 350.3 / 351.2 -> 357.5 / 355.8
+  t/s (+1.7 %). TOP_K 534/534, LIGHTNING_INDEXER 292/292 on both cards. No spills. `KG_QSA_INDEX_DEC=0`, `KG_TOPK_SAMPLE=0` = old.
+- Profile at 95k: target model 29.44 / 28.09 -> 25.4 / 24.9 ms per round (24.9 / 23.6 at 1k). What is left of the growth is the QSA attention itself (1.3 / 1.0 ms).
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

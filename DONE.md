@@ -140,6 +140,7 @@ Closed items moved out of PLAN.md (open work stays there). Numbers and negatives
 
 ## Patch log (details in RESULTS.md)
 - 2026-12-23: slot save / restore tested across a restart: 98k tokens back in 4 s instead of ~7 minutes. No code needed.
+- 2026-12-23: **0102** indexer keys read once per round, top-k through a sampled bound: 98k context 58.7 -> 64.9 t/s (+10.6 %), prefill at 64k +1.7 %.
 - 2026-12-23: **0101** hc_post of prompt batches without divisions: prefill 356 -> 370 t/s (+4.0 %), bit-identical.
 - 2026-12-23: **0100** narrow SGEMMs split along K: prefill 351 -> 357 t/s (+1.6 %), KLD below the noise floor.
 - 2026-12-23: **0099** cuBLAS SGEMMs with the weight transposed: prefill 333 -> 353 t/s (+6.0 %), +5.0 % at 32k depth, KLD 0.000000.
