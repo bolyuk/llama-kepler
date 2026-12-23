@@ -1,11 +1,14 @@
 # Colab task: requantize the experts with fitting, and a sensitivity map
 
-Written 2026-12-23 for the session that runs the Colab. **Conditions to start: the MTP pilot has ended without a useful gain,
-and the owner said go in that session.** Budget: 197 units before the pilot, about 10-11 of them expected for the pilot.
+Written 2026-12-23 for the session that runs the Colab. **On hold.**
+**Correction (same day): the production experts were quantized with an importance matrix** (`quantize.imatrix.file` = unsloth's, 632 entries), and the
+source is known: repeating it with that matrix gives 99.8 % identical IQ4_XS blocks (`bench/exps-graft.cpp`). So variant (a) below is what we already
+have for today's types; only new types and variant (b) are open. Q4_K with this matrix is measured on the rig first, no Colab needed.
+
+Conditions to start: the MTP pilot has ended without a useful gain (it has), and the owner said go in that session. Budget: 197 units before the pilot, about 10-11 of them expected for the pilot.
 
 ## Why
-The experts are 17.9 GiB of the 31 GB model and most of its remaining quantization error. They were quantized plainly, as far as
-we can tell without an importance matrix. A better fit in the same formats costs no speed and no memory. It pays in t/s only
+The experts are 17.9 GiB of the 31 GB model and most of its remaining quantization error. A better fit in the same formats costs no speed and no memory. It pays in t/s only
 through a trade that the better quality allows:
 
 | step | per card | speed |

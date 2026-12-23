@@ -24,8 +24,8 @@ Checked against our code and RESULTS on 2026-12-23. "Measure" = the named check 
 | Q6-A smaller AllReduce wire for the prefill, -246 ms per 1024 tokens | right direction; the ceiling of half size is ~190 ms (RESULTS) | **done**: 0092, int16 +5.4 %; its claim that int8 per 32 values beats FP16 is refuted (KLD 0.0089 vs 0.0069) |
 | Q9-2 MTP head only on the end of a long prompt | the head runs over the whole prompt in ubatches of 128; the draft never needs all of it | **works with the start kept**: first 1024 + last 4096 tokens, prompts -6.6 % time, same generation speed (RESULTS) |
 | Q5-A union of the cell lists of neighbouring queries | its premise (75 % of the time is K/V decoding) does not fit our count: ~4.5-6 bytes of shared memory per FMA is the limit | measure the union size / 2051 for 2, 4, 8 queries |
-| Q4-A hot experts: decode once + SGEMM | needs experts with many tokens in one batch | measure tokens per expert at batch 1024 |
-| Q9-4 hot experts in Q4_K (~47 MiB) | needs a stable set of hot experts; a tensor has one format, so a split is work | measure the coverage of the top 50 |
+| Q4-A hot experts: decode once + SGEMM | the experts are skewed enough (59-67 % of the pairs in full tiles of 64), but cuBLAS is not faster than our kernel there | **closed**, RESULTS |
+| Q9-4 hot experts in Q4_K (~47 MiB) | top 50 cover 76-82 % of the second half of the same text | at most ~1.5 % per round and two formats in one tensor: not planned |
 | Q9-3 hc_post + norm in one prefill kernel, -40..-60 ms | plausible, estimate only | after the two above |
 | Q9-1 one cell list for all verify tokens | changes the result, needs a KLD run | later |
 | Q9-5 integer divisions in hot kernels | check the SASS | cheap, open |
@@ -43,6 +43,9 @@ Checked against our code and RESULTS on 2026-12-23. "Measure" = the named check 
 | does 0067 still need the reset of the graph cache on prefill | open |
 | `KG_HC_FUSE_DEPS` back in, so texts do not depend on the memory layout there | open; it was neutral in speed |
 | int16 wire turns NaN into 0 | not checked |
+| window of the draft head after a step back of more than 4096 tokens: it only has the first 1024 and the new ones | true from reading; test: long chat, back ~6k tokens, add ~200, compare the acceptance with `KG_MTP_WINDOW=0` |
+| gates used one 16k chunk of code | true; use code + prose + Russian and an error over chunks. Floor of a change in rounding order: 0.0012-0.0016 |
+| no joint KLD of decode kernels, sketch and the rest of the production settings | do it before the next deployment |
 | head after suffix drafts: 5+ tokens to catch up on, no cached graph, ~8 ms | split into fours: no gain (RESULTS), closed |
 
 ## v5 claims (research PDF of 2026-12-21, `research/2026-12-21-verify-cost-and-mtp-acceptance.pdf`)

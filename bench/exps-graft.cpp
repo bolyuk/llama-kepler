@@ -1,5 +1,6 @@
 // Copy a GGUF with the gate/up experts of some layers requantized from their BF16 originals (file from st_exps.py).
 // Prints the relative squared error against BF16 of the old and the new weights per layer (mean over all experts).
+// Same type as before: also the share of blocks that come out identical (is this the source and the importance matrix of the file?).
 // usage: exps-graft <in.gguf> <exps.bin> <type: q4_K | q8_0 | iq4_xs ...> <out.gguf | -> [imatrix.gguf]   ("-": errors only)
 // build: g++ -O3 -march=native -fopenmp -std=c++17 -I<llama>/ggml/include exps-graft.cpp -L<build>/bin -lggml-base -Wl,-rpath,<build>/bin
 #include "ggml.h"
@@ -41,8 +42,8 @@ int main(int argc, char ** argv) {
             std::vector<char> in(left), out(gguf_get_tensor_size(o, i)); rd(fi, at, in.data(), left); std::vector<ggml_bf16_t> w(2*K*R*E); rd(fb, s.first, w.data(), s.second);
             const float * im = nullptr; int64_t ime = 0;
             if (ictx) { ggml_tensor * m = ggml_get_tensor(ictx, (std::string(t->name) + ".in_sum2").c_str()); if (!m || m->ne[0] != K) die("imatrix", t->name); im = (const float *) m->data; ime = m->ne[1]; }
-            const size_t ri = left/(R*E), ro = out.size()/(R*E); double e0 = 0, e1 = 0, ss = 0; const auto from0 = ggml_get_type_traits(t->type)->to_float, from1 = ggml_get_type_traits(ty)->to_float;
-#pragma omp parallel for schedule(dynamic) reduction(+:e0,e1,ss)
+            const size_t ri = left/(R*E), ro = out.size()/(R*E); double e0 = 0, e1 = 0, ss = 0; int64_t same = 0; const size_t bs = ggml_type_size(ty); const auto from0 = ggml_get_type_traits(t->type)->to_float, from1 = ggml_get_type_traits(ty)->to_float;
+#pragma omp parallel for schedule(dynamic) reduction(+:e0,e1,ss,same)
             for (int64_t e = 0; e < E; ++e) {
                 std::vector<float> x(K*R), y(K*R); ggml_bf16_to_fp32_row(w.data() + (2*e + up)*K*R, x.data(), K*R);
                 std::vector<float> q; if (im) { q.assign(im + (ime == E ? e : 0)*K, im + (ime == E ? e : 0)*K + K); if (*std::max_element(q.begin(), q.end()) <= 0) q.clear(); }
@@ -50,8 +51,9 @@ int main(int argc, char ** argv) {
                 double a = 0, b = 0, c = 0; from0(in.data() + e*R*ri, y.data(), K*R); for (int64_t j = 0; j < K*R; ++j) { const double d = y[j] - x[j]; a += d*d; c += (double) x[j]*x[j]; }
                 from1(out.data() + e*R*ro, y.data(), K*R); for (int64_t j = 0; j < K*R; ++j) { const double d = y[j] - x[j]; b += d*d; }
                 e0 += a/c; e1 += b/c; ss += 1;
+                if (t->type == ty) for (size_t j = 0; j < R*ro; j += bs) same += !memcmp(in.data() + e*R*ri + j, out.data() + e*R*ro + j, bs);
             }
-            printf("%-28s %s %.5f  ->  %s %.5f\n", t->name, ggml_type_name(t->type), e0/ss, argv[3], e1/ss); fflush(stdout); ++nr;
+            printf("%-28s %s %.5f  ->  %s %.5f", t->name, ggml_type_name(t->type), e0/ss, argv[3], e1/ss); if (t->type == ty) printf("  identical blocks %.2f %%", 100.0*same*bs/out.size()); puts(""); fflush(stdout); ++nr;
             if (f && fwrite(out.data(), 1, out.size(), f) != out.size()) die("io"); pos += out.size();
         } else if (f) { fseeko(fi, at, SEEK_SET); for (pos += left; left; ) { const size_t k = std::min(left, buf.size()); if (fread(buf.data(), 1, k, fi) != k || fwrite(buf.data(), 1, k, f) != k) die("io"); left -= k; } }
         else pos += left;

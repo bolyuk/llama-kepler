@@ -4,9 +4,10 @@
 // Never blocks the host while kernels are queued: a deferred AllReduce (0046) spins until the peer card's half is launched,
 // so waiting for an event before that deadlocks. Finished events are polled; the blocking drain runs only at exit.
 // LD_PRELOAD kernel profiler: cudaEventRecord around every cudaLaunchKernel, per-kernel GPU time.
-// No CUDA graphs (launches inside a capture are passed through untimed). Env KPROF_SKIP = launches to ignore at start.
+// No CUDA graphs (launches inside a capture are passed through untimed). Env KPROF_SKIP = launches to ignore at start, KPROF_TRIG = file that switches timing on.
 #include <cuda_runtime.h>
 #include <dlfcn.h>
+#include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,7 +60,10 @@ extern "C" cudaError_t cudaLaunchKernel(const void * f, dim3 g, dim3 b, void ** 
     std::lock_guard<std::mutex> lk(mtx);
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(s, &cs);
-    if (cs != cudaStreamCaptureStatusNone || n_launch++ < skip) return real(f, g, b, args, sh, s);
+    // KPROF_TRIG = file: only time launches while it exists (looked up every 16 launches)
+    static const char * trig = getenv("KPROF_TRIG"); static bool live = !trig; static unsigned look = 0;
+    if (trig && look++ % 16 == 0) live = access(trig, F_OK) == 0;
+    if (cs != cudaStreamCaptureStatusNone || n_launch++ < skip || !live) return real(f, g, b, args, sh, s);
     const int dv = cur_dev();
     cudaEvent_t a = get_ev(dv), e = get_ev(dv);
     unsigned * ctr = gate_ctr(dv); const unsigned v = ++g_val[dv];

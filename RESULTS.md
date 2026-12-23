@@ -2095,6 +2095,15 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Memory: 11700 MiB at load, 12067 of 12206 at the end, no growth in the last part. No CUDA error. At most 67 / 76 C.
 - Production still runs the 0091 binaries.
 
+### Closed: hot experts of a prompt batch through cuBLAS (`bench/gemmbatch.cpp`, `extile.py`, `ab132.sh`, 2026-12-23)
+- Idea (v6 report, Q4-A): decode an expert with many tokens once to F32 and use SGEMM for them.
+- The skew is there. 1024 tokens, mean over 40 layers and 16 batches, code / Russian: 200 / 161 experts in use; 59 / 67 % of the token-expert pairs
+  sit in full tiles of 64 tokens, from 30 / 26 experts.
+- But `cublasSgemmBatched` on such tiles (256 x 2048 and 2048 x 256, 32 to 256 tokens wide) does 1.35 TFLOPS on the K40m and 1.5 on the K40c. For the 80
+  full tiles that is 4.0 ms per call plus the decode; the grouped kernel needs about 3.9 ms for them (its fit: 3.6 ms fixed + 1.8 TFLOPS). No gain.
+- The strided split of 0100 reaches 2.4 TFLOPS only with 1024 tokens per matrix; experts do not have that many.
+- The 50 most used experts per layer, chosen on the first half of a text, take 76 / 82 % of the pairs of the second half (top 10: 39 / 49 %).
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
