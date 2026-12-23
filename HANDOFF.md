@@ -24,7 +24,9 @@ between items; push after each finished item; everything (negatives too) goes in
   0091 (backups: `bin.bak-20261223-0088` with `/opt/llm/serve/mmproj.conf.bak-100k-ub512`, `bin.bak-20261223-0081` with `mmproj.conf.bak-40k`).
   98k-token prompt 390 s (251 t/s), then 56 t/s (with 0100: 305 s, 322 t/s, not deployed yet); 12064 of 12206 MiB at most, do not raise `-c`. F16 instead of q8_0 K/V fits up to about 60k (not measured since 0088).
 - **Back to 40k:** stop, `bin` <- the backup, drop-in <- the backup, daemon-reload, start (the old binaries also run without the q8_0 flags only).
-- gpu-watchdog (82 C kill, 90 C / nvidia-smi failure power-off) and gpu-fan run as units.
+- gpu-watchdog (82 C kill, 90 C / nvidia-smi failure power-off) and gpu-fan run as units. Since 2026-12-23 (owner's OK) the watchdog also sends SIGKILL to
+  what survives SIGTERM for 10 s, takes every process that uses a card, and restarts llama-server.service when `/slots` gives no answer for 180 s with a
+  busy card or 900 s otherwise. It does not watch servers on other ports. Source `tools/gpu-watchdog.sh`, old one `/usr/local/sbin/gpu-watchdog.sh.bak-20261223`.
 
 ## Baseline (0070 on the Xeon, 2026-12-21, `bench/hwab.sh`, log `/opt/llm/tmp/hwab.log`)
 server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55, p2 67.22), tg128 53.57, pp512 256.

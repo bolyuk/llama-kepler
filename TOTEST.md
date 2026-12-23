@@ -39,7 +39,7 @@ Checked against our code and RESULTS on 2026-12-23. "Measure" = the named check 
 | prefilter off with grammars | **done**, 0096 |
 | suffix window 32768 | **done**, 0097 |
 | suffix drafts off with probabilistic drafting | true; probabilistic is within noise of greedy (RESULTS), left alone |
-| `kg_ar_dt_exchange` waits without a limit; the watchdog sends SIGTERM only | true. A hang without heat goes unnoticed (90 C and a dead nvidia-smi power off). Change of the watchdog: owner decides |
+| `kg_ar_dt_exchange` waits without a limit; the watchdog sends SIGTERM only | **done** in the watchdog, 2026-12-23: SIGKILL after 10 s, hang detection over `/slots`. Tested with a frozen server: restarted. The wait itself is unchanged |
 | does 0067 still need the reset of the graph cache on prefill | open |
 | `KG_HC_FUSE_DEPS` back in, so texts do not depend on the memory layout there | open; it was neutral in speed |
 | int16 wire turns NaN into 0 | not checked |

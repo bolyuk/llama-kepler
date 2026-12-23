@@ -70,8 +70,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
        +0.0063 vs int8 for a 4-bit format on this model). K is more sensitive than V.
 14. [x] (2026-12-23: closed, the CPU split and the disk cost <= ~1 % of prefill, RESULTS) **PLE rows from mapped pinned host memory** (UVA, gathered in-kernel) instead of the CPU get_rows split;
        measure the CPU split first (the disk part is <= ~2 %, RESULTS).
-16. [ ] **Keep the last chat over a server restart** (tested 2026-12-23, RESULTS): `--slot-save-path` in the unit, save in `ExecStop`, restore in
-       `ExecStartPost`. Waits for the owner's word: chat texts would lie on the rig's disk.
+16. [x] **Keep the last chat over a server restart**: closed, the owner does not want it (2026-12-23). It works (RESULTS).
 26. [ ] **MTP head tuned on our own target** (owner has Google Colab, 2026-12-23). Code and recipe: github.com/zengjiajun0623/qwen4-mtp-chaintune (v3 / v5 of
        RESULTS): 2.6M generated tokens, 52M trained weights, < 1 h on an RTX 3090. Its author got nothing from tuning step 1 alone, the gain is in drafts
        2-4. So the aim is n-max 2 ahead of n-max 1 (today 3 % behind). v3 step 2 here: 0.45 / 0.77 = ~58 % accepted, the card says 69.5 % (English,
