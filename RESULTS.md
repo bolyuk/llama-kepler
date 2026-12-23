@@ -2182,6 +2182,13 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Tried again because the K40c lost its slow link. `-ts 49/51` already asks for 15.1 GB on the K40c: heads and expert groups round to large steps. Out of memory at any
   context. Together with the GDN-only split of 2026-12-18 (-2 to -4 %): **do not try again**, whatever the profile says about waiting.
 
+### 0103: conv window read in place for prompt batches, prefill +1.5 % (`ab146.sh`, 2026-12-23)
+- The fusion of concat + state store + ssm_conv + silu stopped at 32 tokens. Above that x was transposed into a concat (18 ms per 1024 tokens) and back through
+  shared memory in `ssm_conv_long_token_f32` (25 / 10 ms). New kernel over chunks of 32 tokens, one thread per channel, rows of x read as they are; the state is
+  written by a second launch, because the first chunk still reads the old one.
+- ms per 1024 tokens, K40m / K40c: 43 / 28 -> **5.4 / 5.5**. pp4096 off / on / on / off: 393.3 / **396.3 / 399.2** / 390.7 t/s. KLD on vs off exactly 0.
+  `KG_CONV_LONG=0` = old.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
