@@ -1936,6 +1936,55 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - The loss hardly depends on the window, so the length is not the main cause. Guess, not tested yet: the start of the sequence is missing.
   Next: first N + last W tokens (`ab116.sh`).
 
+### Draft head: the start and the end of a long prompt are enough (`bench/wintest.py`, `ab118.sh`, 2026-12-23)
+- The guess from `ab114` holds: with the first tokens kept, most of the acceptance comes back. Same test (3 x 24k tokens, 9 answers, texts identical in
+  every run), all on 0093:
+
+| the head sees | prompts, s | accepted: code / en / ru | generation t/s |
+|---|---|---|---|
+| all | 253.0 | 80.5 / 87.1 / 85.3 % | 64.56 |
+| first 64 + last 4096 | 235.5 | 77.4 / 83.1 / 84.2 % | 64.10 |
+| **first 1024 + last 4096** | **236.3 (-6.6 %)** | 79.4 / 85.6 / 85.3 % | **64.74** |
+| first 1024 + last 8192 | 240.2 | 78.7 / 85.8 / 84.9 % | 64.70 |
+
+- The lost point of acceptance is within the noise of ~520 rounds per group and does not show in t/s. Default from the next patch on.
+- "All" is the run with `KG_QSA_PP=128` (sparse kernel also for the head's prompt batches).
+
+### Tuned head v3 per kind of text: two drafts pay for code only (`bench/grouptest.py`, `ab117.sh`, `ab118.sh`, 2026-12-23)
+- Q4_K-expert model, temperature 0, 6 code / 3 English / 3 Russian prompts, t/s:
+
+| head, drafts | code | en | ru |
+|---|---|---|---|
+| stock, 1 (two runs) | 80.3 / 80.2 | 73.2 / 73.1 | 72.7 / 72.7 |
+| v3, 1 | 79.9 | 73.2 | 73.0 |
+| v3, 2 | **83.9** | 68.9 | 67.6 |
+| v3, 2, `KG_MTP_P_NEXT=0.6` | 83.3 | 69.2 | 68.0 |
+| v3, 2, `KG_MTP_P_NEXT=0.9` | 83.3 | 71.6 | 70.5 |
+| thinking on: stock, 1 | 76.6 | 71.3 | 71.9 |
+| thinking on: v3, 2 | 76.5 | 65.7 | 66.6 |
+
+- A round costs 24.4 ms with 1 draft and 32.6 ms with 2, so the second pays when both get accepted in more than ~60 % of the rounds.
+- `bench/mtpsim.py` replays the logged rounds (4570 without, 5379 with thinking) under other rules. A fixed limit on p(first) gets close (> 0.98: code 82.9,
+  text 73.2); p(first) x recent acceptance of the first token (mean over ~16 rounds) > 0.75 does best: code 83.3 (always two: 80.9), text 73.8 (always one: 71.8). Limit chosen on the same prompts.
+
+### 0094: indexer scores of prompt batches with tokens and heads in registers (`bench/idxpp.cu`, `ab118.sh`, `ab119.sh`, 2026-12-23)
+- The tile kernel needs 33 KB of shared memory per block, so one block fills an SMX on the K40m. The new kernel uses none: 2 tokens x 4 heads per warp,
+  4 dims per lane, 4 keys at once from the read-only cache, 4 warps of a block on the same keys.
+
+| ms per op, 1024 tokens | K40m | K40c |
+|---|---|---|
+| tile kernel | 20.65 | 10.15 |
+| **2 tokens, 4 keys, 4 warps, 512 keys per block, `__launch_bounds__(128, 6)`** | **8.92** | **8.05** |
+
+- Model, pp4096 at depth 32768, `-ub 1024`: 304.4 / 304.1 -> **309.8 / 310.2 t/s (+1.9 %)**. No new kernel with stack.
+- KLD over 8192 positions of a 16k context: 0.0012, same top 1 99.6 %. Yardstick (0092 on / off): 0.0020 / 99.4 %.
+- `KG_QSA_INDEX=0` restores the tile kernel. Decode is not touched (needs 64 tokens or more).
+
+### Swap the draft head without a second 33 GB file (`bench/mtp-tail.py`, 2026-12-23)
+- `blk.40.*` are the last 30 tensors of our files. The tool saves them (0.6 GB), writes the donor's block there and patches type and offset in the
+  header. Checked on `Mix-q4k-mtp-v3.gguf`: with the stock block in it header and tail equal `Mix-q4k.gguf`, after `restore` they equal the
+  original (sha256). A few seconds.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

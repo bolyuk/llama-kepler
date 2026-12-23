@@ -18,7 +18,7 @@ S = {g: [] for g in G}
 for r in (1, 2):
     for g, P in G.items():
         for p in P:
-            b = {"messages": [{"role": "user", "content": p}], "max_tokens": 512, "temperature": 0, "cache_prompt": False, "chat_template_kwargs": {"enable_thinking": False}}
+            b = {"messages": [{"role": "user", "content": p}], "max_tokens": 512, "temperature": 0, "cache_prompt": False, "chat_template_kwargs": {"enable_thinking": __import__("os").environ.get("GT_THINK") == "1"}}
             d = json.load(urllib.request.urlopen(urllib.request.Request(U + "/v1/chat/completions", json.dumps(b).encode(), {"Content-Type": "application/json"}), timeout=600))
             t = d["timings"]; m = d["choices"][0]["message"]
             if r == 2:

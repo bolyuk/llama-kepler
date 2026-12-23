@@ -1,0 +1,172 @@
+From d5542a1748b6d31c02cae0e38d1e944b0c24c4fe Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 13:03:12 +0000
+Subject: [PATCH] cuda: Kepler kernel for the indexer scores of prompt batches
+
+The tile kernel stages keys and queries in 33 KB of shared memory, so only one
+block at a time fits an SMX on cc 3.5. The new kernel keeps 2 tokens x 4 heads
+per warp in registers, 4 of the 128 dims per lane, and reads 4 keys at once from
+the read-only cache, no shared memory.
+
+One indexer op at 1024 tokens (bench/idxpp.cu): K40m 20.7 -> 8.9 ms, K40c
+10.2 -> 8.0 ms. 2x K40, Qwen4-35B-A3B, pp4096 at depth 32768, -ub 1024:
+304.2 -> 310.0 t/s (+1.9 %). KLD against the tile kernel at 16k context 0.0012,
+noise floor 0.0020.
+
+Used from 64 tokens on, KG_QSA_INDEX=0 restores the tile kernel.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-qsa.cu        | 101 ++++++++++++++++++++++++
+ ggml/src/ggml-cuda/kepler-qsa.cuh       |   4 +
+ ggml/src/ggml-cuda/lightning-indexer.cu |   6 ++
+ 3 files changed, 111 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/kepler-qsa.cu b/ggml/src/ggml-cuda/kepler-qsa.cu
+index d81be5394..3e3187cd9 100644
+--- a/ggml/src/ggml-cuda/kepler-qsa.cu
++++ b/ggml/src/ggml-cuda/kepler-qsa.cu
+@@ -232,3 +232,104 @@ void ggml_cuda_kepler_qsa_pp(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+         (int) rows->ne[0] - 1, (int) K->ne[2], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], V->nb[1], V->nb[2]);
+     CUDA_CHECK(cudaGetLastError());
+ }
++
++// Indexer scores of a prompt batch: score[token][key] = sum over 4 heads of w * relu(q . k) + mask.
++// The generic tile kernel stages keys and queries in 33 KB of shared memory, so only one block fits an SMX on cc 3.5. Here a warp
++// keeps 2 tokens x 4 heads in registers, 4 of the 128 dims per lane, and takes 4 keys at once from the read-only cache; the 32
++// partial products are reduced and scattered over the lanes in 5 shuffle steps. The 4 warps of a block walk the same keys, so the
++// cache serves most of the repeated reads. Benchmark: bench/idxpp.cu
++static constexpr int KI_D  = 128;
++static constexpr int KI_NH = 4;
++static constexpr int KI_T  = 2;   // tokens per warp
++static constexpr int KI_K  = 4;   // keys at once
++static constexpr int KI_W  = 4;   // warps per block
++static constexpr int KI_KV = 512; // keys per block
++
++static __global__ void __launch_bounds__(32*KI_W, 6) kepler_qsa_index_f16(
++        const char * GGML_CUDA_RESTRICT Q, const char * GGML_CUDA_RESTRICT K, const char * GGML_CUDA_RESTRICT W,
++        const char * GGML_CUDA_RESTRICT M, char * GGML_CUDA_RESTRICT dst, const int n_token, const int n_key,
++        const int64_t nbq1, const int64_t nbq2, const int64_t nbk2, const int64_t nbw1, const int64_t nbm1, const int64_t nb1) {
++    static_assert(KI_T*KI_K*KI_NH == 32, "one value per lane");
++    const int lane = threadIdx.x & 31;
++    const int t0   = (blockIdx.y*KI_W + (threadIdx.x >> 5))*KI_T;
++    if (t0 >= n_token) {
++        return;
++    }
++
++    // lane = key, token, head
++    const int h = lane % KI_NH;
++    const int t = min(t0 + lane/KI_NH % KI_T, n_token - 1);
++    const int k = lane/(KI_NH*KI_T);
++    const bool live = h == 0 && t == t0 + lane/KI_NH % KI_T;
++
++    float4 q[KI_T][KI_NH];
++#pragma unroll
++    for (int a = 0; a < KI_T; ++a) {
++#pragma unroll
++        for (int b = 0; b < KI_NH; ++b) {
++            q[a][b] = __ldg((const float4 *) (Q + min(t0 + a, n_token - 1)*nbq2 + b*nbq1) + lane);
++        }
++    }
++    const float w = __ldg((const float *) (W + t*nbw1) + h);
++    const half * m = (const half *) (M + t*nbm1);
++    float      * d = (float *) (dst + t*nb1);
++
++    const int k0 = blockIdx.x*KI_KV;
++    const int k9 = min(k0 + KI_KV, n_key);
++    for (int kk = k0; kk < k9; kk += KI_K) {
++        float4 x[KI_K];
++        float  s[32];
++#pragma unroll
++        for (int j = 0; j < KI_K; ++j) {
++            const uint2 r = __ldg((const uint2 *) (K + min(kk + j, n_key - 1)*nbk2) + lane);
++            half2 a, b;
++            *(uint32_t *) &a = r.x;
++            *(uint32_t *) &b = r.y;
++            const float2 fa = __half22float2(a);
++            const float2 fb = __half22float2(b);
++            x[j] = make_float4(fa.x, fa.y, fb.x, fb.y);
++        }
++#pragma unroll
++        for (int j = 0; j < KI_K; ++j) {
++#pragma unroll
++            for (int a = 0; a < KI_T; ++a) {
++#pragma unroll
++                for (int b = 0; b < KI_NH; ++b) {
++                    s[(j*KI_T + a)*KI_NH + b] = q[a][b].x*x[j].x + q[a][b].y*x[j].y + q[a][b].z*x[j].z + q[a][b].w*x[j].w;
++                }
++            }
++        }
++        kq_scatter<16>(s, lane);
++        float r = fmaxf(s[0], 0.0f)*w;
++        r += __shfl_xor(r, 1);
++        r += __shfl_xor(r, 2);
++        if (live && kk + k < n_key) {
++            d[kk + k] = r + __half2float(__ldg(m + kk + k));
++        }
++    }
++}
++
++bool ggml_cuda_kepler_qsa_index_supported(const ggml_tensor * dst, int cc) {
++    static const bool on = !getenv("KG_QSA_INDEX") || atoi(getenv("KG_QSA_INDEX")) != 0;
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * w = dst->src[2];
++    const ggml_tensor * m = dst->src[3];
++    return on && GGML_CUDA_CC_IS_NVIDIA(cc) && cc < 500 && k->type == GGML_TYPE_F16 && q->ne[0] == KI_D && q->ne[1] == KI_NH &&
++        q->ne[2] >= 64 && q->ne[3] == 1 && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && k->nb[2] % 8 == 0 &&
++        (uintptr_t) q->data % 16 == 0 && (uintptr_t) k->data % 8 == 0 && m->ne[1] >= q->ne[2] && w->ne[1] >= q->ne[2];
++}
++
++void ggml_cuda_kepler_qsa_index(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * w = dst->src[2];
++    const ggml_tensor * m = dst->src[3];
++    const int n_token = q->ne[2];
++    const int n_key   = k->ne[2];
++    const dim3 grid((n_key + KI_KV - 1)/KI_KV, (n_token + KI_T*KI_W - 1)/(KI_T*KI_W));
++    kepler_qsa_index_f16<<<grid, 32*KI_W, 0, ctx.stream()>>>(
++        (const char *) q->data, (const char *) k->data, (const char *) w->data, (const char *) m->data, (char *) dst->data, n_token, n_key,
++        q->nb[1], q->nb[2], k->nb[2], w->nb[1], m->nb[1], dst->nb[1]);
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/ggml/src/ggml-cuda/kepler-qsa.cuh b/ggml/src/ggml-cuda/kepler-qsa.cuh
+index 02db39f3c..f4c7a1afe 100644
+--- a/ggml/src/ggml-cuda/kepler-qsa.cuh
++++ b/ggml/src/ggml-cuda/kepler-qsa.cuh
+@@ -4,3 +4,7 @@
+ // Kepler (cc < 5.0), prompt batches: sparse QSA attention over cell lists with K/V in q8_0, see kepler-qsa.cu
+ bool ggml_cuda_kepler_qsa_pp_supported(const ggml_tensor * dst, int cc);
+ void ggml_cuda_kepler_qsa_pp(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// Kepler, prompt batches: indexer scores (ggml_lightning_indexer with 4 heads x 128 dims, F16 keys)
++bool ggml_cuda_kepler_qsa_index_supported(const ggml_tensor * dst, int cc);
++void ggml_cuda_kepler_qsa_index(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
+index 250d942e2..59fc21ab8 100644
+--- a/ggml/src/ggml-cuda/lightning-indexer.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer.cu
+@@ -3,6 +3,7 @@
+ #include "fattn-vec-quant.cuh"
+ #include "convert.cuh"
+ #include "mma.cuh"
++#include "kepler-qsa.cuh"
+ 
+ // tokens scored per block by the tile kernel
+ #define LIGHTNING_INDEXER_TILE_TOKENS 8
+@@ -550,6 +551,11 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+     const int device = ggml_cuda_get_device();
+     const int cc     = ggml_cuda_info().devices[device].cc;
+ 
++    if (ggml_cuda_kepler_qsa_index_supported(dst, cc)) {
++        ggml_cuda_kepler_qsa_index(ctx, dst);
++        return;
++    }
++
+     if (n_embd == 128 && n_head == 64) {
+         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
+             constexpr int K_VECS_PER_BLOCK = 32;
+-- 
+2.39.5
+
