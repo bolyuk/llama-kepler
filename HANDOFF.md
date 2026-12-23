@@ -7,7 +7,7 @@ between items; push after each finished item; everything (negatives too) goes in
 ## Rig state
 - gpu-rig 10.0.1.174, user bolyuk0. Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0 PCIe Gen3 x16, K40c (cc 3.7, GK210) CPU 00:06.0 Gen2 x4. Driver 470.256.02, CUDA 11.8.
-- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0088, clean; build-rig is built from it. The old q8r_exact
+- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0089, clean; build-rig is built from it. The old q8r_exact
   WIP is dropped (negative), diff in `patches/wip-0071-q8r-exact.diff`.
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
@@ -41,8 +41,8 @@ server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55,
 
 ## Next, in order
 0. **PLAN item 0: longer context** (owner, 2026-12-23): 100k reached with 0083-0088, flags `-c 102400 -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0`.
-1. More kernels with cold instruction caches (RESULTS, 0081): GDN (`bench/cold3.cu`), AllReduce + hc_post + norm (`bench/arhc.cu`), hc_post
-   split, ssm_conv_state, settings for 1 and 4 tokens. Benchmark with `bench/cold.cuh`. v3 with 2 drafts is 3.0 % behind after 0081.
+1. More kernels with cold instruction caches (RESULTS, 0081): GDN done (0089), AllReduce + hc_post closed. Open: hc_post split,
+   ssm_conv_state, settings for 1 and 4 tokens. Benchmark with `bench/cold.cuh`. v3 with 2 drafts is 3.0 % behind after 0081.
 2. BF16 items once the download is complete.
 3. Then PLAN.md queue.
 

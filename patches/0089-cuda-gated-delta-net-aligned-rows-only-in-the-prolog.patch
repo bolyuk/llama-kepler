@@ -1,0 +1,182 @@
+From 0ec8317358d0258f4ec6a68a141ef9cf6897e015 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 06:12:27 +0000
+Subject: [PATCH] cuda: gated delta net, aligned rows only in the prologue
+ kernel
+
+The kernel with the prologue is only used for S_v 128, where every row it
+reads or writes starts at a 16-byte boundary: the launcher asserts it and the
+second code path is gone (the instruction cache is cold at every launch, so
+unused code between used code costs time). k and the kept k are read and
+stored as float4, q is loaded in the output loop, which needs fewer registers.
+
+K40m 48.9/54.3/58.6 -> 46.3/49.8/51.6 us, K40c 39.9/42.9/45.2 -> 35.3/37.9/39.7 us
+(cold, 0/1/2 pending tokens), results bit-identical.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/gated_delta_net.cu | 77 ++++++++++++++++++++++-----
+ 1 file changed, 63 insertions(+), 14 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index d8addd1be..ed04fb5ef 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -142,7 +142,9 @@ gated_delta_net_cuda(const float * q,
+     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
+ 
+     ggml_cuda_pdl_sync();
+-    if (v4 && (uintptr_t) curr_state % 16 == 0) {
++    // the launcher has checked that all rows are 16-byte aligned: no second code path (the code is fetched from DRAM at every launch)
++    constexpr bool al = prologue;
++    if (al || (v4 && (uintptr_t) curr_state % 16 == 0)) {
+ #pragma unroll
+         for (int r = 0; r < rows_per_lane; r += 4) {
+             const float4 t = *(const float4 *) (curr_state + idx(r));
+@@ -172,9 +174,17 @@ gated_delta_net_cuda(const float * q,
+             const float   beta_val = pgb[(rep.n_pend + t) * rep.sg2];
+ 
+             float k_reg[rows_per_lane];
++            if (al) {
+ #pragma unroll
+-            for (int r = 0; r < rows_per_lane; r++) {
+-                k_reg[r] = k_t[idx(r)];
++                for (int r = 0; r < rows_per_lane; r += 4) {
++                    const float4 t4 = *(const float4 *) (k_t + idx(r));
++                    k_reg[r] = t4.x; k_reg[r + 1] = t4.y; k_reg[r + 2] = t4.z; k_reg[r + 3] = t4.w;
++                }
++            } else {
++#pragma unroll
++                for (int r = 0; r < rows_per_lane; r++) {
++                    k_reg[r] = k_t[idx(r)];
++                }
+             }
+ 
+             float g_reg[rows_per_lane];
+@@ -225,9 +235,16 @@ gated_delta_net_cuda(const float * q,
+         }
+ 
+         if (rep.keep) {
++            if (al) {
+ #pragma unroll
+-            for (int r = 0; r < rows_per_lane; r++) {
+-                state[col * S_v + idx(r)] = s_shard[r];
++                for (int r = 0; r < rows_per_lane; r += 4) {
++                    *(float4 *) (state + col * S_v + idx(r)) = make_float4(s_shard[r], s_shard[r + 1], s_shard[r + 2], s_shard[r + 3]);
++                }
++            } else {
++#pragma unroll
++                for (int r = 0; r < rows_per_lane; r++) {
++                    state[col * S_v + idx(r)] = s_shard[r];
++                }
+             }
+         }
+     }
+@@ -246,13 +263,15 @@ gated_delta_net_cuda(const float * q,
+         // Cache k and q in registers
+         float k_reg[rows_per_lane];
+         float q_reg[rows_per_lane];
+-        if (v4 && (uintptr_t) k_t % 16 == 0 && (uintptr_t) q_t % 16 == 0) {
++        if (al || (v4 && (uintptr_t) k_t % 16 == 0 && (uintptr_t) q_t % 16 == 0)) {
+ #pragma unroll
+             for (int r = 0; r < rows_per_lane; r += 4) {
+                 const float4 tk = *(const float4 *) (k_t + idx(r));
+-                const float4 tq = *(const float4 *) (q_t + idx(r));
+                 k_reg[r] = tk.x; k_reg[r + 1] = tk.y; k_reg[r + 2] = tk.z; k_reg[r + 3] = tk.w;
+-                q_reg[r] = tq.x; q_reg[r + 1] = tq.y; q_reg[r + 2] = tq.z; q_reg[r + 3] = tq.w;
++                if (!al) { // else: loaded by the output loop, which needs fewer registers
++                    const float4 tq = *(const float4 *) (q_t + idx(r));
++                    q_reg[r] = tq.x; q_reg[r + 1] = tq.y; q_reg[r + 2] = tq.z; q_reg[r + 3] = tq.w;
++                }
+             }
+         } else {
+ #pragma unroll
+@@ -263,7 +282,7 @@ gated_delta_net_cuda(const float * q,
+             }
+         }
+ 
+-        [[maybe_unused]] float g_log = 0.0f;
++        [[maybe_unused]] float g_log = 0.0f, q_scale = 1.0f;
+         if constexpr (!KDA) {
+             g_log = *g_t;
+         }
+@@ -276,9 +295,12 @@ gated_delta_net_cuda(const float * q,
+             for (int r = 0; r < rows_per_lane; r++) {
+                 k_reg[r]  = scale_k * k_reg[r];
+                 k_reg[r] *= rep.qk_scale;
+-                q_reg[r]  = scale_q * q_reg[r];
+-                q_reg[r] *= rep.qk_scale;
++                if (!al) {
++                    q_reg[r]  = scale_q * q_reg[r];
++                    q_reg[r] *= rep.qk_scale;
++                }
+             }
++            q_scale = scale_q;
+ 
+             beta_val = 1.0f / (1.0f + expf(-beta_val));
+ 
+@@ -292,9 +314,16 @@ gated_delta_net_cuda(const float * q,
+                 const bool first = threadIdx.y == 0 && col_in_warp == 0;
+                 if (first && st_k) {
+                     float * dk = rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + iq1 * S_v;
++                    if (al) {
++#pragma unroll
++                        for (int r = 0; r < rows_per_lane; r += 4) {
++                            *(float4 *) (dk + idx(r)) = make_float4(k_reg[r], k_reg[r + 1], k_reg[r + 2], k_reg[r + 3]);
++                        }
++                    } else {
+ #pragma unroll
+-                    for (int r = 0; r < rows_per_lane; r++) {
+-                        dk[idx(r)] = k_reg[r];
++                        for (int r = 0; r < rows_per_lane; r++) {
++                            dk[idx(r)] = k_reg[r];
++                        }
+                     }
+                 }
+                 if (lane_in_col == 0) {
+@@ -324,6 +353,20 @@ gated_delta_net_cuda(const float * q,
+             // fused: S[i][col] = g * S[i][col] + k[i] * delta[col]
+             // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
+             float attn_partial = 0.0f;
++            if (al) {
++#pragma unroll
++                for (int r = 0; r < rows_per_lane; r += 4) {
++                    const float4 tq = *(const float4 *) (q_t + idx(r));
++                    q_reg[r] = tq.x; q_reg[r + 1] = tq.y; q_reg[r + 2] = tq.z; q_reg[r + 3] = tq.w;
++#pragma unroll
++                    for (int u = r; u < r + 4; u++) {
++                        q_reg[u]    = q_scale * q_reg[u];
++                        q_reg[u]   *= rep.qk_scale;
++                        s_shard[u]  = g_val * s_shard[u] + k_reg[u] * delta_col;
++                        attn_partial += s_shard[u] * q_reg[u];
++                    }
++                }
++            } else
+ #pragma unroll
+             for (int r = 0; r < rows_per_lane; r++) {
+                 s_shard[r]  = g_val * s_shard[r] + k_reg[r] * delta_col;
+@@ -427,7 +470,7 @@ gated_delta_net_cuda(const float * q,
+         if (replay && rep.keep) {
+             return;
+         }
+-        if (v4 && (uintptr_t) state % 16 == 0) {
++        if (al || (v4 && (uintptr_t) state % 16 == 0)) {
+ #pragma unroll
+             for (int r = 0; r < rows_per_lane; r += 4) {
+                 *(float4 *) (state + col * S_v + idx(r)) = make_float4(s_shard[r], s_shard[r + 1], s_shard[r + 2], s_shard[r + 3]);
+@@ -473,6 +516,12 @@ static void launch_gated_delta_net(
+     if constexpr (!KDA && !keep_rs_t) {
+         if (prologue) {
+             GGML_ASSERT(S_v == 128);
++            const auto a16 = [](const void * p, int64_t s1, int64_t s2, int64_t s3) {
++                return (uintptr_t) p % 16 == 0 && s1 % 4 == 0 && s2 % 4 == 0 && s3 % 4 == 0;
++            };
++            GGML_ASSERT(a16(q_d, sq1, sq2, sq3) && a16(k_d, sq1, sq2, sq3) && a16(s_d, 0, 0, 0) && a16(state_d, state_slot_stride, 0, 0));
++            GGML_ASSERT(!replay || a16(rep.pk, rep.sk1, rep.sk2, rep.sk3));
++            GGML_ASSERT(!replay || a16(rep.st[0], 0, rep.st2[0], rep.st3[0]));
+             ggml_cuda_kernel_launch(gated_delta_net_cuda<128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
+                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+-- 
+2.39.5
+

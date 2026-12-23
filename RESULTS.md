@@ -1758,6 +1758,33 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - **`-c 102400` passes the full test** with the image projector: 11644 MiB at load, 12057 at the end (149 left). 98k-token prompt 500 s
   (196 t/s), then 55.4 t/s, word found; image before and after; state test; 40 varied requests; 69.0 / 69.5 t/s on the 6 prompts.
 
+### Patch 0089: GDN kernel without the unaligned path, +0.85 % (2026-12-23)
+- With the prologue the kernel runs only for S_v 128, where all rows are 16-byte aligned: the launcher asserts it, the second code path is
+  gone. k and the kept k as float4, q loaded inside the output loop. The gain is less code to fetch (the instruction cache is cold).
+- Cold, us per launch, 0 / 1 / 2 pending tokens (`bench/cold3v.cu`): K40m 48.9 / 54.3 / 58.6 -> **46.3 / 49.8 / 51.6**, K40c 39.9 / 42.9 /
+  45.2 -> **35.3 / 37.9 / 39.7**. Without the change to q: K40m the same, K40c 1 us slower. 2 or 8 columns per warp: worse on both.
+- Server, 6 prompts, twice each: **68.94 / 68.98 -> 69.51 / 69.58 t/s**, 25.45 -> 25.25 ms per round, all texts the same.
+- Bit-identical: all logprobs of 4 x 160 tokens after ~9k-token prompts (`KG_HC_FUSE=0`).
+
+### Negative: another AllReduce + hc_post kernel (`bench/arhc.cu`, 2026-12-23)
+- Loops instead of unrolled sums, 0 / 1 / one per token helper blocks that load the code early. The production kernel is the fastest or
+  within noise everywhere: cold 17.1 / 17.9 / 19.3 us (1 / 2 / 3 tokens) on the K40m, 24.8 / 35.6 / 46.0 on the K40c; the others 0-2.5 us
+  slower. Closed.
+
+### Where the VRAM goes at 100k (2026-12-23)
+- Per card, `-c 102400`, K/V q8_0, batch 512, image projector on the CPU. MiB:
+
+| part | MiB |
+|---|---|
+| model | 10365 |
+| K/V + indexer cache + GDN state | 531 + 65 + 35 |
+| compute buffer, target | 150 |
+| draft context (K/V 60, compute 128, rest overhead) | ~308 |
+| scratch pools (dequantised weights in the prefill) | 64 + 32 |
+| captured CUDA graphs (~120) | ~190 |
+
+- From load to the end of the full test it grows by 350-410 MiB: pools, captured graphs and what the first run allocates.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
