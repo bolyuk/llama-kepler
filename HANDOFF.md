@@ -12,7 +12,7 @@ between items; push after each finished item; everything (negatives too) goes in
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
   /health): frozen binaries in `/opt/llm/serve/bin` (`/opt/llm/serve/VERSION`), env adds `KG_Q8R_EXACT=0`, port 8080,
-  alias `qwen4-35b-a3b`, `-c 32768 -np 1`, MTP n-max 1. Holds ~11.6 GB VRAM per card -> **`sudo systemctl stop
+  alias `qwen4-35b-a3b`, `-c 40960 -np 1` (drop-in, below), MTP n-max 1. Holds ~11.6 GB VRAM per card -> **`sudo systemctl stop
   llama-server` before any benchmark**, start it again afterwards. Started 2026-12-22 23:30 for the owner to test. Frozen binaries = 0081 since 2026-12-22
   (previous ones in `/opt/llm/serve/bin.bak-20261222-0076`). Update = stop, copy
   `llama-server` + `lib*.so*` from build-rig/bin into /opt/llm/serve/bin, start.
@@ -22,6 +22,9 @@ between items; push after each finished item; everything (negatives too) goes in
   MTP keep their speed (72.7 / 75.9 t/s). `libggml-cpu` in `serve/bin` is an AVX + F16C build of the same tree
   (`/opt/llm/tmp/build-cpuavx`), the build-rig one has no AVX; the old file is `/opt/llm/serve/libggml-cpu.so.1.2.0.sse-bak`.
   **A plain copy from build-rig overwrites it.**
+- **Context 40960 since 2026-12-23** (same drop-in, 32k version in `/opt/llm/serve/mmproj.conf.bak-32k`) + `--no-reasoning-preserve`.
+  38.5k-token prompt ok (159 t/s, 242 s), 58 t/s at that depth, 40 varied requests ok, 12107 of 12206 MiB at most: do not raise it
+  before PLAN item 0.
 - gpu-watchdog (82 C kill, 90 C / nvidia-smi failure power-off) and gpu-fan run as units.
 
 ## Baseline (0070 on the Xeon, 2026-12-21, `bench/hwab.sh`, log `/opt/llm/tmp/hwab.log`)
@@ -39,6 +42,7 @@ server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55,
   71.5 / 75.9 t/s in a first check with the unit's settings.
 
 ## Next, in order
+0. **PLAN item 0: longer context** (owner, 2026-12-23), starts when the owner is done testing the server.
 1. More kernels with cold instruction caches (RESULTS, 0081): GDN (`bench/cold3.cu`), AllReduce + hc_post + norm (`bench/arhc.cu`), hc_post
    split, ssm_conv_state, settings for 1 and 4 tokens. Benchmark with `bench/cold.cuh`. v3 with 2 drafts is 3.0 % behind after 0081.
 2. BF16 items once the download is complete.

@@ -29,6 +29,19 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
   Past that only with the "approach change" stages below (~13-14 ms -> ~70 plain / ~80 MTP).
 
 ## Queue (open, in order)
+0. [ ] **Longer context (owner, 2026-12-23), before more speed work.** 40k is the limit now (12074-12107 of 12206 MiB per card).
+       Cost per 1k tokens and card: 16.5 MiB = KV f16 11 (11 QSA layers x 2 heads x 256 x K+V, split over the cards) + indexer cache
+       5.5 (mirrored). Checked: 32k -> 40k took 133 MiB at load. All sizes below are calculated, not measured.
+   - [ ] a. **Compact indexer cache, no quality change, ~56k.** `build_qsa_sel` keeps raw key | pooled key (2 x 128 f16) for every token.
+         Pooled keys are needed for 1 row in 4 only, raw keys only for the open block and for blocks that get regrouped.
+         Store pooled rows by block + a small window of raw keys: 5.5 -> ~0.7 MiB per 1k. Check rollback (MTP rejects),
+         context checkpoints, prompt cache save / restore, and the fused kernel of 0069 (`kepler_qsa_kpool_update_f32_f16`).
+         Done when: same texts as before at 32k, 38k needle prompt ok.
+   - [ ] b. **KV q8_0, ~58k alone, ~90-100k with a.** Needs q8_0 rows in the sparse FA (item 13). KLD run needed.
+   - [ ] c. **Drop duplicate router weights**, ~80 MiB per card (~+10k with a + b): the F32 `ffn_gate_inp` stays in VRAM next to its F16
+         copy (0061). Check first that nothing reads the F32 one any more.
+   - [ ] d. Then: speed below 40k depth, prefill time of a full context (38.5k took 242 s, 159 t/s), new `-c` for the server.
+   - Last resort, only on the owner's word: smaller experts (quality), K80 (PSU, cooling, no 4-way split of `ffn_down_exps`).
 5. [~] (2026-12-18: tested `kepler_qsa_dec_v2` [`B=4` double-buffered 8 KB smem, `NSPLITS=60/30`, all 4 kernels `STACK:0`]
        in `fattn-tile.cuh` vs post-`0049` `flash_attn_tile` [`nbatch_K=64`]: neutral within noise — `tg128 @ d8192`
        `47.82 vs 47.67 t/s` [-0.3 %], `tg128 @ d16384` `45.11 vs 45.21 t/s` [+0.2 %]; after `0049`+`0056..0066`,
@@ -49,7 +62,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
        - **selective `sm_37` fatbin** ONLY for register-heavy kernels (`q6_K_kq`, `q8r_t2 NC=3..4`, `flash_attn_tile`)
          so K40c (`cc 3.7`) uses its 131K regs / 112 KB smem (already verified neutral on MoE GEMV).
 12. [ ] **Prefill**: server `-ub 1024/2048` (grouped MoE GEMM amortizes better; +20-25 % pp on the 8-layer slice), VRAM.
-13. [ ] **KV q8_0 / q4_0 for longer context** (48k is the f16 limit): only the 10 attention layers have a growing KV.
+13. [ ] (now item 0b) **KV q8_0 / q4_0 for longer context** (48k was the f16 limit in 2026-12-16 builds, 40k since 0081): only the 10 attention layers have a growing KV.
        Note: the QSA sparse FA path (0018) requires F16 K/V - check which path runs, may need a q8_0 rows instance.
        Quality reference (basalt `docs/precision/qwen4-35b-a3b.md`, this model): KV int8 vs fp16 KLD +0.0016 chat /
        +0.0006 multilingual, top-1 unchanged. 4-bit: their number (+0.0063 vs int8) is for nvfp4 after a FWHT-256
