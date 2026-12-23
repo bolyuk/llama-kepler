@@ -30,7 +30,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
   Past that only with the "approach change" stages below (~13-14 ms -> ~70 plain / ~80 MTP).
 
 ## Queue (open, in order)
-0. [ ] **Longer context (owner, 2026-12-23), before more speed work.** 40k is the limit now (12074-12107 of 12206 MiB per card).
+0. [x] **Longer context (owner, 2026-12-23), before more speed work.** 40k is the limit now (12074-12107 of 12206 MiB per card).
        Cost per 1k tokens and card: 16.5 MiB = KV f16 11 (11 QSA layers x 2 heads x 256 x K+V, split over the cards) + indexer cache
        5.5 (mirrored). Checked: 32k -> 40k took 133 MiB at load. All sizes below are calculated, not measured.
    - [x] a. (0082, 2026-12-23: 56k runs, 52 MiB left) **Compact indexer cache, no quality change, ~56k.** `build_qsa_sel` keeps raw key | pooled key (2 x 128 f16) for every token.

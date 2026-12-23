@@ -2089,6 +2089,12 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - KLD over 8192 positions of a 16k context 0.001565, same top 1 99.524 % (yardstick 0.0020 / 99.4 %).
 - Splitting the tokens instead of K is slower. Wider weights (2048 rows and more) lose with the split. `KG_GEMM_SPLIT=0` = before.
 
+### Full 100k check of 0100 with the production settings (`bench/ab131.sh`, 2026-12-23)
+- Same settings and test as for 0001-0091 above. **98k-token prompt 390 -> 305 s (251 -> 322 t/s)**, then 57.4 t/s at that depth (56.1),
+  secret word found. 6 prompts 69.61 and, after everything else, 70.01 t/s. Both images described correctly, 40 of 40 varied requests ok.
+- Memory: 11700 MiB at load, 12067 of 12206 at the end, no growth in the last part. No CUDA error. At most 67 / 76 C.
+- Production still runs the 0091 binaries.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

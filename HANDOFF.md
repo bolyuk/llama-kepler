@@ -22,7 +22,7 @@ between items; push after each finished item; everything (negatives too) goes in
   plain copy of its libraries is fine.
 - **Context 102400 since 2026-12-23 05:50** (same drop-in) with `-ub 1024 --spec-draft-n-ubatch 128 -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0`, frozen binaries
   0091 (backups: `bin.bak-20261223-0088` with `/opt/llm/serve/mmproj.conf.bak-100k-ub512`, `bin.bak-20261223-0081` with `mmproj.conf.bak-40k`).
-  98k-token prompt 390 s (251 t/s), then 56 t/s; 12064 of 12206 MiB at most, do not raise `-c`. F16 instead of q8_0 K/V fits up to about 60k (not measured since 0088).
+  98k-token prompt 390 s (251 t/s), then 56 t/s (with 0100: 305 s, 322 t/s, not deployed yet); 12064 of 12206 MiB at most, do not raise `-c`. F16 instead of q8_0 K/V fits up to about 60k (not measured since 0088).
 - **Back to 40k:** stop, `bin` <- the backup, drop-in <- the backup, daemon-reload, start (the old binaries also run without the q8_0 flags only).
 - gpu-watchdog (82 C kill, 90 C / nvidia-smi failure power-off) and gpu-fan run as units.
 
@@ -42,7 +42,7 @@ server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55,
 0. **PLAN item 0: longer context** (owner, 2026-12-23): 100k reached with 0083-0088, flags `-c 102400 -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0`.
 1. More kernels with cold instruction caches (RESULTS, 0081): GDN done (0089), AllReduce + hc_post closed. Open: hc_post split,
    ssm_conv_state, settings for 1 and 4 tokens. Benchmark with `bench/cold.cuh`. v3 with 2 drafts is ahead on code without thinking only (RESULTS, 0098).
-2. BF16 items once the download is complete.
+2. TOTEST "v6 claims" and "From the code review": the named checks. Colab: MTP pilot running; next task for it `research/colab-requant-task.md`.
 3. Then PLAN.md queue.
 
 ## Conventions that bit before

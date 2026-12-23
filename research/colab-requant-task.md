@@ -1,0 +1,65 @@
+# Colab task: requantize the experts with fitting, and a sensitivity map
+
+Written 2026-12-23 for the session that runs the Colab. **Conditions to start: the MTP pilot has ended without a useful gain,
+and the owner said go in that session.** Budget: 197 units before the pilot, about 10-11 of them expected for the pilot.
+
+## Why
+The experts are 17.9 GiB of the 31 GB model and most of its remaining quantization error. They were quantized plainly, as far as
+we can tell without an importance matrix. A better fit in the same formats costs no speed and no memory. It pays in t/s only
+through a trade that the better quality allows:
+
+| step | per card | speed |
+|---|---|---|
+| gate/up of layers 0-23: IQ4_XS -> Q4_K | +237 MiB | -1.9 % ms per round (measured) |
+| down of layers 24-39: Q5_K -> Q4_K | about -256 MiB (computed) | not measured, fewer bytes to read |
+
+Together they fit into today's memory (12067 of 12206 MiB used at 100k). The second step costs quality today; a fit has to earn it back.
+
+## What we have
+- Originals: the BF16 safetensors (23 shards) of the same abliterated model the pilot runs on. Do not use another base model.
+- Experts per layer: 256, gate and up [2048 -> 512], down [512 -> 2048]. In the safetensors gate and up are one tensor,
+  `model.language_model.layers.N.mlp.experts.gate_up_proj`, [256, 1024, 2048], gate = first 512 rows.
+- Formats in production:
+
+| layers | gate, up | down |
+|---|---|---|
+| 0-23 | IQ4_XS | Q4_K |
+| 24-39 | Q4_K | Q5_K |
+| 40 (draft head) | Q5_K | Q5_K, leave alone |
+
+- Reference numbers for gate/up of layers 0-23 against Q8_0 experts, 6 x 2048 tokens: IQ4_XS KLD 0.0198 +- 0.0007, plain
+  Q4_K 0.0196 +- 0.0009. Relative squared weight error 0.0061 and 0.0054. So a 13 % smaller weight error did not show in the KLD:
+  **judge by the KLD of the output, not by the weight error.**
+
+## Part 1: fitted experts, small first
+1. Layers 0, 12 and 23, gate and up, target **Q4_K**, plus down of layers 24, 32 and 39, target **Q4_K**.
+2. Two variants from the same activations: (a) importance matrix per expert (mean of squared inputs) with the normal ggml
+   quantizer; (b) learned rounding (AutoRound style: rounding offsets and scales trained on the output error of the expert),
+   with the result written into real Q4_K blocks, including their 6-bit scales and minima. Skip (b) if (a) already does it.
+3. Experts that see few calibration tokens: fall back to the plain fit and report how many there were.
+4. Calibration text: code, English and Russian, with and without thinking, in the chat template. **Not** wikitext-2 test,
+   not Russian Wikipedia: those are in our test set. Keep a held-out part of your own.
+5. Check on Colab: KLD of the whole model against BF16 with only these tensors replaced: plain vs (a) vs (b), on held-out text,
+   per language, with the standard error over chunks.
+6. **Go on to all layers only if** the KLD added by these tensors drops by at least 20 % against the plain fit and the difference is
+   larger than twice its standard error. Otherwise stop and report; that is a result too.
+
+## Part 2: sensitivity map
+For groups of layers (0-7, 8-15, 16-23, 24-31, 32-39), separately for gate/up and for down: KLD against BF16 when only this
+group is quantized, once as in production and once in the other format of {IQ4_XS, Q4_K, Q5_K}. Same held-out text everywhere.
+Output: one table, `group, tensors, format, MiB, KLD, standard error`. It shows where bits can be taken away and where they are needed.
+Part 2 can run first if that is cheaper: it needs no training and tells Part 1 which layers matter.
+
+## What to deliver
+- One raw file per tensor, `blk.N.ffn_{gate,up,down}_exps.<TYPE>.bin`: exactly the bytes of the GGUF tensor data (expert by expert,
+  row by row, ggml block layout), and a `sha256` list. Sizes: IQ4_XS 142.6 MB, Q4_K 151.0 MB, Q5_K 184.5 MB per tensor.
+- Check before sending: decode with gguf-py and compare the squared error with the one from your quantizer.
+- The importance matrix as GGUF (`<tensor>.in_sum2`), so `bench/exps-graft.cpp` can use it here.
+- Parts of at most 4 GB for the full set: the rig has 39 GB free and I graft layer by layer.
+- The KLD tables, the calibration mix and the units used.
+
+I then graft the tensors, measure the KLD on the real kernels (`bench/exps_kld.sh`), and measure speed and memory at 100k.
+
+## Before starting
+Give the owner an estimate in units for: part 2, part 1 with three layers, part 1 with all layers. Keep 20 % of the budget in reserve.
+Save after every layer, so that a lost runtime does not cost the whole run.
