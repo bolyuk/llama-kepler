@@ -32,7 +32,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
 0. [ ] **Longer context (owner, 2026-12-23), before more speed work.** 40k is the limit now (12074-12107 of 12206 MiB per card).
        Cost per 1k tokens and card: 16.5 MiB = KV f16 11 (11 QSA layers x 2 heads x 256 x K+V, split over the cards) + indexer cache
        5.5 (mirrored). Checked: 32k -> 40k took 133 MiB at load. All sizes below are calculated, not measured.
-   - [ ] a. **Compact indexer cache, no quality change, ~56k.** `build_qsa_sel` keeps raw key | pooled key (2 x 128 f16) for every token.
+   - [x] a. (0082, 2026-12-23: 56k runs, 52 MiB left) **Compact indexer cache, no quality change, ~56k.** `build_qsa_sel` keeps raw key | pooled key (2 x 128 f16) for every token.
          Pooled keys are needed for 1 row in 4 only, raw keys only for the open block and for blocks that get regrouped.
          Store pooled rows by block + a small window of raw keys: 5.5 -> ~0.7 MiB per 1k. Check rollback (MTP rejects),
          context checkpoints, prompt cache save / restore, and the fused kernel of 0069 (`kepler_qsa_kpool_update_f32_f16`).

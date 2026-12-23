@@ -1677,6 +1677,22 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   the K40c; `bench/cold3.cu`), the fused AllReduce + hc_post + norm (4.8 KB, most of it behind the exchange; `bench/arhc.cu` tries helper
   blocks that pull that code into L2 during the exchange, not run yet).
 
+### Patch 0082: compact indexer cache, 40k -> 56k context (2026-12-23)
+- The indexer cache kept raw key | pooled key for every cell (5.5 MiB per 1k tokens, mirrored on both cards). Now: a ring of raw keys
+  (768 or more rows) + one row per pool of 4. `KG_QSA_COMPACT=0` = old layout; the new one needs `-np 1`.
+- VRAM per card at 32k: 11577 -> 11423 MiB. **57344 cells: 11749 at load, 12154 of 12206 at the end of the test**: tight, 52k is the
+  setting with some reserve.
+- Speed at 32k, 6 prompts: 70.11 -> 70.08 t/s, same ms per round.
+- 54056-token prompt at `-c 57344`: hidden word found, 386 s (140 t/s), then 58.6 t/s. Image, long text, the same image again: same answer.
+- Rollbacks, edited turns, two conversations in turn (`bench/state_test.py`, 14 requests): same hashes as the old layout, no refused rollback.
+- **Texts of short prompts differ, and this is not the cache:** with `KG_HC_FUSE=0` all logprobs are bit-identical to the old layout
+  (6 prompts x 256 tokens, `bench/lp_test.py` + `lp_cmp.py`). With the fusion on, the old layout differs from itself without fusion by as
+  much as from the new layout. Reason: `hc_up + HC_PRE` fuse only if the output does not overlap the input in the compute buffer, so
+  every change of the memory layout picks other fusions, and the fused kernel adds in another order.
+- Found with `bench/nodehash.py` (hash of every node output) + `bench/hashcmp.py` (aligns two runs). Outputs that a fusion does not write
+  (`ffn_moe_out`, `ffn_shexp`) show up as different there and mean nothing.
+- **For later: check graph or memory changes with `KG_HC_FUSE=0` on both sides.** Then "bit-identical" can be tested at all.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
