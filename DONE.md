@@ -140,6 +140,7 @@ Closed items moved out of PLAN.md (open work stays there). Numbers and negatives
 
 ## Patch log (details in RESULTS.md)
 - 2026-12-23: slot save / restore tested across a restart: 98k tokens back in 4 s instead of ~7 minutes. No code needed.
+- 2026-12-23: **0099** cuBLAS SGEMMs with the weight transposed: prefill 333 -> 353 t/s (+6.0 %), +5.0 % at 32k depth, KLD 0.000000.
 - 2026-12-23: **0095** the draft head only gets the start and the end of a long prompt: 24k prompts -6.6 % time, same generation speed.
 - 2026-12-23: **0096** candidate prefilter with grammars: +7.6 % for every request with tools, same texts. **0097** suffix drafts up to 131072 tokens back:
   +16 % when copying from the start of a 45k prompt. **0098** draft length by expected acceptance (only with n-max > 1).

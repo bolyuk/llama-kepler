@@ -2041,7 +2041,7 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Batches of 512, so the decode kernels and the lm_head sketch are not covered.
 
 ### Share of the cuBLAS SGEMMs in a prompt: a third (`bench/gemmprof.cpp`, `ab123.sh`, 2026-12-23)
-- Difference of a 20480- and a 16384-token prompt (`-ub 1024`), ms per 1024 tokens: **1057 (K40m) / 1066 (K40c)** of ~3.2 s. 5 of 22 shapes make 84 % of it:
+- Difference of a 20480- and a 16384-token prompt (`-ub 1024`), ms per 1024 tokens: **1057 (K40m) / 1066 (K40c)** of ~3.2 s. 5 of 11 shapes make 88 % of it:
 
 | weight rows x K | SGEMMs per 1024 tokens | ms K40m / K40c | GFLOPS K40m / K40c |
 |---|---|---|---|
@@ -2054,6 +2054,22 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 ### Neutral: catch-up of the draft head in fours after suffix drafts (`bench/edittest.py`, `ab126.sh`, `patches/wip-catchup-split.diff`, 2026-12-23)
 - 5 or more tokens decode without a cached graph. Split into fours: 92.1 / 89.6 / 93.1 -> 91.7 / 89.6 / 92.6 t/s (rename / add comments / copy, mean of two
   runs), same texts. Two short decodes cost what the one wide decode did. Dropped.
+
+### 0099: SGEMMs with the weight transposed, prefill +6 % (`bench/gemmshape.cpp`, `ab127.sh`, 2026-12-23)
+- cuBLAS on Kepler multiplies faster with the weight stored transposed (op N) than as ggml has it (op T). ms at 1024 tokens, K40m / K40c:
+
+| weight rows x K | op T | op N |
+|---|---|---|
+| 6144 x 2048 | 9.08 / 8.75 | 7.58 / 6.88 |
+| 260 x 8192 | 2.75 / 2.73 | 2.43 / 2.38 |
+| 8192 x 256 | 1.96 / 1.77 | 1.64 / 1.39 |
+| 2048 x 2048 | 3.48 / 3.69 | 2.57 / 3.06 |
+| 256 x 2048 | 0.71 / 0.70 | 0.65 / 0.62 |
+
+- The q8_0 weights are unpacked to F32 for every batch anyway, so they are now unpacked transposed. No extra copy, no extra memory.
+- pp4096 at `-ub 1024`: 332.2 / 332.9 -> **352.9 / 352.2 t/s (+6.0 %)**; at depth 32768 310.2 -> **325.7 (+5.0 %)**.
+- KLD 0.000000, same top 1 100 % over 8192 positions: as far as this test sees, the same numbers. `KG_GEMM_T=0` = before.
+- Computing C' = B' x A instead is not faster. F32 weights (router, `m 256 k 2048`) still go the old way.
 
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.

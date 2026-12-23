@@ -1,4 +1,4 @@
-# llama-kepler in one page (state 2026-12-23, patches 0001-0098)
+# llama-kepler in one page (state 2026-12-23, patches 0001-0099)
 
 Compact context for reviewers with a small context window. Full numbers: RESULTS.md, open items: PLAN.md.
 
@@ -21,7 +21,7 @@ Compact context for reviewers with a small context window. Full numbers: RESULTS
 |---|---|---|
 | server, MTP, short context | 28 (without MTP) | ~70 |
 | server, MTP, after a 24k prompt | - | ~65 |
-| prefill, pp4096 at depth 0 / 32k, `-ub 1024` | 143 (pp512) | 335 / 310 |
+| prefill, pp4096 at depth 0 / 32k, `-ub 1024` | 143 (pp512) | 353 / 326 |
 | context | 32k | 102400 (12.06 of 12.2 GB per card) |
 
 A round with one draft takes ~24 ms (2-token verify + draft). Only alternating A/Bs compare.
@@ -33,7 +33,7 @@ A round with one draft takes ~24 ms (2-token verify + draft). Only alternating A
   hc_post+norm, token in device memory so graphs replay (0046), sibling GEMVs (0070), launch settings measured with cold instruction caches (0081, 0089).
 - Suffix-automaton drafts next to the MTP head (0068), gathers (0077), compact indexer cache (0082) and small K/V for 100k (0083-0088).
 - Prefill: grouped expert GEMM (0014, 0044, 0090), int16 AllReduce wire (0092, +5.4 %), sparse attention (0093, +4.7 %) and indexer (0094, +1.9 %)
-  with register tiles instead of shared memory.
+  with register tiles instead of shared memory, SGEMMs with the weight transposed (0099, +6.0 %).
 
 ## Tried and negative (do not re-suggest without a new angle)
 - Union / dedup of experts in the 2-token verify: 2 tokens share only 3-4 of 8 experts; dedup kernels -3 % (x traffic).

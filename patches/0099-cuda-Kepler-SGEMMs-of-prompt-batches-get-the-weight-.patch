@@ -1,0 +1,126 @@
+From fcf5dbe370bfc2f5601bdf203bb06dfd9c2d020b Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 15:39:06 +0000
+Subject: [PATCH] cuda: Kepler SGEMMs of prompt batches get the weight
+ transposed
+
+A third of the prefill are cuBLAS SGEMMs of the dense q8_0 weights
+(bench/gemmprof.cpp). On Kepler cuBLAS is 12-27 % faster when the weight is
+stored transposed (op N instead of op T, bench/gemmshape.cpp), and these weights
+are unpacked into a temporary buffer for every batch anyway: unpack them that
+way. A warp takes 32 rows x 32 weights, so it reads whole blocks and writes
+whole lines.
+
+2x K40, Qwen4-35B-A3B, -ub 1024, pp4096: 332.6 -> 352.6 t/s (+6.0 %), at depth
+32768 310.2 -> 325.7 t/s (+5.0 %). KLD over 8192 positions of a 16k context
+0.000000, same top 1 100 %.
+
+KG_GEMM_T=0 turns it off.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu  | 41 ++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/kepler-gemv.cuh |  2 ++
+ ggml/src/ggml-cuda/mm.cu           | 12 ++++++++-
+ 3 files changed, 54 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index b5d6fd740..9924b87bb 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -1936,6 +1936,47 @@ static __device__ __forceinline__ void kg_i8x4_to_f4(const uint32_t w, float & f
+     f3 = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7653u)) - 8388736.0f;
+ }
+ 
++// q8r -> F32, transposed: y[k*ldy + row]. On Kepler the SGEMM is 15-27 % faster with the weight stored like this (op N) than with
++// the rows as ggml has them (op T), see bench/gemmshape.cpp. A warp converts 32 rows x 32 weights: every lane reads one block of
++// 32 bytes of its row and the lanes together write whole lines of 128 bytes (ldy is a multiple of 32)
++static __global__ void kg_q8r_dequant_t(const char * GGML_CUDA_RESTRICT W, float * GGML_CUDA_RESTRICT y, const int nrows, const int nb,
++        const int64_t row_stride, const int ldy) {
++    const int lane = threadIdx.x & 31;
++    const int nw   = (nrows + 31)/32;           // tiles over the rows
++    const int64_t nt = (int64_t) nw*nb;
++    for (int64_t t = (int64_t) blockIdx.x*(blockDim.x/32) + (threadIdx.x >> 5); t < nt; t += (int64_t) gridDim.x*(blockDim.x/32)) {
++        const int b = (int) (t/nw);
++        const int r = (int) (t - (int64_t) b*nw)*32 + lane;
++        if (r >= nrows) {
++            continue;
++        }
++        const char * row = W + r*row_stride;
++        const float  d = __half2float(__ldg((const half *) row + b));
++        const uint4 * q = (const uint4 *) (row + 2*nb + 32*b);
++        const uint4 q0 = __ldg(q), q1 = __ldg(q + 1);
++        const uint32_t w[8] = { q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w };
++        float * o = y + (int64_t) 32*b*ldy + r;
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            float f0, f1, f2, f3;
++            kg_i8x4_to_f4(w[i], f0, f1, f2, f3);
++            o[(4*i + 0)*ldy] = d*f0;
++            o[(4*i + 1)*ldy] = d*f1;
++            o[(4*i + 2)*ldy] = d*f2;
++            o[(4*i + 3)*ldy] = d*f3;
++        }
++    }
++}
++
++void ggml_cuda_kepler_q8r_to_transposed(const ggml_tensor * src0, float * y, const int64_t ldy, cudaStream_t stream) {
++    const int64_t nrows = ggml_nrows(src0);
++    const int nb = (int) (src0->ne[0]/QK8_0);
++    GGML_ASSERT(ldy % 32 == 0 && ldy >= nrows);
++    const int grid = (int) std::min<int64_t>(((nrows + 31)/32*nb + 7)/8, 65535);
++    kg_q8r_dequant_t<<<grid, 256, 0, stream>>>((const char *) src0->data, y, (int) nrows, nb, (int64_t) src0->nb[1], (int) ldy);
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ // one block of 32 weights (two 16-byte words) times 32 floats of x
+ static __device__ __forceinline__ float kg_q8r_dot(const uint4 q0, const uint4 q1, const float4 * xp) {
+     const uint32_t w[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cuh b/ggml/src/ggml-cuda/kepler-gemv.cuh
+index a75f28d02..ebca845ba 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cuh
++++ b/ggml/src/ggml-cuda/kepler-gemv.cuh
+@@ -45,6 +45,8 @@ int  ggml_cuda_kepler_logits_topk(const void * host_row, size_t row_size, int32_
+ int ggml_cuda_kepler_sketch_cands(const void * host, size_t size, int32_t * ids, float * logits, int cap);
+ void ggml_cuda_kepler_q8r_unpack_host(const ggml_tensor * t, void * data);
+ template <typename T> void ggml_cuda_kepler_q8r_to(const ggml_tensor * src0, T * y, cudaStream_t stream);
++// F32 with the rows of src0 as columns: y[k*ldy + row], ldy = multiple of 32
++void ggml_cuda_kepler_q8r_to_transposed(const ggml_tensor * src0, float * y, int64_t ldy, cudaStream_t stream);
+ bool ggml_cuda_kepler_q8r_get_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+ 
+ // Kepler MUL_MAT_ID for many tokens (prefill): grouped expert GEMM with in-kernel dequantization, see kepler-gemv.cu
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 72ad910b2..990d853c2 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -137,8 +137,18 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
+     bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
+ 
++    // Kepler: a repacked q8_0 weight goes to the SGEMM transposed, which is faster there (KG_GEMM_T=0: as it is)
++    static const bool gemm_t = !getenv("KG_GEMM_T") || atoi(getenv("KG_GEMM_T")) != 0;
++    const bool src0_t = gemm_t && compute_type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
++        ggml_cuda_kepler_q8r_is(src0);
++
+     if (src0->type == compute_type) {
+         src0_ptr = (const cuda_t *) src0->data;
++    } else if (src0_t) {
++        s01 = GGML_PAD(ne01, 32);
++        src0_alloc.alloc(s01*ne00);
++        ggml_cuda_kepler_q8r_to_transposed(src0, (float *) src0_alloc.get(), s01, main_stream);
++        src0_ptr = src0_alloc.get();
+     } else {
+         src0_alloc.alloc(ggml_nelements(src0));
+ 
+@@ -263,7 +273,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     //     probably because the internal kernel selection logic is suboptimal.
+     if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
+         CUBLAS_CHECK(
+-            cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
++            cublasSgemm(cublas_h, src0_t ? CUBLAS_OP_N : CUBLAS_OP_T, CUBLAS_OP_N,
+                     ne01, ne11, ne10,
+                     (const float *) alpha, (const float *) src0_ptr, s01,
+                                            (const float *) src1_ptr, s11,
+-- 
+2.39.5
+
