@@ -1,0 +1,286 @@
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index f2e063bf5..f7bddadf6 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -152,10 +152,10 @@ static void common_sampler_top_logits(const float * logits, int32_t n, int32_t k
+ 
+ // how many of the largest raw logits can hold the chain's pick, 0 = all of them are needed. The chain must reach
+ // top-k through samplers that only lower logits of a bounded set of tokens (penalties with repeat >= 1, freq/presence
+-// >= 0: at most penalty_last_n tokens; logit biases <= 0) or do nothing (dry, top-n-sigma disabled); grammar, reasoning
+-// budget, n_probs and mirostat need the full set.
+-static int32_t common_sampler_prefilter_k(const common_params_sampling & params, const llama_vocab * vocab, bool has_grammar, bool has_rbudget) {
+-    if (has_grammar || has_rbudget || params.n_probs > 0 || params.mirostat != 0 || params.top_k <= 0) {
++// >= 0: at most penalty_last_n tokens; logit biases <= 0) or do nothing (dry, top-n-sigma disabled); n_probs and
++// mirostat need the full set. Grammar and reasoning budget: see common_sampler_sample.
++static int32_t common_sampler_prefilter_k(const common_params_sampling & params, const llama_vocab * vocab) {
++    if (params.n_probs > 0 || params.mirostat != 0 || params.top_k <= 0) {
+         return 0;
+     }
+     int32_t k = params.top_k;
+@@ -568,7 +568,7 @@ struct common_sampler * common_sampler_init(
+     };
+ 
+     static const bool prefilter_env = !getenv("LLAMA_SAMPLING_PREFILTER") || atoi(getenv("LLAMA_SAMPLING_PREFILTER")) != 0;
+-    result->prefilter_k = prefilter_env ? common_sampler_prefilter_k(params, vocab, grmr != nullptr, rbudget != nullptr) : 0;
++    result->prefilter_k = prefilter_env ? common_sampler_prefilter_k(params, vocab) : 0;
+ 
+     return result;
+ }
+@@ -744,7 +744,12 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     auto & chain = gsmpl->chain;
+     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+ 
+-    gsmpl->set_logits(ctx, idx);
++    // a grammar applied before the chain and a forced end of the reasoning can need any token. otherwise the grammar only checks
++    // the token picked by the chain, and a rejected one is sampled again from the full set below
++    const bool full = (grammar_first && grammar_should_apply(gsmpl)) ||
++        (rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING);
++
++    gsmpl->set_logits(ctx, idx, full);
+ 
+     // Check if a backend sampler has already sampled a token in which case we
+     // return that token id directly.
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 816f18bec..e9577a046 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -209,6 +209,8 @@ struct common_speculative_impl {
+ 
+     virtual bool process(const common_batch & batch) = 0;
+ 
++    virtual void prompt_end(llama_seq_id /*seq_id*/, llama_pos /*pos_end*/) {}
++
+     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
+ 
+     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+@@ -1955,12 +1957,12 @@ public:
+ };
+ 
+ // Flat C++ online Suffix Automaton (SAM-Decoding ACL 2025 / SuffixDecoding pattern) for zero-GPU-cost
+-// drafting hybrid with 1-step MTP (KG_MTP_SAM, default ON, 0 disables). Window capped at 32768 tokens.
++// drafting hybrid with 1-step MTP (KG_MTP_SAM, default ON, 0 disables). Window capped at 131072 tokens.
+ // Calibrated to Kepler 0066 timings (MTP draft 3.45 ms, verify 2/3/4 tok = 26.0 / 34.15 / 40.70 ms):
+ //   p < 8: skip SAM -> normal 1-step MTP (<0.03 ms CPU overhead on fresh text, zero false triggers)
+ //   p in {8,9}: skip MTP -> SAM n=1 (hot NC=2 graph); p in {10,11}: SAM n=2; p >= 12 or lock-on: SAM n=3 (<= 3 for 0058 graph cache)
+ struct kg_sam_drafter {
+-    static constexpr int32_t MAX_WIN = 32768;
++    static constexpr int32_t MAX_WIN = 131072;
+     struct node {
+         int32_t link         = -1;
+         int32_t len          = 0;
+@@ -2175,6 +2177,7 @@ static bool kg_sam_enabled() {
+     return en;
+ }
+ 
++static int kg_nd = 0; static int64_t kg_t0 = 0, kg_t1 = 0;
+ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
+ 
+@@ -2236,6 +2239,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     size_t                                sam_hits    = 0;
+     size_t                                sam_tokens  = 0;
+ 
++    // how many tokens to draft (n_max > 1): the next one only pays when all of them get accepted often enough,
++    // which holds for code and not for prose. estimate = p(top-1) of the draft so far * recent acceptance of
++    // the first token, go on while it is above KG_MTP_ADAPT (0 = always draft n_max tokens)
++    float              adapt = 0.75f;
++    std::vector<float> acc_ema;   // [n_seq] acceptance of the first drafted token, mean over about 16 rounds
++    std::vector<float> draft_p;   // [n_seq] the estimate for the current draft
++    std::vector<bool>  acc_wait;  // [n_seq] a draft of the head waits for its verdict
++
++    // the head only gets the first KG_MTP_WINDOW_KEEP and about the last KG_MTP_WINDOW positions of a long prompt (0 = all
++    // of it). without the start of the sequence 7 points of acceptance are lost, with it about one
++    llama_pos              window      = 4096;
++    llama_pos              window_keep = 1024;
++    std::vector<llama_pos> window_beg; // [n_seq] first position for the head
++
+     void add_deferred(llama_seq_id seq_id, llama_pos pos_end) {
+         // the deferred rows must continue the draft KV; if the caller trimmed or reset the memory in between
+         // (llama-server reusing only a prompt prefix for the next request), they are stale: drop them
+@@ -2369,6 +2386,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+ 
++        {
++            const char * e = getenv("KG_MTP_ADAPT");
++            adapt = e ? (float) atof(e) : adapt;
++            acc_ema.assign(n_seq, 0.8f);
++            acc_wait.assign(n_seq, false);
++            draft_p.assign(n_seq, 0.0f);
++        }
+         {
+             const char * e = getenv("KG_MTP_MERGE");
+             merge_catchup = !is_mem_shared && !chain_heads && !(e && atoi(e) == 0);
+@@ -2377,6 +2401,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         if (sam_on) {
+             this->n_max = std::max<int32_t>(this->params.n_max, 3);
+         }
++        {
++            const char * e = getenv("KG_MTP_WINDOW");
++            window = e ? atoi(e) : window;
++            e = getenv("KG_MTP_WINDOW_KEEP");
++            window_keep = (e ? atoi(e) : window_keep) & ~3;
++        }
++        window_beg.assign(n_seq, -1);
+         defer_on.assign(n_seq, false);
+         defer_n.assign(n_seq, 0);
+         defer_base.assign(n_seq, 0);
+@@ -2436,6 +2467,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+     }
+ 
++    // the head has its own K/V cache of one layer: for drafting, the start and the end of a long prompt are enough
++    void prompt_end(llama_seq_id seq_id, llama_pos pos_end) override {
++        // aligned like the blocks of the sparse attention (4 tokens from the start of the sequence)
++        window_beg[seq_id] = window > 0 && !is_mem_shared && !chain_heads ? (pos_end - window) & ~3 : -1;
++    }
++
++    // tokens between the kept start and the window are not given to the head. When the window starts past the end of its cache,
++    // only the kept start stays in the cache
++    bool in_window(const common_batch::token & t, std::vector<int8_t> & started) {
++        const llama_seq_id seq_id = t.seq_id;
++        if (started[seq_id] == 0) {
++            auto * mem = llama_get_memory(params.ctx_dft);
++            const llama_pos p = llama_memory_seq_pos_max(mem, seq_id);
++            if (window_beg[seq_id] > p + 1) {
++                if (t.pos[0] < window_beg[seq_id]) {
++                    return t.pos[0] < window_keep;
++                }
++                llama_memory_seq_rm(mem, seq_id, window_keep, -1);
++            }
++            started[seq_id] = 1;
++        }
++        return true;
++    }
++
+     bool process(const common_batch & batch_in) override {
+         if (batch_in.size() <= 0) {
+             return true;
+@@ -2552,9 +2607,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+             const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
+ 
++            std::vector<int8_t> started(n_seq, 0);
++
+             for (int k = 0; k < n_tokens; ++k) {
+                 const auto & t = batch_in.tokens[k];
+ 
++                if (window > 0 && !in_window(t, started)) {
++                    continue;
++                }
++
+                 const llama_seq_id seq_id = t.seq_id;
+ 
+                 // vision tokens carry an embedding instead of an id
+@@ -2577,7 +2638,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             auto * mem_dft = llama_get_memory(ctx_dft);
+ 
+             bool ok = true;
+-            for (int head = 0; head < n_mtp_layers; ++head) {
++            for (int head = 0; head < n_mtp_layers && batch.size() > 0; ++head) {
+                 if (chain_heads) {
+                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
+                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+@@ -2648,6 +2709,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     }
+ 
+     void draft(common_speculative_draft_params_vec & dparams) override {
++        kg_t0 = ggml_time_us();
+         auto & ctx_dft = params.ctx_dft;
+ 
+         batch.clear();
+@@ -2660,6 +2722,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+ 
++            acc_wait[seq_id] = false;
++
+             if (!dp.drafting) {
+                 continue;
+             }
+@@ -2809,8 +2873,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
++                acc_wait[seq_id] = true;
++                draft_p[seq_id] = (result.size() > 1 ? draft_p[seq_id] : acc_ema[seq_id]) * cur_p->data[0].p;
+                 static const float p_next = getenv("KG_MTP_P_NEXT") ? (float) atof(getenv("KG_MTP_P_NEXT")) : 0.0f;
+-                if (params.n_max <= (int) result.size() || (p_next > 0.0f && cur_p->data[0].p < p_next)) {
++                if (params.n_max <= (int) result.size() || draft_p[seq_id] < adapt || cur_p->data[0].p < p_next) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2866,6 +2932,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 continue;
+             }
+ 
++            kg_nd = (int) dp.result->size();
++            kg_t1 = ggml_time_us();
+             if (dp.result->size() < (size_t) params.n_min) {
+                 dp.result->clear();
+             }
+@@ -2877,6 +2945,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             return;
+         }
+ 
++        static const bool rlog = getenv("KG_MTP_LOG") != nullptr;
++        if (rlog) {
++            static int64_t t_last = 0;
++            const int64_t t = ggml_time_us();
++            fprintf(stderr, "MTPT %d %d %d %d %d %d\n", acc_wait[seq_id] ? 1 : 0, kg_nd, (int) n_accepted, (int) (t - t_last), (int) (kg_t1 - kg_t0), (int) (t - kg_t1));
++            t_last = t;
++        }
++        if (acc_wait[seq_id]) {
++            acc_wait[seq_id] = false;
++            acc_ema[seq_id] += ((n_accepted > 0 ? 1.0f : 0.0f) - acc_ema[seq_id]) / 16.0f;
++        }
++
+         const int32_t n_rows = verify_h_rows[seq_id];
+         if (n_rows <= 0) {
+             return;
+@@ -4041,6 +4121,16 @@ bool common_speculative_process(common_speculative * spec, const common_batch &
+     return result;
+ }
+ 
++void common_speculative_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_end) {
++    if (spec == nullptr) {
++        return;
++    }
++
++    for (auto & impl : spec->impls) {
++        impl->prompt_end(seq_id, pos_end);
++    }
++}
++
+ void common_speculative_draft(common_speculative * spec) {
+     if (spec == nullptr) {
+         return;
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f35..ac2fc6a02 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -89,6 +89,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+ // process the batch and update the internal state of the speculative context
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+ 
++// a prompt that ends at position pos_end follows: the MTP head only sees its start and its end (KG_MTP_WINDOW)
++void common_speculative_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_end);
++
+ // generate drafts for the sequences specified with `common_speculative_get_draft_params`
+ void common_speculative_draft(common_speculative * spec);
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 5fddbbf48..f96ad1dc7 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4336,6 +4336,10 @@ private:
+                                 send_partial_response(slot, {}, false, true);
+                             }
+                         }
++
++                        if (spec) {
++                            common_speculative_prompt_end(spec.get(), slot.id, slot.task->tokens.pos_next());
++                        }
+                     } // end of SLOT_STATE_STARTED
+ 
+                     if (!slot.can_split()) {

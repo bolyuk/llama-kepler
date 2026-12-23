@@ -1,0 +1,170 @@
+From 2577fa418dde09f7ce0cf2e7bac6144ecdd1e8d0 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 14:49:03 +0000
+Subject: [PATCH 95/98] speculative: the MTP head only gets the start and the
+ end of a long prompt
+
+The head has a one-layer K/V cache of its own and ran over the whole prompt in
+small batches. For drafting, the first 1024 and about the last 4096 tokens are
+enough: without the start of the sequence 7 points of acceptance are lost, with
+it about one (noise level) and nothing in t/s.
+
+2x K40, Qwen4-35B-A3B, three prompts of 24k tokens: 253.0 -> 236.3 s (-6.6 %),
+generation after them 64.6 -> 64.7 t/s, same texts.
+
+llama-server announces the end of a prompt (common_speculative_prompt_end), other
+tools keep the whole prompt. KG_MTP_WINDOW=0 turns it off, KG_MTP_WINDOW and
+KG_MTP_WINDOW_KEEP set the two lengths.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ common/speculative.cpp          | 57 ++++++++++++++++++++++++++++++++-
+ common/speculative.h            |  3 ++
+ tools/server/server-context.cpp |  4 +++
+ 3 files changed, 63 insertions(+), 1 deletion(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 816f18bec..5ab067924 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -209,6 +209,8 @@ struct common_speculative_impl {
+ 
+     virtual bool process(const common_batch & batch) = 0;
+ 
++    virtual void prompt_end(llama_seq_id /*seq_id*/, llama_pos /*pos_end*/) {}
++
+     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
+ 
+     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+@@ -2236,6 +2238,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     size_t                                sam_hits    = 0;
+     size_t                                sam_tokens  = 0;
+ 
++    // the head only gets the first KG_MTP_WINDOW_KEEP and about the last KG_MTP_WINDOW positions of a long prompt (0 = all
++    // of it). without the start of the sequence 7 points of acceptance are lost, with it about one
++    llama_pos              window      = 4096;
++    llama_pos              window_keep = 1024;
++    std::vector<llama_pos> window_beg; // [n_seq] first position for the head
++
+     void add_deferred(llama_seq_id seq_id, llama_pos pos_end) {
+         // the deferred rows must continue the draft KV; if the caller trimmed or reset the memory in between
+         // (llama-server reusing only a prompt prefix for the next request), they are stale: drop them
+@@ -2377,6 +2385,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         if (sam_on) {
+             this->n_max = std::max<int32_t>(this->params.n_max, 3);
+         }
++        {
++            const char * e = getenv("KG_MTP_WINDOW");
++            window = e ? atoi(e) : window;
++            e = getenv("KG_MTP_WINDOW_KEEP");
++            window_keep = (e ? atoi(e) : window_keep) & ~3;
++        }
++        window_beg.assign(n_seq, -1);
+         defer_on.assign(n_seq, false);
+         defer_n.assign(n_seq, 0);
+         defer_base.assign(n_seq, 0);
+@@ -2436,6 +2451,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+     }
+ 
++    // the head has its own K/V cache of one layer: for drafting, the start and the end of a long prompt are enough
++    void prompt_end(llama_seq_id seq_id, llama_pos pos_end) override {
++        // aligned like the blocks of the sparse attention (4 tokens from the start of the sequence)
++        window_beg[seq_id] = window > 0 && !is_mem_shared && !chain_heads ? (pos_end - window) & ~3 : -1;
++    }
++
++    // tokens between the kept start and the window are not given to the head. When the window starts past the end of its cache,
++    // only the kept start stays in the cache
++    bool in_window(const common_batch::token & t, std::vector<int8_t> & started) {
++        const llama_seq_id seq_id = t.seq_id;
++        if (started[seq_id] == 0) {
++            auto * mem = llama_get_memory(params.ctx_dft);
++            const llama_pos p = llama_memory_seq_pos_max(mem, seq_id);
++            if (window_beg[seq_id] > p + 1) {
++                if (t.pos[0] < window_beg[seq_id]) {
++                    return t.pos[0] < window_keep;
++                }
++                llama_memory_seq_rm(mem, seq_id, window_keep, -1);
++            }
++            started[seq_id] = 1;
++        }
++        return true;
++    }
++
+     bool process(const common_batch & batch_in) override {
+         if (batch_in.size() <= 0) {
+             return true;
+@@ -2552,9 +2591,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+             const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
+ 
++            std::vector<int8_t> started(n_seq, 0);
++
+             for (int k = 0; k < n_tokens; ++k) {
+                 const auto & t = batch_in.tokens[k];
+ 
++                if (window > 0 && !in_window(t, started)) {
++                    continue;
++                }
++
+                 const llama_seq_id seq_id = t.seq_id;
+ 
+                 // vision tokens carry an embedding instead of an id
+@@ -2577,7 +2622,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             auto * mem_dft = llama_get_memory(ctx_dft);
+ 
+             bool ok = true;
+-            for (int head = 0; head < n_mtp_layers; ++head) {
++            for (int head = 0; head < n_mtp_layers && batch.size() > 0; ++head) {
+                 if (chain_heads) {
+                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
+                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+@@ -4041,6 +4086,16 @@ bool common_speculative_process(common_speculative * spec, const common_batch &
+     return result;
+ }
+ 
++void common_speculative_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_end) {
++    if (spec == nullptr) {
++        return;
++    }
++
++    for (auto & impl : spec->impls) {
++        impl->prompt_end(seq_id, pos_end);
++    }
++}
++
+ void common_speculative_draft(common_speculative * spec) {
+     if (spec == nullptr) {
+         return;
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f35..ac2fc6a02 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -89,6 +89,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+ // process the batch and update the internal state of the speculative context
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+ 
++// a prompt that ends at position pos_end follows: the MTP head only sees its start and its end (KG_MTP_WINDOW)
++void common_speculative_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_end);
++
+ // generate drafts for the sequences specified with `common_speculative_get_draft_params`
+ void common_speculative_draft(common_speculative * spec);
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 5fddbbf48..f96ad1dc7 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4336,6 +4336,10 @@ private:
+                                 send_partial_response(slot, {}, false, true);
+                             }
+                         }
++
++                        if (spec) {
++                            common_speculative_prompt_end(spec.get(), slot.id, slot.task->tokens.pos_next());
++                        }
+                     } // end of SLOT_STATE_STARTED
+ 
+                     if (!slot.can_split()) {
+-- 
+2.39.5
+

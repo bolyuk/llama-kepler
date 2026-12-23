@@ -33,6 +33,18 @@ Checked against our code and RESULTS on 2026-12-23. "Measure" = the named check 
 | Q7 | low return | not planned |
 | Q1, Q3, Q8b, Q8c | the report found nothing, same as we did | closed |
 
+## From the code review of 2026-12-23 (another session, reading only)
+| finding | status |
+|---|---|
+| prefilter off with grammars | **done**, 0096 |
+| suffix window 32768 | **done**, 0097 |
+| suffix drafts off with probabilistic drafting | true; probabilistic is within noise of greedy (RESULTS), left alone |
+| `kg_ar_dt_exchange` waits without a limit; the watchdog sends SIGTERM only | true. A hang without heat goes unnoticed (90 C and a dead nvidia-smi power off). Change of the watchdog: owner decides |
+| does 0067 still need the reset of the graph cache on prefill | open |
+| `KG_HC_FUSE_DEPS` back in, so texts do not depend on the memory layout there | open; it was neutral in speed |
+| int16 wire turns NaN into 0 | not checked |
+| head after suffix drafts: 5+ tokens to catch up on, no cached graph, ~8 ms | found while measuring 0098, open |
+
 ## v5 claims (research PDF of 2026-12-21, `research/2026-12-21-verify-cost-and-mtp-acceptance.pdf`)
 Its 88-103 t/s target is an estimate with a 1.5 ms draft step and 2.5 ms per extra verify token. Its round model gives
 ~25.7 ms for today's n-max 1, measured ~27.5 ms. Checked against our code and RESULTS:

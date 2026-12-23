@@ -1,0 +1,90 @@
+From 7d9addaf728efde45c216406b0261c46602124e2 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 14:49:03 +0000
+Subject: [PATCH 98/98] speculative: MTP drafts more than one token only when
+ it is likely to pay
+
+With --spec-draft-n-max 2 the second token costs about 8 ms and pays when both
+get accepted in more than ~60 % of the rounds: true for code, not for prose. The
+estimate is p(top-1) of the draft so far times the acceptance of the first token
+over the last ~16 rounds. Drafting goes on while it is above KG_MTP_ADAPT
+(default 0.85, 0 = always n-max tokens).
+
+Chain-tuned head v3, t/s code / English / Russian: always two 83.8 / 68.8 /
+67.5, this 82.6 / 73.0 / 72.3, stock head with one 80.3 / 73.1 / 72.8. No effect
+with n-max 1.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ common/speculative.cpp | 26 +++++++++++++++++++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 19f0ac46c..5d323e514 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2238,6 +2238,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     size_t                                sam_hits    = 0;
+     size_t                                sam_tokens  = 0;
+ 
++    // how many tokens to draft (n_max > 1): the next one only pays when all of them get accepted often enough,
++    // which holds for code and not for prose. estimate = p(top-1) of the draft so far * recent acceptance of
++    // the first token, go on while it is above KG_MTP_ADAPT (0 = always draft n_max tokens)
++    float              adapt = 0.85f;
++    std::vector<float> acc_ema;   // [n_seq] acceptance of the first drafted token, mean over about 16 rounds
++    std::vector<float> draft_p;   // [n_seq] the estimate for the current draft
++    std::vector<bool>  acc_wait;  // [n_seq] a draft of the head waits for its verdict
++
+     // the head only gets the first KG_MTP_WINDOW_KEEP and about the last KG_MTP_WINDOW positions of a long prompt (0 = all
+     // of it). without the start of the sequence 7 points of acceptance are lost, with it about one
+     llama_pos              window      = 4096;
+@@ -2377,6 +2385,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+ 
++        {
++            const char * e = getenv("KG_MTP_ADAPT");
++            adapt = e ? (float) atof(e) : adapt;
++            acc_ema.assign(n_seq, 0.8f);
++            acc_wait.assign(n_seq, false);
++            draft_p.assign(n_seq, 0.0f);
++        }
+         {
+             const char * e = getenv("KG_MTP_MERGE");
+             merge_catchup = !is_mem_shared && !chain_heads && !(e && atoi(e) == 0);
+@@ -2705,6 +2720,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+ 
++            acc_wait[seq_id] = false;
++
+             if (!dp.drafting) {
+                 continue;
+             }
+@@ -2854,8 +2871,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
++                acc_wait[seq_id] = true;
++                draft_p[seq_id] = (result.size() > 1 ? draft_p[seq_id] : acc_ema[seq_id]) * cur_p->data[0].p;
+                 static const float p_next = getenv("KG_MTP_P_NEXT") ? (float) atof(getenv("KG_MTP_P_NEXT")) : 0.0f;
+-                if (params.n_max <= (int) result.size() || (p_next > 0.0f && cur_p->data[0].p < p_next)) {
++                if (params.n_max <= (int) result.size() || draft_p[seq_id] < adapt || cur_p->data[0].p < p_next) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2922,6 +2941,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             return;
+         }
+ 
++        if (acc_wait[seq_id]) {
++            acc_wait[seq_id] = false;
++            acc_ema[seq_id] += ((n_accepted > 0 ? 1.0f : 0.0f) - acc_ema[seq_id]) / 16.0f;
++        }
++
+         const int32_t n_rows = verify_h_rows[seq_id];
+         if (n_rows <= 0) {
+             return;
+-- 
+2.39.5
+

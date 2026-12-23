@@ -1,0 +1,67 @@
+From a602706a0c9e5c5717d999355641024319ebd0a2 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 14:49:03 +0000
+Subject: [PATCH 96/98] sampling: keep the candidate prefilter with grammars
+ and reasoning budgets
+
+Every request with tools has a lazy grammar, and that switched off the prefilter
+and with it the top-M selection on the cards: all 250k logits per token went to
+the host. The full set is only needed when the grammar is applied before the
+chain or while the reasoning budget forces its end sequence. Otherwise the
+grammar checks the token picked by the chain, and a rejected token is sampled
+again from the full set anyway.
+
+llama-server with two K40 and a tool in the request, t/s code / English /
+Russian: 74.1 / 68.6 / 65.9 -> 79.9 / 73.8 / 70.8 (+7.6 %), same texts at
+temperature 0 and at 0.7 with fixed seeds.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ common/sampling.cpp | 17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index f2e063bf5..f7bddadf6 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -152,10 +152,10 @@ static void common_sampler_top_logits(const float * logits, int32_t n, int32_t k
+ 
+ // how many of the largest raw logits can hold the chain's pick, 0 = all of them are needed. The chain must reach
+ // top-k through samplers that only lower logits of a bounded set of tokens (penalties with repeat >= 1, freq/presence
+-// >= 0: at most penalty_last_n tokens; logit biases <= 0) or do nothing (dry, top-n-sigma disabled); grammar, reasoning
+-// budget, n_probs and mirostat need the full set.
+-static int32_t common_sampler_prefilter_k(const common_params_sampling & params, const llama_vocab * vocab, bool has_grammar, bool has_rbudget) {
+-    if (has_grammar || has_rbudget || params.n_probs > 0 || params.mirostat != 0 || params.top_k <= 0) {
++// >= 0: at most penalty_last_n tokens; logit biases <= 0) or do nothing (dry, top-n-sigma disabled); n_probs and
++// mirostat need the full set. Grammar and reasoning budget: see common_sampler_sample.
++static int32_t common_sampler_prefilter_k(const common_params_sampling & params, const llama_vocab * vocab) {
++    if (params.n_probs > 0 || params.mirostat != 0 || params.top_k <= 0) {
+         return 0;
+     }
+     int32_t k = params.top_k;
+@@ -568,7 +568,7 @@ struct common_sampler * common_sampler_init(
+     };
+ 
+     static const bool prefilter_env = !getenv("LLAMA_SAMPLING_PREFILTER") || atoi(getenv("LLAMA_SAMPLING_PREFILTER")) != 0;
+-    result->prefilter_k = prefilter_env ? common_sampler_prefilter_k(params, vocab, grmr != nullptr, rbudget != nullptr) : 0;
++    result->prefilter_k = prefilter_env ? common_sampler_prefilter_k(params, vocab) : 0;
+ 
+     return result;
+ }
+@@ -744,7 +744,12 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     auto & chain = gsmpl->chain;
+     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+ 
+-    gsmpl->set_logits(ctx, idx);
++    // a grammar applied before the chain and a forced end of the reasoning can need any token. otherwise the grammar only checks
++    // the token picked by the chain, and a rejected one is sampled again from the full set below
++    const bool full = (grammar_first && grammar_should_apply(gsmpl)) ||
++        (rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING);
++
++    gsmpl->set_logits(ctx, idx, full);
+ 
+     // Check if a backend sampler has already sampled a token in which case we
+     // return that token id directly.
+-- 
+2.39.5
+

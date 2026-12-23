@@ -1985,6 +1985,61 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   header. Checked on `Mix-q4k-mtp-v3.gguf`: with the stock block in it header and tail equal `Mix-q4k.gguf`, after `restore` they equal the
   original (sha256). A few seconds.
 
+### 0096: requests with tools keep the fast candidate selection, +7.6 % (`bench/grouptest.py`, `tooltest.py`, `ab121.sh`, `ab124.sh`, 2026-12-23)
+- Found by a code review of another session: a tool in the request means a lazy grammar, and any grammar or reasoning budget switched off the prefilter
+  (0036) and the top-M on the cards (0054). Now the full 250k logits are used only when the grammar runs before the chain or the budget forces its end.
+
+| t/s, a tool offered in each request | code | en | ru | ms/round |
+|---|---|---|---|---|
+| before, T = 0 | 74.1 | 68.6 | 65.9 | 25.8-26.4 |
+| **after, T = 0** | **79.9** | **73.8** | **70.8** | 24.0-24.5 |
+| before, T = 0.7 | 71.8 | 66.4 | 65.2 | 26.5-27.1 |
+| **after, T = 0.7** | **77.4** | **71.6** | **70.1** | 24.5-25.1 |
+
+- All 36 texts are identical (fixed seeds). `tooltest.py`: real calls, a forced call, a JSON schema, a thinking budget that runs out, thinking + tools,
+  each at T = 0 and 0.7: all 12 answers identical, 3-8 % faster.
+
+### 0097: suffix drafts from the start of a long prompt (`bench/copytest.py`, `ab124.sh`, 2026-12-23)
+- The window was still 32768 tokens. 45k-token prompt, "repeat the first 60 lines": 67.5 (0091) -> **78.3 t/s (+16 %)**, same text, 177 -> 249 drafted
+  tokens, all but one accepted. No effect on shorter prompts.
+
+### 0098: draft length by expected acceptance; the v3 head stays out of production (`ab120.sh`, `ab121.sh`, `ab122.sh`, 2026-12-23)
+- Rule from `mtpsim.py` in the server, v3 head, `--spec-draft-n-max 2`, Q4_K-expert model, T = 0:
+
+| t/s | code | en | ru | thinking on: code / en / ru |
+|---|---|---|---|---|
+| **stock, 1 draft** | 80.3 | 73.1 | 72.8 | 76.7 / 71.4 / 71.9 |
+| v3, always 2 | 83.8 | 68.8 | 67.5 | 76.5 / 65.7 / 66.6 |
+| v3, limit 0.65 | 82.7 | 71.3 | 70.5 | |
+| v3, limit 0.75 | 83.1 | 72.1 | 71.9 | 76.3 / 69.7 / 70.2 |
+| **v3, limit 0.85** (default) | 82.6 | 73.0 | 72.3 | |
+| v3, 0.80 up / 0.65 down | 82.5 | 72.1 | 72.3 | 76.1 / 69.8 / 70.5 |
+
+- +3 % on code without thinking, a loss or nothing everywhere else: not worth a new head in the production model. The rule has no effect at n-max 1 and is
+  there for a head tuned on our own target.
+- Time per round (`bench/mtp-roundlog.diff`, `roundq.py`), ms draft / verify, means: one draft after one 1.96 / 21.8, two after two 4.07 / 27.5. **A
+  change of the length costs extra:** one after two 2.47 / 23.3, two after one 3.89 / 27.9. Cause unknown; every width has its own cached graph.
+- After a round of suffix drafts the head needs 11.5 instead of 4 ms: more than 4 tokens to catch up on, so no cached graph and the cache is reset.
+  About 1 % of the rounds in this test, more in copy-heavy answers. Open.
+
+### Temperature 0.7: speed of drafting, greedy against probabilistic (`ab121.sh`, 2026-12-23)
+- 24 answers x 512 tokens, top-p 0.95, fixed seeds. All earlier numbers were at T = 0.
+
+| t/s (acceptance) | code | en | ru |
+|---|---|---|---|
+| stock, 1, greedy draft | 77.7 (93.0 %) | 70.4 (73.2 %) | 69.3 (70.9 %) |
+| stock, 1, `--spec-draft-sampling probabilistic` | 79.1 (94.4 %) | 71.2 (74.2 %) | 69.5 (71.2 %) |
+| v3, limit 0.80 / 0.65, greedy | 79.9 | 69.6 | 68.7 |
+| v3, limit 0.80 / 0.65, probabilistic | 81.8 | 68.6 | 67.8 |
+
+- 2-4 % slower than at T = 0. Part of that is not sampling: here every text is new, at T = 0 the second round repeats the first and its n-gram rows are in RAM.
+- Probabilistic is ahead by 0.3-1.9 %, the texts differ, so ~1 point of acceptance is noise. It also switches the suffix drafts off. Stays greedy.
+
+### KLD of the whole prefill configuration (`ab121.sh`, 2026-12-23)
+- 8192 positions of a 16k context, reference = F16 K/V, F32 AllReduce, no 0093 / 0094 kernels: q8_0 K/V alone 0.0021 (same top 1 99.4 %), **production
+  (q8_0 K/V + int16 wire + 0093 + 0094) 0.0020 (99.4 %)**, perplexity +0.24 +- 0.12 %. The new parts add nothing measurable to the K/V format.
+- Batches of 512, so the decode kernels and the lm_head sketch are not covered.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

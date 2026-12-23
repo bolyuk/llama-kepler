@@ -43,3 +43,23 @@ for t in (.5, .8, .9, .95, .98): show('gate p1 > %.2f' % t, lambda p1, ea, ej, t
 for A in (16, 32, 64):
     for t in (.8, .85, .9): show('A %d ema_a > %.2f' % (A, t), lambda p1, ea, ej, t=t: 2 if ea > t else 1)
     for t in (.6, .7, .75, .8, .85): show('A %d p1*ema_a > %.2f' % (A, t), lambda p1, ea, ej, t=t: 2 if p1*ea > t else 1)
+
+# measured round times (bench/roundq.py): by draft length and the one before
+COST = {(1, 1): 23.7, (1, 2): 25.8, (2, 2): 31.5, (2, 1): 31.8}
+def rate2(R, up, down, A):
+    ms = tok = two = 0; ea, last = 0.8, 1
+    for n, a, j, p1, p2, g in R:
+        k = 2 if p1*ea > (down if last == 2 else up) else 1
+        ms += COST[(k, last)]; last = k
+        tok += 1 + a + (j if k == 2 else 0); two += k == 2; ea += (a - ea)/A
+    return 1000*tok/ms, 100*two/len(R)
+print('\nwith the cost of switching: up / down limit')
+best = []
+for A in (8, 16, 32, 64):
+    for up in (0, .7, .75, .8, .85, .9, .93, 9):
+        for down in (0, .6, .65, .7, .75, .8, .85, .9):
+            if down > up or (up in (0, 9) and down): continue
+            r = [rate2(R, up, down, A) for R in L.values()]
+            best.append((sum(x[0] for x in r), A, up, down, r))
+for b in [x for x in best if x[2] in (0, 9)][:2] + sorted(best, reverse=True)[:8]:
+    print('A %2d up %.2f down %.2f  ' % b[1:4], ' | '.join('%s %.2f (%.0f%%)' % (f, *x) for f, x in zip(L, b[4])))

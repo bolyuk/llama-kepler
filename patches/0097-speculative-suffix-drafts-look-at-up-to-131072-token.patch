@@ -1,0 +1,35 @@
+From 58eb182ebdc1dc280056f8ef017d7250cbae1e0c Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 14:49:03 +0000
+Subject: [PATCH 97/98] speculative: suffix drafts look at up to 131072 tokens
+
+The window of the suffix automaton was 32768 tokens, from the time of a 40k
+context: text from the start of a longer prompt was never drafted from.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ common/speculative.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 5ab067924..19f0ac46c 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1957,12 +1957,12 @@ public:
+ };
+ 
+ // Flat C++ online Suffix Automaton (SAM-Decoding ACL 2025 / SuffixDecoding pattern) for zero-GPU-cost
+-// drafting hybrid with 1-step MTP (KG_MTP_SAM, default ON, 0 disables). Window capped at 32768 tokens.
++// drafting hybrid with 1-step MTP (KG_MTP_SAM, default ON, 0 disables). Window capped at 131072 tokens.
+ // Calibrated to Kepler 0066 timings (MTP draft 3.45 ms, verify 2/3/4 tok = 26.0 / 34.15 / 40.70 ms):
+ //   p < 8: skip SAM -> normal 1-step MTP (<0.03 ms CPU overhead on fresh text, zero false triggers)
+ //   p in {8,9}: skip MTP -> SAM n=1 (hot NC=2 graph); p in {10,11}: SAM n=2; p >= 12 or lock-on: SAM n=3 (<= 3 for 0058 graph cache)
+ struct kg_sam_drafter {
+-    static constexpr int32_t MAX_WIN = 32768;
++    static constexpr int32_t MAX_WIN = 131072;
+     struct node {
+         int32_t link         = -1;
+         int32_t len          = 0;
+-- 
+2.39.5
+
