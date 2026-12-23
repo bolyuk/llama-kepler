@@ -26,7 +26,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
 - Read ceiling 260 GB/s per card (`bench/bw.cu`, ECC off) -> **~6.6 ms/token, ~150 t/s: physical bound**, unreachable.
 - Kepler bound for 4-bit weights is the integer unpack, not DRAM: below ~6 bits time scales with the number of
   weights, not bytes. q8r runs at 190-215 GB/s, q4_K/iq4_xs MoE GEMV at 100-130 GB/s (~65 % of what the op mix allows).
-- Realistic floor with the current structure: ~18 ms/token -> ~55 t/s plain, ~60-63 with MTP n-max 1.
+- Realistic floor with the current structure: ~18 ms/token -> ~55 t/s plain, ~60-63 with MTP n-max 1. (Estimate of 2026-12-18; passed since: ~70 t/s with MTP.)
   Past that only with the "approach change" stages below (~13-14 ms -> ~70 plain / ~80 MTP).
 
 ## Queue (open, in order)
@@ -138,7 +138,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
   only after that.
 
 ## Stage 1 - hardware, OS & VBIOS (owner-only checklist, never modified autonomously)
-- [ ] **Xeon E3-1220 v2 + 16 GB RAM swap** (ASUS P8B WS C206, BIOS 9922; +5-10 % total, enables `--mlock` on PLE to
+- [x] (done 2026-12-21) **Xeon E3-1220 v2 + 16 GB RAM swap** (ASUS P8B WS C206, BIOS 9922; +5-10 % total, enables `--mlock` on PLE to
       eliminate ~1.6 % cold `majflt`):
       - Force PCIe 3.0 in driver 470: add `options nvidia NVreg_EnablePCIeGen3=1 NVreg_EnableStreamMemOps=1` in
         `/etc/modprobe.d/nvidia.conf` (rebuild initramfs) and verify `LnkSta: Speed 8GT/s` in P0 under load via `lspci -vv`.

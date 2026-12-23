@@ -1,38 +1,39 @@
-# llama-kepler in one page (state 2026-12-16, patches 0001-0047)
+# llama-kepler in one page (state 2026-12-23, patches 0001-0094)
 
 Compact context for reviewers with a small context window. Full numbers: RESULTS.md, open items: PLAN.md.
 
 ## Setup
-- Host: Celeron G1610 (2 cores, no AVX), **3.8 GB DDR3**, PCIe 2.0. NVIDIA driver 470, CUDA 11.8.
-  nvprof / Nsight metrics do not work on this rig; own profiler `bench/kprof3.cpp` (per-kernel GPU time, LD_PRELOAD).
-- GPUs: K40m (GK110B, cc 3.5) on CPU root port x16 = CUDA0; K40c (GK180, cc 3.7: 2x registers, 112 KB smem/SM) on
-  CPU root port 00:06.0 x4 = CUDA1. **No P2P** (`cudaDeviceCanAccessPeer` = 0; registering the peer BAR as IoMemory
-  is refused on driver 470). ECC off, 875 MHz.
+- Host: Xeon E3-1220 v2 (4 cores, AVX + F16C, no AVX2 / FMA), 16 GB DDR3. NVIDIA driver 470, CUDA 11.8.
+  nvprof / Nsight metrics do not work on this rig; own profiler `bench/kprof3.cpp` (per-kernel GPU time, LD_PRELOAD; it does not see cuBLAS).
+- GPUs: K40m (GK110B, cc 3.5) on CPU root port, Gen3 x16 = CUDA0; K40c (cc 3.7: 2x registers, 112 KB smem/SM) on CPU root port
+  00:06.0, Gen2 x4 = CUDA1. **No P2P** (`cudaDeviceCanAccessPeer` = 0; registering the peer BAR as IoMemory is refused on driver 470).
+  ECC off, 875 MHz.
 - Model: Qwen4-35B-A3B abliterated GGUF (33.1 GB, 56.4B params incl. the n-gram embedding). Attention/GDN/hc q8_0,
-  experts iq4_xs/q4_K/q5_K, lm_head q6_K. 40 layers (30 Gated DeltaNet + 10 attention), 4-stream hyper-connections
-  (hc_pre / hc_post), 256 experts top-8 + 1 shared, expert GEMV K=2048 N=512, MTP head = 1 layer (nextn).
+  experts iq4_xs/q4_K/q5_K, lm_head q6_K. 40 layers (30 Gated DeltaNet + 10 sparse attention with an indexer, "QSA"), 4-stream
+  hyper-connections (hc_pre / hc_post), 256 experts top-8 + 1 shared, expert GEMV K=2048 N=512, MTP head = 1 layer (nextn).
   `per_layer_token_embd` (n-gram embedding, ~20B params) is kept on the CPU, read from the mmap (does not fit VRAM).
-- Run: `-sm tensor -ts 50/50 -ngl 99 -fa 1 -ot per_layer_token_embd=CPU`, `GGML_CUDA_GRAPHS_PRE_VOLTA=1`
-  (CUDA graphs on Kepler), MTP `--spec-type draft-mtp --spec-draft-n-max 1`, `KG_MTP_SKETCH=1`.
+- Run: `-sm tensor -ts 50/50 -ngl 99 -fa 1 -ot per_layer_token_embd=CPU`, `GGML_CUDA_GRAPHS_PRE_VOLTA=1` (CUDA graphs on Kepler), MTP
+  `--spec-type draft-mtp --spec-draft-n-max 1`, `KG_MTP_SKETCH=1 KG_Q8R_EXACT=0`; long context `-c 102400 -ub 1024 --spec-draft-n-ubatch 128`
+  with q8_0 K/V for model and draft.
 
 ## Numbers
-| | start (2026-12-15) | now |
+| t/s | start (2026-12-15) | now |
 |---|---|---|
-| llama-bench tg128 (depth 0) | 29.2 | 44.3-44.5 (45.0 with opt-in 0047) |
-| CLI MTP, temp 0, 256 tok | net loss (25-27) | **50.0-50.1**, acceptance 82 % |
-| pp512 | 143 | ~250 |
-| server, real chats | 28 | 47-49 short context, 41-42 at 2-32k (plateau), 75-89 % acceptance |
-Per token per card (~22.5 ms): big GEMVs ~11 ms (at the Kepler limit for these formats), mirrored small ops ~4-5 ms,
-AllReduce 80 x ~18 us ~1.4 ms (now inside the CUDA graph, fused with the next op), host gap ~1-2 ms.
-Noise: tg moves +-1.5 t/s with the page cache (3.8 GB RAM vs the mmap'd n-gram table); only alternating A/Bs compare.
+| server, MTP, short context | 28 (without MTP) | ~70 |
+| server, MTP, after a 24k prompt | - | ~65 |
+| prefill, pp4096 at depth 0 / 32k, `-ub 1024` | 143 (pp512) | 335 / 310 |
+| context | 32k | 102400 (12.06 of 12.2 GB per card) |
+
+A round with one draft takes ~24 ms (2-token verify + draft). Only alternating A/Bs compare.
 
 ## What made the difference (patch -> effect)
 - Own Kepler GEMVs (q4_K/q5_K/iq4_xs/q6_K) + q8_0 repacked per row (q8r, 0029): 29 -> 35 t/s.
-- Tensor split with the in-kernel AllReduce enabled on Kepler (0034, spin without `__nanosleep`), meta-backend fusions
-  (0035), CPU sampling prefilter (0036), MTP catch-up merge (0037): ~41.5 plain / 46.5 MTP.
-- Layer-glue fusions: hc_post+norm (0040), sketch lm_head for the MTP draft (0041), GDN tail (0042), MoE tail into the
-  shexp gate (0045), **deferred AllReduce fused with hc_post+norm, token in device memory so graphs replay (0046)**.
-- K40c moved from the PCH x4 to a CPU x4 root port: +4.4 % tg.
+- Tensor split with the in-kernel AllReduce (0034), meta-backend fusions (0035), CPU sampling prefilter (0036), MTP catch-up merge (0037).
+- Fusions: hc_post+norm (0040), sketch lm_head for the draft (0041), GDN tail (0042), MoE tail (0045), deferred AllReduce fused with
+  hc_post+norm, token in device memory so graphs replay (0046), sibling GEMVs (0070), launch settings measured with cold instruction caches (0081, 0089).
+- Suffix-automaton drafts next to the MTP head (0068), gathers (0077), compact indexer cache (0082) and small K/V for 100k (0083-0088).
+- Prefill: grouped expert GEMM (0014, 0044, 0090), int16 AllReduce wire (0092, +5.4 %), sparse attention (0093, +4.7 %) and indexer (0094, +1.9 %)
+  with register tiles instead of shared memory.
 
 ## Tried and negative (do not re-suggest without a new angle)
 - Union / dedup of experts in the 2-token verify: 2 tokens share only 3-4 of 8 experts; dedup kernels -3 % (x traffic).
@@ -47,9 +48,6 @@ Noise: tg moves +-1.5 t/s with the page cache (3.8 GB RAM vs the mmap'd n-gram t
 - 0047 (MoE tail as the shexp down epilogue): tg +1.1 % but MTP -0.6..-1.3 %, opt-in only.
 
 ## Open (PLAN.md)
-1. Long-context decode: profile at depth 2k-16k (server drops 47 -> 41 by ~2k, then flat).
-2. MTP head version: card reportedly updated the MTP module 2026-12-07; our GGUF has no provenance -> graft newer nextn.
-3. LL-style AllReduce (8-byte {value, token} words, one PCIe round trip instead of flag + data).
-4. GEMV load-latency analysis in SASS (read-only kernel ~25 us vs full ~40 us -> gap exists), then hand scheduling.
-5. Shexp gate as a 257th router row (makes 0047 cheap enough for MTP), per-device mmid threshold (prefill),
-   L2 prefetch of the next GEMV during the AR spin, n-gram embedding page faults (RAM).
+1. Draft head tuned on our own target: two drafts pay for code only so far (v3 head), first-token acceptance is the limit for prose.
+2. Prefill: hc_post + norm in one kernel, hot experts, share of the cuBLAS SGEMMs (never measured).
+3. Drafting at temperature > 0 (all numbers above are at 0).
