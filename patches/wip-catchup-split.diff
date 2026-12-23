@@ -1,0 +1,89 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 5d323e514..2b28889b1 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2237,6 +2237,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     std::vector<kg_sam_drafter>           sam;        // [n_seq]
+     size_t                                sam_hits    = 0;
+     size_t                                sam_tokens  = 0;
++    bool                                  catchup_split = true; // KG_MTP_CATCHUP_SPLIT
+ 
+     // how many tokens to draft (n_max > 1): the next one only pays when all of them get accepted often enough,
+     // which holds for code and not for prose. estimate = p(top-1) of the draft so far * recent acceptance of
+@@ -2252,12 +2253,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     llama_pos              window_keep = 1024;
+     std::vector<llama_pos> window_beg; // [n_seq] first position for the head
+ 
+-    void add_deferred(llama_seq_id seq_id, llama_pos pos_end) {
++    void add_deferred(llama_seq_id seq_id, llama_pos pos_end, int32_t beg = 0) {
+         // the deferred rows must continue the draft KV; if the caller trimmed or reset the memory in between
+         // (llama-server reusing only a prompt prefix for the next request), they are stale: drop them
+-        if (defer_n[seq_id] > 0) {
++        if (defer_n[seq_id] > beg) {
+             const llama_pos pm = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
+-            if (defer_pos[seq_id][0] != pm + 1) {
++            if (defer_pos[seq_id][beg] != pm + 1) {
+                 if (getenv("KG_MTP_DEBUG")) {
+                     SPC_WRN("seq %d: dropping %d stale deferred rows (pos %d, draft pos_max %d)\n",
+                             (int) seq_id, (int) defer_n[seq_id], (int) defer_pos[seq_id][0], (int) pm);
+@@ -2266,7 +2267,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 return;
+             }
+         }
+-        for (int32_t k = 0; k < defer_n[seq_id]; ++k) {
++        for (int32_t k = beg; k < defer_n[seq_id]; ++k) {
+             if (defer_pos[seq_id][k] >= pos_end) {
+                 break;
+             }
+@@ -2275,6 +2276,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+     }
+ 
++    // after suffix drafts there are 5 or more tokens to catch up on. llama_context caches its graphs for up to 4 tokens with an output
++    // (DECODE_CACHE_MAX), a wider batch builds a new one and drops the cached: decode the oldest in fours. returns the number done
++    int32_t catch_up_wide(llama_seq_id seq_id, llama_pos pos_end) {
++        int32_t beg = 0;
++        while (catchup_split && n_seq == 1 && defer_n[seq_id] - beg > 3 && defer_pos[seq_id][beg + 3] < pos_end) {
++            const llama_pos pm = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
++            if (defer_pos[seq_id][beg] != pm + 1) {
++                break; // stale, add_deferred drops them
++            }
++            batch.clear();
++            for (int32_t k = beg; k < beg + 4; ++k) {
++                const int32_t idx = batch.add(defer_tok[seq_id][k], defer_pos[seq_id][k], seq_id, k == beg + 3);
++                batch.set_embd_state(idx, { defer_h[seq_id].data() + (size_t) k * n_embd, 1, (size_t) n_embd });
++            }
++            const int32_t rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++            batch.clear();
++            if (rc != 0) {
++                SPC_ERR("deferred catch-up decode failed rc=%d\n", (int) rc);
++                break;
++            }
++            beg += 4;
++        }
++        return beg;
++    }
++
+     bool flush_deferred() {
+         batch.clear();
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+@@ -2392,6 +2418,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             acc_wait.assign(n_seq, false);
+             draft_p.assign(n_seq, 0.0f);
+         }
++        {
++            const char * e = getenv("KG_MTP_CATCHUP_SPLIT");
++            catchup_split = !e || atoi(e) != 0;
++        }
+         {
+             const char * e = getenv("KG_MTP_MERGE");
+             merge_catchup = !is_mem_shared && !chain_heads && !(e && atoi(e) == 0);
+@@ -2761,7 +2791,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+ 
+             if (merge_catchup && defer_on[seq_id]) {
+-                add_deferred(seq_id, dp.pos0);
++                add_deferred(seq_id, dp.pos0, catch_up_wide(seq_id, dp.pos0));
+             }
+ 
+             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);

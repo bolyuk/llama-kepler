@@ -49,5 +49,5 @@ A round with one draft takes ~24 ms (2-token verify + draft). Only alternating A
 
 ## Open (PLAN.md)
 1. Draft head tuned on our own target: two drafts pay for code only so far (v3 head), first-token acceptance is the limit for prose.
-2. Prefill: hc_post + norm in one kernel, hot experts, share of the cuBLAS SGEMMs (never measured).
-3. A round costs 0.5-1.5 ms more after a change of the draft length, ~8 ms more after suffix drafts (RESULTS, 0098).
+2. Prefill: the cuBLAS SGEMMs of the dense weights are a third of the time (RESULTS); hc_post + norm in one kernel, hot experts.
+3. A round costs 0.5-1.5 ms more after a change of the draft length (RESULTS, 0098).

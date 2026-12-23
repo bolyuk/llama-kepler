@@ -2040,6 +2040,21 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   (q8_0 K/V + int16 wire + 0093 + 0094) 0.0020 (99.4 %)**, perplexity +0.24 +- 0.12 %. The new parts add nothing measurable to the K/V format.
 - Batches of 512, so the decode kernels and the lm_head sketch are not covered.
 
+### Share of the cuBLAS SGEMMs in a prompt: a third (`bench/gemmprof.cpp`, `ab123.sh`, 2026-12-23)
+- Difference of a 20480- and a 16384-token prompt (`-ub 1024`), ms per 1024 tokens: **1057 (K40m) / 1066 (K40c)** of ~3.2 s. 5 of 22 shapes make 84 % of it:
+
+| weight rows x K | SGEMMs per 1024 tokens | ms K40m / K40c | GFLOPS K40m / K40c |
+|---|---|---|---|
+| 6144 x 2048 | 30 | 290 / 279 | 2810 / 2930 |
+| 260 x 8192 | 79 | 227 / 225 | 1600 / 1600 |
+| 8192 x 256 | 79 | 163 / 148 | 2190 / 2420 |
+| 2048 x 2048 | 41 | 151 / 191 | 2450 / 1880 |
+| 256 x 2048 | 137 | 102 / 101 | 1520 / 1530 |
+
+### Neutral: catch-up of the draft head in fours after suffix drafts (`bench/edittest.py`, `ab126.sh`, `patches/wip-catchup-split.diff`, 2026-12-23)
+- 5 or more tokens decode without a cached graph. Split into fours: 92.1 / 89.6 / 93.1 -> 91.7 / 89.6 / 92.6 t/s (rename / add comments / copy, mean of two
+  runs), same texts. Two short decodes cost what the one wide decode did. Dropped.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
