@@ -1,0 +1,126 @@
+From 36a1d0f92df22010ca6ea8d89e94cc430d1e91e6 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 01:14:06 +0000
+Subject: [PATCH] cuda: q8_0 K/V cache for the sparse (QSA) decode attention
+
+The tile kernel could already read q8_0 K/V for dense attention. Add the sparse row lists to its q8_0 loader, select it
+instead of the vec kernel when 8 query heads share a K/V head, and keep the compact indexer cache in F16.
+
+Usage: -ctk q8_0 -ctv q8_0 (-ctkd q8_0 -ctvd q8_0 for the draft context). 11 -> 5.8 MiB per 1k tokens and card.
+Quality against the BF16 model: KLD 0.0109 +- 0.0004, 0.0107 +- 0.0004 with the F16 cache.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fattn-common.cuh | 15 ++++++++++++---
+ ggml/src/ggml-cuda/fattn-tile.cuh   |  7 ++++---
+ ggml/src/ggml-cuda/fattn.cu         |  5 ++++-
+ src/llama-memory-hybrid-idx.cpp     |  5 ++++-
+ 4 files changed, 24 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 64d12004a..ce4e8b905 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -424,8 +424,9 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
+ // Quantized K/V data is dequantized while it is loaded, the tile has the same layout as for FP16 data.
+ // KV points to the first block of a row, stride_KV is the number of blocks per row and j_0 is the first value to load.
+ // dequantize_KV writes ne values per call.
++// use_sparse: slots past i_sup and negative rows are zero, as for FP16 data.
+ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection,
+-          typename T_src, typename T_dst, int ne, dequantize_V_t dequantize_KV>
++          typename T_src, typename T_dst, int ne, dequantize_V_t dequantize_KV, bool use_sparse = false>
+ struct flash_attn_load_tile_dequant {
+     static __device__ __forceinline__ void load(
+             const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
+@@ -464,7 +465,11 @@ struct flash_attn_load_tile_dequant {
+                 }
+ 
+                 int64_t i_KV = k_VKQ_0 + i;
+-                if constexpr (KV_indirection) {
++                bool    load = !oob_check || i < i_sup;
++                if constexpr (use_sparse) {
++                    i_KV = i < i_sup ? indices[k_VKQ_0 + i] : -1;
++                    load = i_KV >= 0;
++                } else if constexpr (KV_indirection) {
+                     if ((!oob_check || i < i_sup) && indices) {
+                         i_KV = max(indices[k_VKQ_0 + i], 0);
+                     }
+@@ -475,7 +480,7 @@ struct flash_attn_load_tile_dequant {
+                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+ 
+                     __align__(16) T_dst tmp[cpy_ne] = {};
+-                    if (!oob_check || i < i_sup) {
++                    if (load) {
+ #pragma unroll
+                         for (int l = 0; l < cpy_nv; l += ne) {
+                             dequantize_KV(KV + i_KV*stride_KV, tmp + l*cpy_ne/cpy_nv, j_0 + k*cpy_nv + l);
+@@ -505,6 +510,10 @@ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_che
+ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, float> :
+     flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
+ 
++template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check>
++struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, true, true, false, block_q8_0, float> :
++    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, true, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>, true> {};
++
+ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
+ static __device__ __forceinline__ void flash_attn_load_tile(
+         const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 47495be4c..2938caea2 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -1196,14 +1196,15 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+     constexpr size_t nbytes_shared = 0;
+ 
+ #ifndef GGML_USE_HIP
+-    if constexpr (!bias_indexed && !use_kv_rows && !use_logit_softcap && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 &&
+-                  DKQ == DV && (DKQ == 128 || DKQ == 256) && ncols2 >= 4) {
++    if constexpr (!bias_indexed && !use_kv_rows && !use_logit_softcap && DKQ == DV && ncols2 >= 4 &&
++                  ((type_K == GGML_TYPE_F16  && type_V == GGML_TYPE_F16 && (DKQ == 128 || DKQ == 256)) ||
++                   (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0 && DKQ == 256))) {
+         if (ggml_cuda_flash_attn_ext_tile_nv_shall_use_sparse(cc, dst)) {
+             const int nwarps = ggml_cuda_fattn_tile_get_nthreads(type_K, type_V, DKQ, DV, ncols2, cc) / warp_size;
+             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, ncols2, cc);
+             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, 1, ncols2, use_logit_softcap, false, type_K, type_V, false, true>;
+             launch_fattn<DV, 1, ncols2, T_K, T_V>
+-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, true, warp_size);
++                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, true, warp_size);
+             return;
+         }
+     }
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 38d1d1f08..862f309a0 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1063,7 +1063,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+                 }
+             }
+         } else {
+-            if (Q->ne[1] <= 2) {
++            // Kepler: with 8 Q heads per K/V head the tile kernel shares the dequantized K/V between the heads
++            const bool tile_quant = GGML_CUDA_CC_IS_NVIDIA(cc) && gqa_opt_applies && gqa_ratio % 8 == 0 && Q->ne[0] == 256 &&
++                ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst);
++            if (Q->ne[1] <= 2 && !tile_quant) {
+                 return BEST_FATTN_KERNEL_VEC;
+             }
+         }
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 3ee88e3ef..49aac5602 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -88,8 +88,11 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells, rows = %u\n", __func__, kv_size,
+                 compact.n_raw > 0 ? compact.n_rows() : kv_size);
+ 
++        // the compact cache is small, and its pooled keys are read as F16: a quantized K type is only for the attention cache
++        const ggml_type type_idx = compact.n_raw > 0 && ggml_is_quantized(type_k) ? GGML_TYPE_F16 : type_k;
++
+         return new llama_kv_cache(
+-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
++            model, no_alloc, hparams_idx, type_idx, type_v, v_trans, offload, unified,
+             kv_size, n_seq_max, n_swa, swa_type,
+             nullptr, filter_idx, nullptr, nullptr, "idx_", false, compact.n_raw > 0 ? compact.n_rows() : 0);
+     }()) {}
+-- 
+2.39.5
+

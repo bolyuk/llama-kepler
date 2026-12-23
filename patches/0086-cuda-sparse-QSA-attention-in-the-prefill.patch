@@ -1,0 +1,37 @@
+From 34b506cc3d563fc7ee5280364536c7107d8ddf2d Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 02:28:07 +0000
+Subject: [PATCH] cuda: sparse QSA attention in the prefill
+
+The dense kernel computed all cached cells for every query although the QSA index selects ~2050 of them. Use the sparse
+kernel for large batches as well once 4 times the selected cells are cached: 38k-token prompt 156 -> 208 t/s.
+KG_FA_SPARSE_PP=<n> sets the factor, 0 disables it.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fattn.cu | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 862f309a0..3a6bfc293 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -365,10 +365,13 @@ bool ggml_cuda_flash_attn_ext_tile_nv_shall_use_sparse(const int cc, const ggml_
+             mask->ne[1] < Q->ne[1] || mask->ne[2] != 1 || dst->src[5] || n_kv_max <= 0 || max_bias != 0.0f) {
+         return false;
+     }
+-    // decode and draft verification only (the sparse launch takes one query per block), and only when it skips
++    // decode and draft verification (the sparse launch takes one query per block): only when it skips
+     // most of the cache: K40c, Qwen4 (QSA, 2051 selected cells), 8-layer slice, tg t/s dense -> sparse:
+     // 4k cells 96.1 -> 94.8 (half selected: dense is better), 16k 88.1 -> 95.2, 32k 80.2 -> 93.5
+-    return Q->ne[1] <= 4 && 3*int64_t(n_kv_max) <= n_kv;
++    // prefill: the dense kernel computes all cells for every query, the sparse one only the selected ones, but it reads them once per
++    // query. KG_FA_SPARSE_PP=<n>: use it for more than 4 queries when at least n times the selected cells are cached, 0 = never
++    static const int pp = getenv("KG_FA_SPARSE_PP") ? atoi(getenv("KG_FA_SPARSE_PP")) : 4;
++    return Q->ne[1] <= 4 ? 3*int64_t(n_kv_max) <= n_kv : pp > 0 && pp*int64_t(n_kv_max) <= n_kv;
+ }
+ #endif // GGML_USE_HIP
+ 
+-- 
+2.39.5
+

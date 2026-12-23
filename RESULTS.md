@@ -1693,6 +1693,60 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   (`ffn_moe_out`, `ffn_shexp`) show up as different there and mean nothing.
 - **For later: check graph or memory changes with `KG_HC_FUSE=0` on both sides.** Then "bit-identical" can be tested at all.
 
+### Patch 0083: K/V cache in q8_0 (2026-12-23)
+- `-ctk q8_0 -ctv q8_0` and the same for the draft head (`-ctkd q8_0 -ctvd q8_0`). The tile kernel dequantizes the rows itself, in the
+  sparse form too. Before, a quantized K/V cache went to the vec kernel (one head per block, each head reads K/V again).
+- VRAM per card at 32k: 11424 -> 11262 MiB. 5.84 instead of 11 MiB per 1k tokens.
+- Speed at 32k, 6 prompts: 70.09 -> 69.25 t/s, 25.0 -> 25.4 ms per round.
+- Quality, KLD (`-ub 512`, lower is better):
+
+  | cache | vs exact 1-token logits of Mix-33G | vs BF16 model |
+  |---|---|---|
+  | f16 | 0.00232 | 0.01073 +- 0.00040, top-1 96.19 % |
+  | K q8_0 only | 0.00507 | |
+  | V q8_0 only | 0.00570 | |
+  | K and V q8_0 | 0.00568 +- 0.00025 (`-ub 2`) | 0.01090 +- 0.00042, top-1 96.25 % |
+
+  Measurable against the same model, **not measurable against the BF16 model**, which is the comparison that counts. For scale: the
+  IQ4_XS experts alone cost 0.0198.
+- Rollbacks and edited turns (`bench/state_test.py`) ok. The compact indexer cache stays F16.
+
+### Patch 0084: MoE router weights only in F16 (2026-12-23)
+- The F32 `ffn_gate_inp` stayed in VRAM next to the F16 copy of 0061. Now the loader converts them, there is one copy.
+  `KG_ROUTER_F16_LOAD=0` = old. VRAM per card at 8k: 11123 -> 11041 MiB.
+- KLD with `-ub 2` exactly the same (0.005684), prefill (`-ub 512`) 0.002279 vs 0.002322: noise.
+- The architecture is not known yet when the tensors are created, so the loader picks them by name and shape (2048 x 256).
+
+### Patch 0085: top-k above 44.8k cells in one launch (2026-12-23)
+- Rows that do not fit in shared memory are read from global memory in every pass, instead of the 10-launch radix select.
+  `KG_TOPK_WIDE=0` = old. 54k-token prompt: same text, decode there 57.8 -> 58.8 t/s.
+
+### Patch 0086: sparse QSA attention in the prefill (2026-12-23)
+- The prefill computed all cells of the cache for every token, although only 2051 are selected. Now the sparse kernel runs as soon as the
+  cache holds 4 times the selection (8.2k cells). `KG_FA_SPARSE_PP=<n>` = that factor, 0 = old.
+
+  | prompt | before | after |
+  |---|---|---|
+  | 38.5k tokens, K/V q8_0 | 245 s (156 t/s) | **183 s (208 t/s)**, factor 2: 182 s |
+  | 38.5k tokens, K/V f16 | 242 s | 181 s (211 t/s) |
+  | 54k tokens | 386 s (140 t/s, f16) | 262 s (206 t/s, q8_0) |
+  | 98k tokens, `-c 102400` | | 491 s (200 t/s), then 54.8 t/s |
+
+- The hidden word was found every time.
+
+### Patch 0087: no partial results for large attention batches (2026-12-23)
+- With 512 queries the output tiles alone fill many waves of blocks, but the launcher still split the cells of a tile over blocks (partial
+  results in the memory pool, second pass to combine them). `KG_FA_PP_ONE=0` = old. Prefill at depth 0: pp512
+  255.3 / 254.3 (old) vs 254.4 / 254.4, pp4096 254.4 / 255.3 vs 254.8 / 255.9 t/s: speed neutral, saves the partial results (4 MiB each).
+
+### Context sizes with 0082-0087 (2026-12-23, K/V q8_0, image projector on the CPU)
+| `-c` | MiB per card at load | at the end | |
+|---|---|---|---|
+| 49152 | 11314 | 11650 | ok |
+| 57344 | 11394 | 11707 | ok |
+| **90112** | **11716** | **12130** | full test ok: 86k-token prompt (427 s, 202 t/s, then 54.8 t/s), image before and after, state test, 40 varied requests |
+| 102400 | 11837 | 12136 | 98k-token prompt ok, then **out of memory** in the requests after it |
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

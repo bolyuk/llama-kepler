@@ -1,0 +1,78 @@
+From c73fb139ceb2e58832ce8733bc5bede09c0e8ef7 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 01:30:26 +0000
+Subject: [PATCH] cuda: one-launch top-k for rows that do not fit in shared
+ memory
+
+Above ~45k cells the QSA top-k fell back to a radix select with 10 launches. Run the one-block kernel without staging the row:
+every pass reads it from global memory. KG_TOPK_WIDE=0 restores the fallback.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/top-k.cu | 22 ++++++++++++++++------
+ 1 file changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index 537b2115a..3e0374b29 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -252,7 +252,8 @@ static __global__ void top_k_radix_gather(
+ // counters (no shared-memory atomics: on cc < 5.0 they are lock loops, and the top digits of similar floats all
+ // hit the same bins), then an ordered compaction: the result lists the selected columns in ascending order, ties
+ // at the threshold filled from the lowest column - deterministic, one launch.
+-template<int BLOCK_SIZE>
++// STAGED = false: the row does not fit in shared memory (QSA indexer above ~45k cells), every pass reads it from global memory (L2).
++template<int BLOCK_SIZE, bool STAGED>
+ static __global__ void k_top_k_r16_oneblock(const float * __restrict__ src, int * __restrict__ dst, int ncols, int k) {
+     constexpr int warp_size = 32;
+     constexpr int nwarps    = BLOCK_SIZE / warp_size;
+@@ -276,8 +277,10 @@ static __global__ void k_top_k_r16_oneblock(const float * __restrict__ src, int
+         return;
+     }
+ 
+-    for (int c = tid; c < ncols; c += BLOCK_SIZE) {
+-        keys[c] = top_k_float_to_ordered(row_src[c]);
++    if (STAGED) {
++        for (int c = tid; c < ncols; c += BLOCK_SIZE) {
++            keys[c] = top_k_float_to_ordered(row_src[c]);
++        }
+     }
+     if (tid == 0) {
+         s_prefix = 0;
+@@ -299,7 +302,7 @@ static __global__ void k_top_k_r16_oneblock(const float * __restrict__ src, int
+             cnt[b] = 0;
+         }
+         for (int c = tid; c < ncols; c += BLOCK_SIZE) {
+-            const uint32_t key = keys[c];
++            const uint32_t key = STAGED ? keys[c] : top_k_float_to_ordered(row_src[c]);
+             if ((key & mask) == prefix) {
+                 const uint32_t d = (key >> shift) & 15;
+ #pragma unroll
+@@ -356,7 +359,7 @@ static __global__ void k_top_k_r16_oneblock(const float * __restrict__ src, int
+     const uint32_t lt = (1u << lane) - 1;
+     for (int tile = 0; tile < ncols; tile += BLOCK_SIZE) {
+         const int c = tile + tid;
+-        const uint32_t key = c < ncols ? keys[c] & tmsk : 0;
++        const uint32_t key = c < ncols ? (STAGED ? keys[c] : top_k_float_to_ordered(row_src[c])) & tmsk : 0;
+         const bool g = c < ncols && key >  thr;
+         const bool t = c < ncols && key == thr;
+         const uint32_t bg = __ballot_sync(0xffffffff, g);
+@@ -481,7 +484,14 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+         fprintf(stderr, "KG_TOPK: ncols %lld nrows %lld k %lld\n", (long long) ncols, (long long) nrows, (long long) k);
+     }
+     if (kg_topk == 3 && (size_t) ncols * sizeof(uint32_t) + 4096 <= ggml_cuda_info().devices[device].smpb) {
+-        k_top_k_r16_oneblock<512><<<nrows, 512, ncols * sizeof(uint32_t), stream>>>(src0_d, dst_d, ncols, k);
++        k_top_k_r16_oneblock<512, true><<<nrows, 512, ncols * sizeof(uint32_t), stream>>>(src0_d, dst_d, ncols, k);
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
++    static const bool kg_topk_wide = [] { const char * e = getenv("KG_TOPK_WIDE"); return e == nullptr || atoi(e) != 0; }();
++    if (kg_topk == 3 && kg_topk_wide && ncols <= 65536 && GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc) &&
++            !turing_mma_available(ggml_cuda_info().devices[device].cc)) {
++        k_top_k_r16_oneblock<512, false><<<nrows, 512, 0, stream>>>(src0_d, dst_d, ncols, k);
+         CUDA_CHECK(cudaGetLastError());
+         return;
+     }
+-- 
+2.39.5
+

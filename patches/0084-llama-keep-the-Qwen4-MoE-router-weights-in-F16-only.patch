@@ -1,0 +1,130 @@
+From 5848c9813fbbc35495a91114b907a4922ed4c46f Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 01:14:20 +0000
+Subject: [PATCH] llama: keep the Qwen4 MoE router weights in F16 only
+
+The F32 router stayed in VRAM next to the F16 copy that the fused router kernel uses for 1-4 tokens. Convert at load instead:
+82 MiB less per card. Prefill now reads the F16 weights too. KG_ROUTER_F16_LOAD=0 keeps F32.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fusion.cu      |  3 ++-
+ ggml/src/ggml-cuda/kepler-gemv.cu | 14 +++++++++-----
+ src/llama-model-loader.cpp        | 29 +++++++++++++++++++++++++++++
+ 3 files changed, 40 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index f8e435576..3bf8c30dc 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -3159,7 +3159,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     // Kepler: fused F16 MoE router MUL_MAT [2048 x 256] + softmax + top-8 + renorm in one launch
+     if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes &&
+             cgraph->nodes[i + 1]->op == GGML_OP_SOFT_MAX && cgraph->nodes[i + 1]->src[0] == node &&
+-            node->src[0]->type == GGML_TYPE_F32 && node->src[0]->ne[0] == 2048 && node->src[0]->ne[1] == 256 &&
++            (node->src[0]->type == GGML_TYPE_F32 || node->src[0]->type == GGML_TYPE_F16) &&
++            node->src[0]->ne[0] == 2048 && node->src[0]->ne[1] == 256 &&
+             node->src[1]->type == GGML_TYPE_F32 && node->src[1]->ne[1] >= 1 && node->src[1]->ne[1] <= 4) {
+         ggml_cuda_topk_moe_args args;
+         if (ggml_cuda_topk_moe_fusion(cgraph, i + 1, args) &&
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 5b671c037..4c162e48a 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -5822,7 +5822,7 @@ bool ggml_cuda_kepler_router_f16_topk8(ggml_backend_cuda_context & ctx, const gg
+     if (!enabled || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= 500) {
+         return false;
+     }
+-    if (W->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) {
++    if ((W->type != GGML_TYPE_F32 && W->type != GGML_TYPE_F16) || x->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) {
+         return false;
+     }
+     if (W->ne[0] != 2048 || W->ne[1] != 256 || W->ne[2] != 1 || W->ne[3] != 1 ||
+@@ -5834,13 +5834,15 @@ bool ggml_cuda_kepler_router_f16_topk8(ggml_backend_cuda_context & ctx, const gg
+         return false;
+     }
+ 
+-    uint4 * W16 = nullptr;
++    // F16 weights are used in place, F32 weights get an F16 copy
++    uint4 * W16 = W->type == GGML_TYPE_F16 ? (uint4 *) W->data : nullptr;
+     kgr_dev_scratch sc;
+     {
+         std::lock_guard<std::mutex> lk(kgr_mtx);
+         sc = kgr_scratch[ctx.device];
+         auto it = kgr_cache.find({ctx.device, W->data});
+-        if (sc.y_tmp == nullptr || it == kgr_cache.end()) {
++        const bool need_copy = W16 == nullptr;
++        if (sc.y_tmp == nullptr || (need_copy && it == kgr_cache.end())) {
+             ggml_cuda_set_device(ctx.device);
+             cudaStream_t st = cudaStreamPerThread;
+             if (sc.y_tmp == nullptr) {
+@@ -5849,7 +5851,9 @@ bool ggml_cuda_kepler_router_f16_topk8(ggml_backend_cuda_context & ctx, const gg
+                 CUDA_CHECK(cudaMemsetAsync(sc.cnt, 0, sizeof(unsigned), st));
+                 kgr_scratch[ctx.device] = sc;
+             }
+-            if (it == kgr_cache.end()) {
++            if (!need_copy) {
++                // nothing to convert
++            } else if (it == kgr_cache.end()) {
+                 constexpr int n4 = (256 * 2048) / 4;
+                 CUDA_CHECK(cudaMalloc(&W16, (size_t) 256 * 2048 * sizeof(uint16_t)));
+                 kgr_f32_to_f16_kernel<<<(n4 + 255) / 256, 256, 0, st>>>((const float4 *) W->data, (uint2 *) W16, n4);
+@@ -5859,7 +5863,7 @@ bool ggml_cuda_kepler_router_f16_topk8(ggml_backend_cuda_context & ctx, const gg
+                 W16 = it->second;
+             }
+             CUDA_CHECK(cudaStreamSynchronize(st));
+-        } else {
++        } else if (need_copy) {
+             W16 = it->second;
+         }
+     }
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index d076412eb..55b162cbf 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1525,6 +1525,17 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+         return nullptr;
+     }
+ 
++    // Qwen4 MoE: the CUDA backend reads the router as F16 for 1-4 tokens, so keep only that in VRAM (load_all_data converts).
++    // By shape, as in the kernel: tn.arch is not set here.
++    static const bool router_f16 = !getenv("KG_ROUTER_F16_LOAD") || atoi(getenv("KG_ROUTER_F16_LOAD")) != 0;
++    if (router_f16 && tn.tensor == LLM_TENSOR_FFN_GATE_INP && t_meta.type == GGML_TYPE_F32 && t_meta.ne[0] == 2048 && t_meta.ne[1] == 256 &&
++            !is_lazy && !ggml_backend_buft_is_host(buft)) {
++        t_meta.type = GGML_TYPE_F16;
++        for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
++            t_meta.nb[dim] = dim == 0 ? sizeof(ggml_fp16_t) : t_meta.ne[dim-1]*t_meta.nb[dim-1];
++        }
++    }
++
+     ggml_context * ctx = ctx_for_buft(buft);
+ 
+     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
+@@ -1883,6 +1894,24 @@ bool llama_model_loader::load_all_data(
+ 
+         const bool from_mapping = use_mmap || lazy.has(cur);
+ 
++        if (cur->type != weight->tensor->type) {
++            // create_tensor changed the type
++            GGML_ASSERT(cur->type == GGML_TYPE_F16 && weight->tensor->type == GGML_TYPE_F32 && cur->data != nullptr);
++            const int64_t n = ggml_nelements(cur);
++            std::vector<float>       src(n);
++            std::vector<ggml_fp16_t> dst(n);
++            if (from_mapping) {
++                memcpy(src.data(), (const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs, n*sizeof(float));
++            } else {
++                files.at(weight->idx)->seek(weight->offs, SEEK_SET);
++                files.at(weight->idx)->read_raw(src.data(), n*sizeof(float));
++            }
++            ggml_fp32_to_fp16_row(src.data(), dst.data(), n);
++            ggml_backend_tensor_set(cur, dst.data(), 0, n_size);
++            size_done += n*sizeof(float);
++            continue;
++        }
++
+         if (from_mapping) {
+             const auto & mapping = mappings.at(weight->idx);
+             uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
+-- 
+2.39.5
+

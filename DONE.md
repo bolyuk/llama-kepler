@@ -139,6 +139,9 @@ Closed items moved out of PLAN.md (open work stays there). Numbers and negatives
       Dense `q8_0 ->` linear 6-bit (`q6r_opt`).
 
 ## Patch log (details in RESULTS.md)
+- 2026-12-23: **0083-0087** context 56k -> **88k** (`-c 90112`, K/V q8_0, 86k-token prompt + image + 40 requests ok) and **prefill of long prompts 156 -> 208 t/s**:
+  0083 K/V cache q8_0 (KLD against BF16 unchanged, -1.2 % speed), 0084 one F16 copy of the MoE router (-82 MiB), 0085 top-k above 44.8k cells in one
+  launch, 0086 sparse attention in the prefill, 0087 no partial attention results.
 - 2026-12-23: **0082** compact indexer cache: 5.5 -> ~0.7 MiB per 1k tokens and card, 54k-token prompt ok at `-c 57344`, same speed, bit-identical with `KG_HC_FUSE=0`.
 - 2026-12-22: **0081** launch settings tuned for cold instruction caches (code is fetched from DRAM at every launch in the graph): server MTP n-max 1 67.7 -> **70.3 t/s**, 25.9 -> **25.0 ms per round**, n-max 2 62.9 -> 64.6. KLD at the noise floor.
 - 2026-12-22: **0078-0080** latency inside three small kernels (hc_up + HC_PRE, router + top-8, shexp down + MoE tail): 26.6 -> **25.9 ms per round**, server MTP n-max 1 **67.65 t/s** (6 prompts), 0078 + 0079 on Q4_K experts 66.8 -> 68.0 (24 prompts). KLD at the noise floor.

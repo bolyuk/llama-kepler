@@ -1,0 +1,34 @@
+From 94c93b9c9218c822a68e41fc1e2978965c429882 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 02:59:56 +0000
+Subject: [PATCH] cuda: no partial results for large attention batches on
+ Kepler
+
+With 512 queries the output tiles alone fill several waves of blocks. Do not split the K/V cells of a tile over blocks then: this
+saves the partial results in the memory pool and the pass that combines them. KG_FA_PP_ONE=0 restores the split.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fattn-common.cuh | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index ce4e8b905..34b8c918c 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1009,6 +1009,12 @@ void launch_fattn(
+         // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
+         // Test whether parallel_blocks can be set to a higher value for better efficiency.
+         const int blocks_per_wave = nsm * max_blocks_per_sm;
++        // Kepler, prefill: the output tiles alone fill several waves, no need to split the K/V cells of a tile over blocks. Saves the
++        // partial results (parallel_blocks times the output, 4 MiB each) and the pass that combines them.
++        static const bool pp_one = !getenv("KG_FA_PP_ONE") || atoi(getenv("KG_FA_PP_ONE")) != 0;
++        if (pp_one && GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_PASCAL && ntiles_dst >= 4*blocks_per_wave) {
++            parallel_blocks = 1;
++        }
+         int nwaves_best = 0;
+         int efficiency_percent_best = 0;
+         for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
+-- 
+2.39.5
+

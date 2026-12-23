@@ -4,7 +4,8 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-22, patches up to 0081)
+## Status (2026-12-23, patches up to 0087)
+- **0083-0087: 88k context** with K/V q8_0 (`-c 90112`), long prompts 200-208 t/s, decode 69.0-69.5 t/s (f16: 70.1), 54.8 t/s at 86k depth.
 - **0081: server MTP 70.3 t/s**, 25.0 ms per round (6 prompts), 71.0 with Q4_K experts (24 prompts).
 - 0073: server MTP 66.2 t/s (6 prompts, `bench/head_test.py`; 64.9 before).
 - **Baseline on the Xeon E3-1220 v2** (`bench/hwab.sh`): server MTP **64.65** t/s, server plain **54.87**, CLI MTP 6-prompt
@@ -37,11 +38,11 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
          Store pooled rows by block + a small window of raw keys: 5.5 -> ~0.7 MiB per 1k. Check rollback (MTP rejects),
          context checkpoints, prompt cache save / restore, and the fused kernel of 0069 (`kepler_qsa_kpool_update_f32_f16`).
          Done when: same texts as before at 32k, 38k needle prompt ok.
-   - [ ] b. **KV q8_0, ~58k alone, ~90-100k with a.** Needs q8_0 rows in the sparse FA (item 13). KLD run needed.
-   - [ ] c. **Drop duplicate router weights**, ~80 MiB per card (~+10k with a + b): the F32 `ffn_gate_inp` stays in VRAM next to its F16
-         copy (0061). Check first that nothing reads the F32 one any more.
-   - [ ] d. Then: the QSA top-k above ~44.8k falls back to a 10-launch radix select (0048, shared memory): needs a two-pass version;
-         speed below 40k depth, prefill time of a full context (38.5k took 242 s, 159 t/s), new `-c` for the server.
+   - [x] b. (0083, 2026-12-23) **KV q8_0**: KLD against BF16 0.01090 vs 0.01073 with f16, -1.2 % speed.
+   - [x] c. (0084) **One F16 copy of the MoE router**, -82 MiB per card.
+   - [x] d. (0085, 0086, 0087) top-k above 44.8k in one launch; sparse prefill 156 -> 208 t/s at 38k; **`-c 90112` passes the full test**,
+         102400 runs out of memory after the 98k prompt.
+   - [~] e. (0088, in test) **Attention over cell lists instead of a mask over the whole cache**: the mask is 1 MiB per 1k cells and card.
    - Last resort, only on the owner's word: smaller experts (quality), K80 (PSU, cooling, no 4-way split of `ffn_down_exps`).
 5. [~] (2026-12-18: tested `kepler_qsa_dec_v2` [`B=4` double-buffered 8 KB smem, `NSPLITS=60/30`, all 4 kernels `STACK:0`]
        in `fattn-tile.cuh` vs post-`0049` `flash_attn_tile` [`nbatch_K=64`]: neutral within noise — `tg128 @ d8192`
@@ -63,12 +64,8 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
        - **selective `sm_37` fatbin** ONLY for register-heavy kernels (`q6_K_kq`, `q8r_t2 NC=3..4`, `flash_attn_tile`)
          so K40c (`cc 3.7`) uses its 131K regs / 112 KB smem (already verified neutral on MoE GEMV).
 12. [ ] **Prefill**: server `-ub 1024/2048` (grouped MoE GEMM amortizes better; +20-25 % pp on the 8-layer slice), VRAM.
-13. [ ] (now item 0b) **KV q8_0 / q4_0 for longer context** (48k was the f16 limit in 2026-12-16 builds, 40k since 0081): only the 10 attention layers have a growing KV.
-       Note: the QSA sparse FA path (0018) requires F16 K/V - check which path runs, may need a q8_0 rows instance.
-       Quality reference (basalt `docs/precision/qwen4-35b-a3b.md`, this model): KV int8 vs fp16 KLD +0.0016 chat /
-       +0.0006 multilingual, top-1 unchanged. 4-bit: their number (+0.0063 vs int8) is for nvfp4 after a FWHT-256
-       rotation, not q4_0 - a q4_0 + FWHT KV would need its own KLD run. FWHT-256 per warp (8 floats/lane, 5 shuffles
-       + 3 register butterflies) is plain sm_35 code. K is more sensitive than V (k8v5 0.07165 vs int8 0.07141).
+13. [x] (0083: q8_0, see item 0b) **KV q4_0** stays open only if q8_0 is not enough: needs a FWHT-256 rotation and its own KLD run (basalt:
+       +0.0063 vs int8 for a 4-bit format on this model). K is more sensitive than V.
 14. [ ] **PLE rows from mapped pinned host memory** (UVA, gathered in-kernel) instead of the CPU get_rows split;
        measure the CPU split first (the disk part is <= ~2 %, RESULTS).
 15. [~] **Tooling**: kprof3 works with the deferred AllReduce since 2026-12-22 (RESULTS).
