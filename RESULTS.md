@@ -2119,6 +2119,26 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   **Q4_K with the matrix 0.0185 +- 0.0007** (top 1 95.6 / 95.1 / 95.4 %). File on the rig: `Mix-q4k-im.gguf`.
 - Q4_K costs 237 MiB per card. Next: the down experts of layers 24-39 from Q5_K to Q4_K with the matrix (-256 MiB per card), KLD and speed.
 
+### Case rebuilt: both cards on PCIe Gen3 x8 (`ab136.sh`, `ab137.sh`, 2026-12-23)
+- K40m 00:01.0 (was Gen3 x16), K40c 00:01.1 (was 00:06.0, Gen2 x4), both links Gen3 x8 under load. `bench/pcie2.cu`, GB/s one way / each way
+  when both run: K40m 12.3 / 9.7 -> 6.5 / 5.6, K40c 1.6 / 1.43 -> **6.3 / 5.6**. AllReduce of 8 MB: 10.47 -> 2.71 ms with
+  one stream, 6.17 -> **2.02 ms** with two (the default since 0091).
+- P2P stays closed: `nvidia-smi topo -p2p r` and `w` say CNS (chipset not supported), also with both cards on the CPU root ports.
+- 0101 before / after: pp4096 370.1 -> **393.8 t/s**, tg128 55.29, 6 prompts 70.0 -> 70.1 t/s, 98k prompt 305 -> **281 s** (349 t/s), then 58.2 t/s,
+  same text (md5 `fce3d510`). `vramtest` of the K40m: 0 wrong reads. No errors in the log.
+- Fans: board header FAN4 = K40m blower, tach is sensor `fan5`; header FAN5 = hub with 3 intake fans. pwm1 drives both together.
+- `gpu-fan.sh`: 100 % now at 80 C instead of 65 C (too loud). 98k prompt + 10 min of load, K40m / K40c: 63 / 72-74 C -> **69 / 71-74 C**, at most
+  73 / 76 C during the long prompt; blower ~4500 -> ~3870 rpm, intake ~1760 -> ~1650. Clocks 875 MHz throughout, same speed.
+
+### Profile of a draft round at 95k context (`ab134.sh`, 2026-12-23)
+- Target model, ms per round at 1k -> 95k, K40m / K40c: 24.91 -> 29.44 / 23.57 -> 28.09. What grows:
+
+| kernel | K40m | K40c |
+|---|---|---|
+| indexer scores (10 calls) | 0.19 -> 2.40 | 0.19 -> 1.61 |
+| top-k, one block per row (10 calls) | 0 -> 2.03 | 0 -> 1.99 |
+| QSA attention | 0.60 -> 1.33 | 0.41 -> 1.01 |
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

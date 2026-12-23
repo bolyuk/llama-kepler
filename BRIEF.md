@@ -5,8 +5,8 @@ Compact context for reviewers with a small context window. Full numbers: RESULTS
 ## Setup
 - Host: Xeon E3-1220 v2 (4 cores, AVX + F16C, no AVX2 / FMA), 16 GB DDR3. NVIDIA driver 470, CUDA 11.8.
   nvprof / Nsight metrics do not work on this rig; own profiler `bench/kprof3.cpp` (per-kernel GPU time, LD_PRELOAD; it does not see cuBLAS).
-- GPUs: K40m (GK110B, cc 3.5) on CPU root port, Gen3 x16 = CUDA0; K40c (cc 3.7: 2x registers, 112 KB smem/SM) on CPU root port
-  00:06.0, Gen2 x4 = CUDA1. **No P2P** (`cudaDeviceCanAccessPeer` = 0; registering the peer BAR as IoMemory is refused on driver 470).
+- GPUs: K40m (GK110B, cc 3.5) on CPU root port 00:01.0, Gen3 x8 = CUDA0; K40c (cc 3.7: 2x registers, 112 KB smem/SM) on CPU root port
+  00:01.1, Gen3 x8 = CUDA1 (Gen3 x16 and Gen2 x4 until 2026-12-23). **No P2P** (`cudaDeviceCanAccessPeer` = 0; registering the peer BAR as IoMemory is refused on driver 470).
   ECC off, 875 MHz.
 - Model: Qwen4-35B-A3B abliterated GGUF (33.1 GB, 56.4B params incl. the n-gram embedding). Attention/GDN/hc q8_0,
   experts iq4_xs/q4_K/q5_K, lm_head q6_K. 40 layers (30 Gated DeltaNet + 10 sparse attention with an indexer, "QSA"), 4-stream
@@ -21,7 +21,7 @@ Compact context for reviewers with a small context window. Full numbers: RESULTS
 |---|---|---|
 | server, MTP, short context | 28 (without MTP) | ~70 |
 | server, MTP, after a 24k prompt | - | ~65 |
-| prefill, pp4096 at depth 0 / 32k, `-ub 1024` | 143 (pp512) | 370 / 332 (0100) |
+| prefill, pp4096 at depth 0 / 32k, `-ub 1024` | 143 (pp512) | 394 / 332 (0100, old slots) |
 | context | 32k | 102400 (12.06 of 12.2 GB per card) |
 
 A round with one draft takes ~24 ms (2-token verify + draft). Only alternating A/Bs compare.

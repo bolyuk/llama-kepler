@@ -11,7 +11,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
 - **Baseline on the Xeon E3-1220 v2** (`bench/hwab.sh`): server MTP **64.65** t/s, server plain **54.87**, CLI MTP 6-prompt
   mean 62.78, tg128 **53.57**, pp512 256. The numbers below are from the Celeron G1610 (2026-12-18).
 - Config: `-sm tensor -ts 50/50 -fa 1`, MTP `--spec-type draft-mtp --spec-draft-n-max 1`, env `KG_MTP_SKETCH=1`,
-  original MTP head (the unsloth Dec-7 head does not help n-max 1). K40m CPU x16 Gen3, K40c CPU 00:06.0 x4 Gen2.
+  original MTP head (the unsloth Dec-7 head does not help n-max 1). Both cards CPU Gen3 x8 since 2026-12-23 (before: K40m x16, K40c 00:06.0 x4 Gen2).
 - llama-bench tg128 **50.26** (0070 +1.23 % over 0069's 49.65 — first time > 50 t/s in `llama-bench`!), **47.42–47.82** (`d8192`), **45.11** (`d16384`); pp512 ~245-250; pp3/pp4 **33.71** / **39.89** ms (`pp3` **88.98**, `pp4` **100.27 t/s** — first time > 100 t/s!).
   `llama-server` **plain decode (no MTP)** warm r2+r3 mean: **53.71 t/s** (peak **53.85 t/s**, +1.43 % over 0069's 52.95).
   CLI MTP (0070): `p2` **64.22 t/s** (byte-identical MD5 `0dc2d21a...`, `93.2 %` accept); `p1` **60.69 t/s** (0069).
@@ -171,7 +171,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
 | layer glue: small ops + launches (stage 4, first item) | ~9 | ~3-4 | ~+25-30 % | +10-15 % |
 | dense q8_0 (6-bit format or SASS) | ~5.8 | ~4.2 | ~+7 % | +3-4 % |
 | experts (own format or SASS) | ~2.5 | ~1.1 | ~+6 % | +2-4 % |
-| AllReduce (slot) | ~2.2 | ~1.0 | ~+5 % | +4-5 % |
+| AllReduce (slot) | ~2.2 | ~1.0 | ~+5 % | +4-5 % | <!-- x8/x8 done 2026-12-23: decode +0 %, prefill +6.4 % -->
 | draft head on one card | ~4.5/step | ~3 | ~+4 % | +2-3 % |
 | host (Xeon) | ~1.5 | ~0.6 | ~+4 % | +2-3 % |
 -> the biggest architectural lever is the graph (glue), not the weight format: experts are 0.57 of 3.0 GB/token.
