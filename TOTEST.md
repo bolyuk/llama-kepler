@@ -16,6 +16,23 @@ against patches up to 0070 and the Celeron G1610). Status legend: **verified** =
 - **PLE resident in RAM** - closed 2026-12-21 (owner: leave RAM for context / prompt cache). +0..2.5 % on new text only,
   1.7-2 GB RAM left, swap used (RESULTS). PLE stays on demand-read mmap.
 
+## v6 claims (`research/2026-12-23-report-post-0091.md`, written against 0091)
+Checked against our code and RESULTS on 2026-12-23. "Measure" = the named check comes before any kernel work.
+
+| claim | our check | status |
+|---|---|---|
+| Q6-A smaller AllReduce wire for the prefill, -246 ms per 1024 tokens | right direction; the ceiling of half size is ~190 ms (RESULTS) | **done**: 0092, int16 +5.4 %; its claim that int8 per 32 values beats FP16 is refuted (KLD 0.0089 vs 0.0069) |
+| Q9-2 MTP head only on the end of a long prompt | the head runs over the whole prompt in ubatches of 128; the draft never needs all of it | in work: `KG_MTP_WINDOW` |
+| Q5-A union of the cell lists of neighbouring queries | its premise (75 % of the time is K/V decoding) does not fit our count: ~4.5-6 bytes of shared memory per FMA is the limit | measure the union size / 2051 for 2, 4, 8 queries |
+| Q4-A hot experts: decode once + SGEMM | needs experts with many tokens in one batch | measure tokens per expert at batch 1024 |
+| Q9-4 hot experts in Q4_K (~47 MiB) | needs a stable set of hot experts; a tensor has one format, so a split is work | measure the coverage of the top 50 |
+| Q9-3 hc_post + norm in one prefill kernel, -40..-60 ms | plausible, estimate only | after the two above |
+| Q9-1 one cell list for all verify tokens | changes the result, needs a KLD run | later |
+| Q9-5 integer divisions in hot kernels | check the SASS | cheap, open |
+| Q8a GDRCopy with two relay threads | a half-size wire cut the AllReduce alone 29.4 -> 17.8 us and gave +0.3 % end to end on decode; also needs a kernel module | low priority |
+| Q7 | low return | not planned |
+| Q1, Q3, Q8b, Q8c | the report found nothing, same as we did | closed |
+
 ## v5 claims (research PDF of 2026-12-21, `research/2026-12-21-verify-cost-and-mtp-acceptance.pdf`)
 Its 88-103 t/s target is an estimate with a 1.5 ms draft step and 2.5 ms per extra verify token. Its round model gives
 ~25.7 ms for today's n-max 1, measured ~27.5 ms. Checked against our code and RESULTS:

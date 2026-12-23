@@ -1,0 +1,149 @@
+From dd64a2f2f8c418fa85de90701719e38b33a695b7 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 10:31:16 +0000
+Subject: [PATCH] cuda: AllReduce of large batches sends block-scaled int16
+
+The prefill moves the partial sums of every layer between the two cards as F32.
+Now each group of 32 values is sent as int16 with one F32 scale, about half the
+bytes. Both cards add the same two decoded values without fma, so the results
+stay bit-identical between the cards. Only the copy-engine path (large
+reductions of a prompt) changes, decode keeps F32.
+
+2x K40, Qwen4-35B-A3B, pp4096 at -ub 1024: 317.3 -> 334.5 t/s (+5.4 %).
+KLD against the BF16 weights 0.0107, F32 wire 0.0109.
+KG_AR_BFP=0 restores F32, 2 selects int8 (349 t/s, but KLD 0.0089 against the
+exact logits of the same model instead of 0.0023: not for use).
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/allreduce.cu | 82 +++++++++++++++++++++++++++++++++
+ 1 file changed, 82 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index c6aa97d69..e5b07f386 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -9,6 +9,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <limits>
++#include <type_traits>
+ 
+ // ---------------------------------------------------------------------------
+ // AllReduce for tensor-parallel inference across two GPUs (CUDA or
+@@ -221,6 +222,45 @@ static __global__ void ggml_cuda_ar_add_kernel(
+     }
+ }
+ 
++// KG_AR_BFP: wire format for large F32 reductions (prefill), one scale per 32 values and int16 (1, 53 % of the F32 bytes) or
++// int8 (2, 28 %).
++// Layout: q[ne], then scale[ne/32]. Both cards add the two decoded wire values, so their results are bit-identical.
++#define KG_AR_BFP_BLOCK 32
++template <typename T> struct kg_ar_bfp { T q; };
++
++static size_t kg_ar_bfp_bytes(int64_t ne, size_t q_size) {
++    return (size_t) ne*q_size + (size_t) (ne/KG_AR_BFP_BLOCK)*sizeof(float);
++}
++
++// one warp per block of 32 values
++template <typename T>
++static __global__ void kg_ar_bfp_pack_kernel(const float * __restrict__ src, T * __restrict__ q, float * __restrict__ scale, int n_wblocks) {
++    constexpr int qmax = sizeof(T) == 1 ? 127 : 32767;
++    const int lane = threadIdx.x & 31;
++    for (int b = blockIdx.x*(blockDim.x/32) + threadIdx.x/32; b < n_wblocks; b += gridDim.x*(blockDim.x/32)) {
++        const float x = src[b*KG_AR_BFP_BLOCK + lane];
++        float m = fabsf(x);
++        for (int o = 16; o > 0; o >>= 1) {
++            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
++        }
++        const float inv = m > 0.0f ? (float) qmax/m : 0.0f;
++        q[b*KG_AR_BFP_BLOCK + lane] = (T) max(-qmax, min(qmax, __float2int_rn(x*inv)));
++        if (lane == 0) {
++            scale[b] = m*(1.0f/(float) qmax);
++        }
++    }
++}
++
++// no fma here: a*b + c*d with a fused half would not be symmetric between the cards
++template <typename T>
++static __global__ void kg_ar_bfp_add_kernel(float * __restrict__ dst, const T * __restrict__ qa, const float * __restrict__ sa,
++        const T * __restrict__ qb, const float * __restrict__ sb, int count) {
++    for (int i = blockIdx.x*blockDim.x + threadIdx.x; i < count; i += gridDim.x*blockDim.x) {
++        const int b = i/KG_AR_BFP_BLOCK;
++        dst[i] = __fadd_rn(__fmul_rn((float) qa[i], sa[b]), __fmul_rn((float) qb[i], sb[b]));
++    }
++}
++
+ // ---------------------------------------------------------------------------
+ // Pipeline structure
+ // ---------------------------------------------------------------------------
+@@ -831,10 +871,18 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+         if (n_blocks > 1024) {
+             n_blocks = 1024;
+         }
++        if constexpr (std::is_same<T_src, kg_ar_bfp<int16_t>>::value || std::is_same<T_src, kg_ar_bfp<int8_t>>::value) {
++            using T_q = decltype(T_src::q);
++            const T_q * qa = reinterpret_cast<const T_q *>(src_buf[i]);
++            const T_q * qb = reinterpret_cast<const T_q *>(p->dev_tmp[i]);
++            kg_ar_bfp_add_kernel<<<n_blocks, block_size, 0, cuda_ctx[i]->stream()>>>(dst_buf[i],
++                qa, reinterpret_cast<const float *>(qa + ne), qb, reinterpret_cast<const float *>(qb + ne), (int) ne);
++        } else {
+         ggml_cuda_ar_add_kernel<T_dst, T_src><<<n_blocks, block_size, 0, cuda_ctx[i]->stream()>>>(
+             dst_buf[i],
+             reinterpret_cast<const T_src *>(p->dev_tmp[i]),
+             (int) ne);
++        }
+         CUDA_CHECK(cudaGetLastError());
+ 
+         // Record dev_tmp-released on the compute stream so the next copy_impl
+@@ -883,6 +931,32 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
+     return ok;
+ }
+ 
++template <typename T_q>
++static bool ggml_cuda_ar_allreduce_bfp(ggml_cuda_ar_pipeline * p, ggml_backend_t * backends, ggml_tensor ** tensors, const bool * compute, int64_t ne) {
++    const bool       all[GGML_CUDA_MAX_DEVICES] = { true, true };
++    kg_ar_bfp<T_q> * src[GGML_CUDA_MAX_DEVICES] = {};
++    float          * dst[GGML_CUDA_MAX_DEVICES] = {};
++    ggml_cuda_pool_alloc<char> wire[GGML_CUDA_MAX_DEVICES];
++    const size_t wire_bytes = kg_ar_bfp_bytes(ne, sizeof(T_q));
++    const int    n_wblocks  = (int) (ne/KG_AR_BFP_BLOCK);
++    for (int i = 0; i < p->n_devices; ++i) {
++        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
++        wire[i].pool = &cuda_ctx->pool();
++        src[i] = reinterpret_cast<kg_ar_bfp<T_q> *>(wire[i].alloc(wire_bytes));
++        dst[i] = static_cast<float *>(tensors[i]->data);
++        ggml_cuda_set_device(p->devices[i]);
++        if (compute[i]) {
++            T_q * q = reinterpret_cast<T_q *>(src[i]);
++            kg_ar_bfp_pack_kernel<T_q><<<std::min((n_wblocks + 7)/8, 1024), 256, 0, cuda_ctx->stream()>>>(
++                dst[i], q, reinterpret_cast<float *>(q + ne), n_wblocks);
++            CUDA_CHECK(cudaGetLastError());
++        } else {
++            CUDA_CHECK(cudaMemsetAsync(src[i], 0, wire_bytes, cuda_ctx->stream()));
++        }
++    }
++    return ggml_cuda_ar_allreduce_copy_impl<kg_ar_bfp<T_q>, float>(p, backends, src, dst, all, ne, wire_bytes);
++}
++
+ bool ggml_cuda_ar_allreduce(
+         ggml_cuda_ar_pipeline * p,
+         ggml_backend_t        * backends,
+@@ -949,6 +1023,14 @@ bool ggml_cuda_ar_allreduce(
+         return true;
+     }
+ 
++    static const int bfp = getenv("KG_AR_BFP") == nullptr ? 1 : atoi(getenv("KG_AR_BFP"));
++    if (bfp != 0 && p->dt_enabled && use_copy_engine && !use_bf16 && input_type == GGML_TYPE_F32 && ne % (4*KG_AR_BFP_BLOCK) == 0 &&
++            input_nbytes >= 2*p->copy_threshold && kg_ar_bfp_bytes(ne, 2) <= p->copy_bytes &&
++            ggml_is_contiguous(tensors[0]) && ggml_is_contiguous(tensors[1])) {
++        return bfp == 2 ? ggml_cuda_ar_allreduce_bfp<int8_t>(p, backends, tensors, compute_flag, ne) :
++                          ggml_cuda_ar_allreduce_bfp<int16_t>(p, backends, tensors, compute_flag, ne);
++    }
++
+     // BF16 inactive-shard zeroing: when use_bf16 is on, the combined kernel
+     // (chunked kernel path) and the combined add kernel (copy_engine path)
+     // both accumulate into the F32 tensor data directly, so an inactive
+-- 
+2.39.5
+

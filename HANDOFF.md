@@ -7,23 +7,22 @@ between items; push after each finished item; everything (negatives too) goes in
 ## Rig state
 - gpu-rig 10.0.1.174, user bolyuk0. Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0 PCIe Gen3 x16, K40c (cc 3.7, GK210) CPU 00:06.0 Gen2 x4. Driver 470.256.02, CUDA 11.8.
-- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0091, clean; build-rig is built from it. The old q8r_exact
+- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0092; build-rig is built from it. The old q8r_exact
   WIP is dropped (negative), diff in `patches/wip-0071-q8r-exact.diff`.
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
   /health): frozen binaries in `/opt/llm/serve/bin` (`/opt/llm/serve/VERSION`), env adds `KG_Q8R_EXACT=0`, port 8080,
   alias `qwen4-35b-a3b`, `-c 102400 -np 1` (drop-in, below), MTP n-max 1. Holds ~11.6-12.1 GB VRAM per card -> **`sudo systemctl stop
-  llama-server` before any benchmark**, start it again afterwards. Started 2026-12-22 23:30 for the owner to test. Frozen binaries = 0088 since 2026-12-23. Update = stop, copy
+  llama-server` before any benchmark**, start it again afterwards. Started 2026-12-22 23:30 for the owner to test. Frozen binaries = 0091 since 2026-12-23; the unit is enabled but **stopped** since then (owner: not needed while we work). Update = stop, copy
   `llama-server` + `lib*.so*` from build-rig/bin into /opt/llm/serve/bin, start.
 - **Image input** since 2026-12-22 (owner asked): drop-in `/etc/systemd/system/llama-server.service.d/mmproj.conf` repeats the whole
   launch line (change both) + `--mmproj /opt/llm/models/qwen4/mmproj/mmproj-F16.gguf --no-mmproj-offload --image-max-tokens 1024`.
   The projector runs on the CPU, the cards have ~300 MiB left. 512x384: 11 s, 1024 tokens (1600x1200): 69 s before the answer. Text and
-  MTP keep their speed (72.7 / 75.9 t/s). `libggml-cpu` in `serve/bin` is an AVX + F16C build of the same tree
-  (`/opt/llm/tmp/build-cpuavx`), the build-rig one has no AVX; the old file is `/opt/llm/serve/libggml-cpu.so.1.2.0.sse-bak`.
-  **A plain copy from build-rig overwrites it.**
-- **Context 102400 since 2026-12-23 05:50** (same drop-in) with `-ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0`, frozen binaries 0088 (0081 in
-  `/opt/llm/serve/bin.bak-20261223-0081`, drop-in with 40k in `/opt/llm/serve/mmproj.conf.bak-40k`). 98k-token prompt 500 s (196 t/s), then
-  55 t/s; 12057 of 12206 MiB at most, do not raise `-c`. F16 instead of q8_0 K/V fits up to about 60k (not measured since 0088).
+  MTP keep their speed (72.7 / 75.9 t/s). build-rig has AVX + F16C on since 2026-12-23, so a
+  plain copy of its libraries is fine.
+- **Context 102400 since 2026-12-23 05:50** (same drop-in) with `-ub 1024 --spec-draft-n-ubatch 128 -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0`, frozen binaries
+  0091 (backups: `bin.bak-20261223-0088` with `/opt/llm/serve/mmproj.conf.bak-100k-ub512`, `bin.bak-20261223-0081` with `mmproj.conf.bak-40k`).
+  98k-token prompt 390 s (251 t/s), then 56 t/s; 12064 of 12206 MiB at most, do not raise `-c`. F16 instead of q8_0 K/V fits up to about 60k (not measured since 0088).
 - **Back to 40k:** stop, `bin` <- the backup, drop-in <- the backup, daemon-reload, start (the old binaries also run without the q8_0 flags only).
 - gpu-watchdog (82 C kill, 90 C / nvidia-smi failure power-off) and gpu-fan run as units.
 
@@ -48,7 +47,7 @@ server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55,
 
 ## Conventions that bit before
 - Build: `PATH=/opt/llm/cuda-11.8/bin:$PATH cmake --build build-rig --target llama-bench llama-server llama-cli
-  llama-speculative-simple -j 2` (sm_35 only). GGML_AVX is OFF from the Celeron days; an AVX rebuild is a separate A/B.
+  llama-speculative-simple -j 2` (sm_35 only, AVX + F16C on).
 - Never rebuild while an A/B runs on build-rig (libs are swapped under it).
 - Each CLI run reloads the 31 GB model; RAM (16 GB) cannot cache it -> ~250 MB/s disk reads and a Grafana IO-pressure
   alert during long A/Bs. Prefer server-based A/Bs (one load per variant) where possible.

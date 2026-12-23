@@ -1879,6 +1879,31 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   The logprobs of the two runs are not bit-identical; how far apart they are was not measured.
 - Not automatic: something has to call save before a stop and restore after a start. The files hold the chat text in the clear.
 
+### 0091 in production: service check (`bench/ab98.sh`, 2026-12-23)
+- Binaries 0001-0091 (AVX build), `-c 102400 -ub 1024 --spec-draft-n-ubatch 128`, K/V q8_0, image projector loaded: images 14.2 / 70.3 / 4.5 s, 98k prompt
+  **390 s (251 t/s)**, was 500 s with 0088 and `-ub 512`, then 56.1 t/s at that depth, secret word found, 40 mixed requests ok, 69.58 t/s on the 6 prompts.
+- 12064 of 12206 MiB per card at most, 62 / 72 C, no restarts.
+
+### Prefill: how much a smaller AllReduce wire can give (`bench/ab111.sh`, 2026-12-23)
+- Upper bound for a half-size format: all large reductions sent as BF16 (`GGML_CUDA_AR_BF16_THRESHOLD=1000000`, loses precision, measurement only):
+  pp4096 at `-ub 1024` 317.3 / 317.9 -> 338.3 / 336.2 t/s, **+6.3 %** = ~190 ms per 1024 tokens.
+
+### 0092: AllReduce of prompt batches in block-scaled int16 (`bench/ab112.sh`, `ab113.sh`, 2026-12-23)
+- Large reductions send int16 values with one F32 scale per 32 of them instead of F32, about half the bytes. Both cards add the same two decoded
+  values without fma, so they still hold bit-identical results. Decode keeps F32. `KG_AR_BFP=0` is the old wire, `2` int8.
+
+| wire | pp4096, `-ub 1024`, 3 runs | KLD to the exact logits of our model | same top 1 | KLD to BF16 weights | same top 1 |
+|---|---|---|---|---|---|
+| F32 | 317.4 / 317.3 / 317.1 | 0.0023 | 98.7 % | 0.0109 | 96.2 % |
+| **int16** | **335.4 / 333.3 / 334.9 (+5.4 %)** | 0.0031 | 98.6 % | 0.0107 | 96.4 % |
+| int8 | 347.8 / 348.8 / 349.2 (+9.9 %) | 0.0089 | 96.8 % | 0.0114 | 96.6 % |
+| BF16 | (338.3 / 336.2 on another build) | 0.0069 | 97.1 % | 0.0112 | 96.4 % |
+
+- int16 is within the noise against BF16 weights and close to it (0.0023-0.0028) against our own exact logits. int8 is not: rejected, although its
+  distance to the BF16 weights hides under the quantisation error of the model.
+- The report of 2026-12-23 expected int8 with a scale per 32 values to be more accurate than a 16-bit float wire. Measured the other way round.
+- KLD runs need `-b 512 -ub 512`: with 1024 the perplexity tool runs out of memory in every variant.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
