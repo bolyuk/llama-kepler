@@ -139,6 +139,8 @@ Closed items moved out of PLAN.md (open work stays there). Numbers and negatives
       Dense `q8_0 ->` linear 6-bit (`q6r_opt`).
 
 ## Patch log (details in RESULTS.md)
+- 2026-12-23: **0090** grouped expert GEMM: narrow tiles use all warps, pp512 256 -> 276 t/s, bit-identical.
+- 2026-12-23: **`-ub 1024 --spec-draft-n-ubatch 128` at 100k**: 98k prompt 500 -> 421 s, stress test passed, 74 MiB left.
 - 2026-12-23: **0089** GDN kernel without the unaligned path: 68.96 -> 69.55 t/s, bit-identical.
 - 2026-12-23: other AllReduce + hc_post kernels: none is faster than the production one, closed.
 - 2026-12-23: **0088** attention over cell lists, no mask over the cache: 8.2 -> 6.4 MiB per 1k tokens, **`-c 102400` passes the full test** (98k-token prompt), decode at 38k depth 60.9 -> 62.4 t/s, bit-identical.

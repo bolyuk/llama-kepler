@@ -4,7 +4,7 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-23, patches up to 0089)
+## Status (2026-12-23, patches up to 0090)
 - **0083-0088: 100k context** with K/V q8_0 (`-c 102400`), long prompts 200-208 t/s, decode 69.0-69.5 t/s (f16: 70.1), 55.4 t/s at 98k depth.
 - **0081: server MTP 70.3 t/s**, 25.0 ms per round (6 prompts), 71.0 with Q4_K experts (24 prompts).
 - 0073: server MTP 66.2 t/s (6 prompts, `bench/head_test.py`; 64.9 before).
@@ -65,7 +65,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
          and 3 L1/smem splits (`48/16`, `16/48`, `32/32 KB`) for `q8r_t2` and QSA decode;
        - **selective `sm_37` fatbin** ONLY for register-heavy kernels (`q6_K_kq`, `q8r_t2 NC=3..4`, `flash_attn_tile`)
          so K40c (`cc 3.7`) uses its 131K regs / 112 KB smem (already verified neutral on MoE GEMV).
-12. [ ] **Prefill**: server `-ub 1024/2048` (grouped MoE GEMM amortizes better; +20-25 % pp on the 8-layer slice), VRAM.
+12. [x] **Prefill**: (2026-12-23) `-ub 1024 --spec-draft-n-ubatch 128` at 100k, 98k prompt 500 -> 421 s; 2048 does not fit. 0090 on top.
 13. [x] (0083: q8_0, see item 0b) **KV q4_0** stays open only if q8_0 is not enough: needs a FWHT-256 rotation and its own KLD run (basalt:
        +0.0063 vs int8 for a 4-bit format on this model). K is more sensitive than V.
 14. [ ] **PLE rows from mapped pinned host memory** (UVA, gathered in-kernel) instead of the CPU get_rows split;

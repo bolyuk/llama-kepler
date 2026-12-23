@@ -1785,6 +1785,41 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 
 - From load to the end of the full test it grows by 350-410 MiB: pools, captured graphs and what the first run allocates.
 
+### Prefill in batches of 1024 at 100k: `-ub 1024 --spec-draft-n-ubatch 128` (2026-12-23)
+- `-ub 1024` alone needs 250-300 MiB more and fails from ~82k on. The draft context does not need a large batch: with
+  `--spec-draft-n-ubatch 128` its compute buffer shrinks and `-c 102400` runs. `-ub 2048` does not load.
+- 98k-token prompt **500 -> 421 s** (196 -> 233 t/s), 38k 185 -> 155 s; llama-bench pp4096 254 -> 297 t/s. Decode the same: 68.9-69.4 t/s,
+  55.8 t/s at 98k depth.
+- VRAM 11699 MiB at load. `bench/stress.py` twice (160 prompts of up to ~15k tokens, 16 images from 320x200 to 1920x400, 8 growing chats)
+  with the 98k prompt in between: 12070 -> 12124 -> **12132 of 12206 MiB**, then no growth for the whole second half. 74 MiB left.
+- `KG_ID_GEMV_MAX=1024` (expert GEMVs instead of the grouped GEMM for all batches): pp512 256 -> 207 t/s, so 256 stays.
+
+### Patch 0090: grouped expert GEMM uses all warps for narrow tiles (2026-12-23)
+- Profile of 1024-token batches at depth 2k-6k, ms per 2048 tokens: `kepler_mmid_gemm` 2004 of 4025 on the K40m, 1352 of 3042 on the K40c. The K40m
+  sets the pace.
+- A tile has 64 columns, 16 per warp, but an expert gets ~16 columns on average in a batch of 512. One warp did all the FMAs, and the same
+  warp of every block, so probably on one of the 4 schedulers of the SM. Now the idle warps take 1/2 or 3/4 of the rows. The q4_K / q5_K
+  scales no longer go through an indexed array in local memory (3-6 %).
+- `bench/mmid2.cu`, ms per call, production -> new, all outputs bit-identical:
+
+| shape, tokens | K40m | K40c |
+|---|---|---|
+| gate/up iq4_xs, 512 / 1024 | 8.51 -> 5.93 / 10.54 -> 8.29 | 4.91 -> 4.44 / 6.73 -> 6.29 |
+| gate/up q4_K | 8.57 -> 5.44 / 10.77 -> 7.94 | 5.03 -> 4.20 / 6.91 -> 6.11 |
+| down q4_K | 10.12 -> 6.09 / 12.39 -> 8.80 | 5.40 -> 4.33 / 7.33 -> 6.33 |
+| down q5_K | 10.26 -> 6.24 / 12.47 -> 8.91 | 5.54 -> 4.38 / 7.45 -> 6.37 |
+
+- Tried on top, no gain: 8-byte shared memory banks (0 %), 4 x 8 or 2 x 8 tiles per thread (-3..+1 %, `mmid_w8.cuh`), steps of 16 k with 8 KB per
+  block for 4 instead of 3 blocks per SM on the K40m (+1-4 % there at 1024, -1..-6 % on the K40c, `mmid_k16.cuh`).
+- End to end: `-ub 512` pp512 **255.8 -> 276.0**, pp4096 254.4 -> 277.7 t/s; `-ub 1024` pp4096 296.6 -> 303.6; server, 38k prompt 155 -> 148 s.
+  Less than the kernel gain suggests; the profile at depth follows.
+- Same texts and logprobs (4 x 160 tokens after ~9k-token prompts, 38k prompt).
+
+### VRAM test of both cards (`bench/vramtest.cu`, 2026-12-23)
+- 12032 MiB per card, 72 patterns (constant, alternating, pseudo random), 3 reads each: **0 wrong reads on both**. No Xid in the kernel log.
+- The K40m has 2 pages retired for double-bit errors in its InfoROM, date unknown; with ECC off no new errors are counted. Repeat the test
+  (4 minutes, server stopped) if texts ever look wrong.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
