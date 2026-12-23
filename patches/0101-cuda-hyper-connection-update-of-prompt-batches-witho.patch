@@ -1,0 +1,130 @@
+From d2bd21575d9022fa38000fbb111365ca9c0c6734 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 23 Dec 2026 18:43:01 +0000
+Subject: [PATCH] cuda: hyper-connection update of prompt batches without
+ 64-bit divisions on Kepler
+
+The generic dsv4_hc_post derives the element, stream and token index from a flat 64-bit
+index: three divisions per element, software calls on Kepler. The new kernel takes them from
+the block and thread numbers, loads 4 floats at once and reads x once for the 4 streams.
+1024 tokens: 1.64 -> 0.31 ms per call, 78 calls per batch, outputs bit-identical.
+Prefill at -ub 1024: 355.8 -> 370.1 t/s. KG_HC_POST_BATCH=0 restores the generic kernel.
+
+Also: the split SGEMM of narrow weights checks the alignment of src1, and the comment on the
+suffix draft thresholds matches the code again.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ common/speculative.cpp        |  3 +-
+ ggml/src/ggml-cuda/dsv4-hc.cu | 59 +++++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mm.cu      |  3 +-
+ 3 files changed, 63 insertions(+), 2 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 5d323e514..218d149bd 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1960,7 +1960,8 @@ public:
+ // drafting hybrid with 1-step MTP (KG_MTP_SAM, default ON, 0 disables). Window capped at 131072 tokens.
+ // Calibrated to Kepler 0066 timings (MTP draft 3.45 ms, verify 2/3/4 tok = 26.0 / 34.15 / 40.70 ms):
+ //   p < 8: skip SAM -> normal 1-step MTP (<0.03 ms CPU overhead on fresh text, zero false triggers)
+-//   p in {8,9}: skip MTP -> SAM n=1 (hot NC=2 graph); p in {10,11}: SAM n=2; p >= 12 or lock-on: SAM n=3 (<= 3 for 0058 graph cache)
++//   p in {12,13}: skip MTP -> SAM n=1 (hot NC=2 graph); p in {14,15}: SAM n=2; p >= 16 or lock-on: SAM n=3 (<= 3 for 0058 graph cache)
++//   (12 = KG_MTP_SAM_MIN)
+ struct kg_sam_drafter {
+     static constexpr int32_t MAX_WIN = 131072;
+     struct node {
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index 4e6daecee..aa0fd3f41 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -212,6 +212,61 @@ static __global__ void dsv4_hc_post(
+     dst[i0*sd0 + idst*sd1 + it*sd2] = ggml_cuda_cast<T>(sum);
+ }
+ 
++// Kepler, prompt batches: the kernel above takes its indices from three 64-bit divisions per element, which are software calls there.
++// Here they come from the block and thread numbers, 4 floats at once, x read once for the HC streams. Same arithmetic, same bits.
++// dst may be the residual itself: a thread reads its values before it writes them.
++template <int BS, int HC, bool gated>
++static __global__ void __launch_bounds__(BS) kepler_hc_post_batch_f32(
++        const float * x, const float * residual, const float * post, float * dst,
++        const int64_t sx1, const int64_t sr1, const int64_t sr2, const int64_t sp0, const int64_t sp1, const int64_t sd1, const int64_t sd2,
++        const float gate_scale_in, const float gate_scale_out) {
++    const int t  = blockIdx.y;
++    const int i4 = blockIdx.x*BS + threadIdx.x;
++    float  p[HC];
++    float4 r[HC];
++#pragma unroll
++    for (int s = 0; s < HC; ++s) {
++        p[s] = post[s*sp0 + t*sp1];
++        if (gated) {
++            p[s] = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p[s]))));
++        }
++        r[s] = ((const float4 *) (residual + s*sr1 + t*sr2))[i4];
++    }
++    const float4 v = ((const float4 *) (x + t*sx1))[i4];
++#pragma unroll
++    for (int s = 0; s < HC; ++s) {
++        ((float4 *) (dst + s*sd1 + t*sd2))[i4] = make_float4(
++            fmaf(v.x, p[s], r[s].x), fmaf(v.y, p[s], r[s].y), fmaf(v.z, p[s], r[s].z), fmaf(v.w, p[s], r[s].w));
++    }
++}
++
++static bool kepler_hc_post_batch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * post,
++        const bool gated, const float gate_in, const float gate_out) {
++    constexpr int BS = 128, HC = 4;
++    static const bool on = !getenv("KG_HC_POST_BATCH") || atoi(getenv("KG_HC_POST_BATCH")) != 0; // 0: the generic kernel
++    const ggml_tensor * x        = dst->src[0];
++    const ggml_tensor * residual = dst->src[1];
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    if (!on || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= 500 || dst->src[3] != nullptr || post->type != GGML_TYPE_F32) {
++        return false;
++    }
++    for (const ggml_tensor * t : { x, residual, (const ggml_tensor *) dst }) {
++        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || (uintptr_t) t->data % 16 != 0 || t->nb[1] % 16 != 0 || t->nb[2] % 16 != 0) {
++            return false;
++        }
++    }
++    if (residual->ne[1] != HC || x->ne[0] % (4*BS) != 0 || x->ne[1] < 2 || x->ne[1] > 65535 || dst->ne[3] != 1) {
++        return false;
++    }
++    const int64_t F = sizeof(float);
++    auto kernel = gated ? kepler_hc_post_batch_f32<BS, HC, true> : kepler_hc_post_batch_f32<BS, HC, false>;
++    kernel<<<dim3(x->ne[0]/(4*BS), x->ne[1]), BS, 0, ctx.stream()>>>(
++        (const float *) x->data, (const float *) residual->data, (const float *) post->data, (float *) dst->data,
++        x->nb[1]/F, residual->nb[1]/F, residual->nb[2]/F, post->nb[0]/F, post->nb[1]/F, dst->nb[1]/F, dst->nb[2]/F, gate_in, gate_out);
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++
+ // fused dst = scale_out*sigmoid(x*scale_in + base) + bias_out
+ static __global__ void dsv4_hc_weights_f32(
+         const float * x,
+@@ -381,6 +436,10 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     GGML_ASSERT(post->type == dst->type);
+     GGML_ASSERT(comb == nullptr || comb->type == dst->type);
+ 
++    if (kepler_hc_post_batch(ctx, dst, post, gated, gate_in, gate_out)) {
++        return;
++    }
++
+     GGML_TENSOR_LOCALS(size_t, nbx, x,        nb);
+     GGML_TENSOR_LOCALS(size_t, nbr, residual, nb);
+     GGML_TENSOR_LOCALS(size_t, nbp, post,     nb);
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 4f778e838..8eea733f5 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -271,7 +271,8 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
+     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
+     //     probably because the internal kernel selection logic is suboptimal.
+-    if (src0_t && !scale_alpha && nb10 == sizeof(float) && ggml_cuda_kepler_gemm_narrow_supported(ne01, ne11, ne10) && (uintptr_t) dst->data % 16 == 0 && nb1 % 16 == 0) {
++    if (src0_t && !scale_alpha && nb10 == sizeof(float) && ggml_cuda_kepler_gemm_narrow_supported(ne01, ne11, ne10) && (uintptr_t) dst->data % 16 == 0 && nb1 % 16 == 0 &&
++            (uintptr_t) src1_ptr % 16 == 0 && s11 % 4 == 0) {
+         ggml_cuda_kepler_gemm_narrow(ctx, (const float *) src0_ptr, s01, src1, (const float *) src1_ptr, s11, dst);
+     } else if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
+         CUBLAS_CHECK(
+-- 
+2.39.5
+

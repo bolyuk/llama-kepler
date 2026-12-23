@@ -2104,6 +2104,21 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - The strided split of 0100 reaches 2.4 TFLOPS only with 1024 tokens per matrix; experts do not have that many.
 - The 50 most used experts per layer, chosen on the first half of a text, take 76 / 82 % of the pairs of the second half (top 10: 39 / 49 %).
 
+### 0101: hc_post of prompt batches without 64-bit divisions, prefill +4.0 % (`bench/hcpost.cu`, `ab135.sh`, 2026-12-23)
+- Found by the reviewing session, by reading: above 4 tokens the generic `dsv4_hc_post` ran, which gets element, stream and token from a flat 64-bit
+  index. The SASS has 3 calls per element for it. 78 calls, ~122 ms per 1024 tokens on both cards.
+- Indices from block and thread numbers, 4 floats at once, x read once for the 4 streams. 1024 tokens: K40m 1.636 -> **0.306 ms**, K40c 1.644 -> **0.312**;
+  16 tokens 0.032 -> 0.011. Outputs bit-identical; block sizes 64 to 512 are equal.
+- pp4096 at `-ub 1024`, off / on / on / off: 355.6 / **370.1 / 370.1** / 355.9 t/s. KLD on vs off exactly 0, same top 1 100 %.
+- Integer divisions elsewhere (`tools`: cuobjdump, `sassloop.py`): in our own GEMV kernels two 32-bit ones per thread before the loop, none inside. Not worth a change.
+  Generic `dsv4_hc_pre` has the same divisions but moves 72 MB in 0.32 ms, close to the memory limit already.
+
+### Q4_K gate/up experts with the importance matrix (`ab133.sh`, 2026-12-23)
+- The production experts were made with unsloth's importance matrix: repeated from BF16 with it, 99.8 % of the IQ4_XS blocks of the first layers are identical.
+- KLD against Q8_0 experts in layers 0-23 (same 6 x 2048 tokens): IQ4_XS as shipped 0.0201 +- 0.0007, plain Q4_K 0.0196 +- 0.0009,
+  **Q4_K with the matrix 0.0185 +- 0.0007** (top 1 95.6 / 95.1 / 95.4 %). File on the rig: `Mix-q4k-im.gguf`.
+- Q4_K costs 237 MiB per card. Next: the down experts of layers 24-39 from Q5_K to Q4_K with the matrix (-256 MiB per card), KLD and speed.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
