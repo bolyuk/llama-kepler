@@ -2479,6 +2479,15 @@ Room for a capture only from a graph unused for 1 s, otherwise the graph runs wi
 77.15 t/s, 22.7 ms per round (0109: 74.4 / 23.5); pp4096 396.8; 98056-token prompt 277 s (354 t/s), then 68.6 t/s, needle found; 13 repeated prompts and 40 varied requests without an
 error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<2, 2>`, 8 bytes, known since 0109.
 
+### 0114: wait for short catch-up decodes of the draft head (`ab179.sh`, `bench/imgloop.py`, 2026-12-24)
+- Found by reading, never seen: since 0112 the site kernel for 3 or 4 tokens needs ~120 registers per thread. One block fills a K40m SMX (61440 of 65536), two fill one of the K40c.
+  A kernel of the draft context that waits for the other card keeps its registers. If one of these waits on card A and the target kernel fills card B first, both wait forever.
+- 0105/0106 excluded this for the normal rounds: they are synced by the sampling or by the extra wait. Left was the catch-up after a prompt batch of more than 8 tokens: nobody reads
+  its output. If its last ubatch has 1-8 rows and the next target batch 2-4 tokens, both can meet. That needs an image followed by a few text tokens: after text the server saves a checkpoint, which syncs.
+- Test: 5 image sizes (two of them leave a tail of 2 and 4 rows, one 8), 0-5 words after the image, twice. 0113: 60 of 60 fine. So the hang is possible on paper, but it did not happen here.
+- Now `llama_synchronize` on the draft context after a catch-up decode whose last ubatch has <= 8 rows. Same 60 of 60, head_test 76.98 t/s (0113: 77.15), repeated prompts fine. Free in the normal rounds.
+- Without this patch `KG_HC_SITE=2` avoids the case.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
