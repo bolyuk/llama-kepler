@@ -1,0 +1,227 @@
+From 462657f870c3230325b848d011c6e095b8c99ca5 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 24 Dec 2026 02:50:52 +0000
+Subject: [PATCH] cuda : Kepler: hyper-connection site kernel, less work before
+ the first barrier
+
+- one thread per stream adds up the norm over the warps; before all 512 threads did the same 64 loads
+- the hc_post output is written after the other blocks are released, nothing in the kernel reads it
+- the two blocks that do the exchange take the short end of the rows in the other phases
+- the row addresses stay in registers
+
+60 -> 56 us per site with a cold instruction cache, outputs bit-identical.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 84 ++++++++++++++++++-------------
+ 1 file changed, 50 insertions(+), 34 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 47afdce6e..a1679d11d 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -6276,18 +6276,22 @@ static __global__ void __launch_bounds__(512, 2) kepler_hc_site_q8r(const kg_hc_
+     __shared__ float4 sx[NC][64];
+     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+     int * ctr = a.ar.ctr + 3;
++    // the blocks of phase 0 are the last ones in the other phases, where the first blocks get one round more
++    const int bi = gridDim.x - 1 - blockIdx.x;
+     const int token = kg_ar_dt_token(a.ar);
+     {
+-        const int sub = tid & 1, b = tid >> 1, ngroups = (a.nrows + RPW - 1)/RPW;
+-        const int64_t rs = 256*34, qoff = 2*256 + 32*b + 16*sub;
++        // nrows is a multiple of RPW (checked by the launcher). W: scale of the lane's block in the first row of the group
++        const int sub = tid & 1, b = tid >> 1, ngroups = a.nrows/RPW;
++        constexpr uint32_t rs = 256*34;
++        const uint32_t qrel = 2*256 + 30*b + 16*sub, wstep = gridDim.x*RPW*rs; // weights relative to the scale; next group
++        const char * W = a.Wd + bi*RPW*rs + 2*b;
+         uint4 pq;
+         half  pd;
+-        const auto load = [&](const int row) {
+-            const char * rp = a.Wd + (int64_t) min(row, a.nrows - 1)*rs;
+-            pd = __ldg((const half *) rp + b);
+-            pq = __ldg((const uint4 *) (rp + qoff));
++        const auto load = [&](const char * rp) {
++            pd = __ldg((const half *) rp);
++            pq = __ldg((const uint4 *) (rp + qrel));
+         };
+-        load(blockIdx.x*RPW);
++        load(W);
+ 
+         if ((int) blockIdx.x < NC) {
+             const int t = blockIdx.x, slot = token & 1, i4 = t*(NE/4) + tid;
+@@ -6325,6 +6329,15 @@ static __global__ void __launch_bounds__(512, 2) kepler_hc_site_q8r(const kg_hc_
+                 }
+             }
+             __syncthreads();
++            if (tid < HC) { // one thread per stream adds up the warps
++                float sum = 0.0f;
++#pragma unroll
++                for (int w = 0; w < NW; ++w) {
++                    sum += nrm[w][tid];
++                }
++                nrm[0][tid] = rsqrtf(sum / NE + a.eps);
++            }
++            __syncthreads();
+             if (a.cross_block) { // the outputs alias rows another token's block reads
+                 if (tid == 0) {
+                     __threadfence();
+@@ -6338,14 +6351,8 @@ static __global__ void __launch_bounds__(512, 2) kepler_hc_site_q8r(const kg_hc_
+             }
+ #pragma unroll
+             for (int s = 0; s < HC; ++s) {
+-                float sum = 0.0f;
+-#pragma unroll
+-                for (int w = 0; w < NW; ++w) {
+-                    sum += nrm[w][s];
+-                }
+-                const float  scale = rsqrtf(sum / NE + a.eps);
++                const float  scale = nrm[0][s];
+                 const float4 g = ((const float4 *) (a.gamma + s*NE))[tid], q = v[s];
+-                ((float4 *) (a.post + (t*HC + s)*NE))[tid] = q;
+                 ((float4 *) (a.xn   + (t*HC + s)*NE))[tid] = make_float4(q.x*scale*g.x, q.y*scale*g.y, q.z*scale*g.z, q.w*scale*g.w);
+             }
+             __threadfence();
+@@ -6353,6 +6360,11 @@ static __global__ void __launch_bounds__(512, 2) kepler_hc_site_q8r(const kg_hc_
+             if (tid == 0) {
+                 atomicAdd(ctr + 1, 1);
+             }
++            // nothing in this kernel reads the hc_post output, so the other blocks do not wait for it
++#pragma unroll
++            for (int s = 0; s < HC; ++s) {
++                ((float4 *) (a.post + (t*HC + s)*NE))[tid] = v[s];
++            }
+         }
+         if (tid == 0) {
+             kg_grid_wait(ctr + 1, NC);
+@@ -6370,7 +6382,7 @@ static __global__ void __launch_bounds__(512, 2) kepler_hc_site_q8r(const kg_hc_
+             }
+         }
+         int buf = 0;
+-        for (int g = blockIdx.x; g < ngroups; g += gridDim.x) {
++        for (int g = bi; g < ngroups; g += gridDim.x) {
+             const int row0 = g*RPW;
+             float acc[VP];
+ #pragma unroll
+@@ -6382,9 +6394,10 @@ static __global__ void __launch_bounds__(512, 2) kepler_hc_site_q8r(const kg_hc_
+                 const uint4 q = pq;
+                 const float d = __half2float(pd);
+                 if (r + 1 < RPW) {
+-                    load(row0 + r + 1);
++                    load(W + (r + 1)*rs);
+                 } else if (g + (int) gridDim.x < ngroups) {
+-                    load((g + gridDim.x)*RPW);
++                    W += wstep;
++                    load(W);
+                 }
+                 const uint32_t ws[4] = {q.x, q.y, q.z, q.w};
+                 float s[NC];
+@@ -6434,7 +6447,7 @@ static __global__ void __launch_bounds__(512, 2) kepler_hc_site_q8r(const kg_hc_
+             }
+             __syncthreads();
+             if (tid < RPW*NC) {
+-                const int c = tid % NC, row = row0 + tid / NC;
++                const int c = (uint32_t) tid % NC, row = row0 + (int) ((uint32_t) tid / NC);
+                 if (row < a.nrows) {
+                     float u = 0.0f;
+ #pragma unroll
+@@ -6442,9 +6455,9 @@ static __global__ void __launch_bounds__(512, 2) kepler_hc_site_q8r(const kg_hc_
+                         u += red[buf][w][tid];
+                     }
+                     u *= a.scale_lo;
+-                    a.lo[c*a.s_lo_tok + row] = u;
++                    a.lo[(uint32_t) (c*(int) a.s_lo_tok + row)] = u; // small tensors, 32 bits are enough
+                     if (row < a.n_silu) {
+-                        a.silu[c*a.s_silu_tok + row] = u / (1.0f + expf(-u));
++                        a.silu[(uint32_t) (c*(int) a.s_silu_tok + row)] = u / (1.0f + expf(-u));
+                     }
+                 }
+             }
+@@ -6455,16 +6468,17 @@ static __global__ void __launch_bounds__(512, 2) kepler_hc_site_q8r(const kg_hc_
+     const int ll = lane & 15, sub = lane >> 4, b = ll >> 1, hb = ll & 1, step = gridDim.x*NW;
+     float pd[2];
+     uint4 pq[2];
+-    const auto load = [&](const int ie) {
++    int ie = bi*NW + warp;
++    const uint32_t qrel = 16 + 30*b + 16*hb, wstep = step*(8*34);
++    const char * W = a.Wu + (uint32_t) (2*sub*NE + ie)*(8*34) + 2*b;
++    const auto load = [&]() {
+ #pragma unroll
+         for (int h = 0; h < 2; ++h) {
+-            const char * rp = a.Wu + (int64_t) ((2*sub + h)*NE + ie)*(8*34);
+-            pd[h] = __half2float(__ldg((const half *) rp + b));
+-            pq[h] = __ldg((const uint4 *) (rp + 16 + 32*b + 16*hb));
++            pd[h] = __half2float(__ldg((const half *) (W + h*(NE*8*34))));
++            pq[h] = __ldg((const uint4 *) (W + qrel + h*(NE*8*34)));
+         }
+     };
+-    int ie = blockIdx.x*NW + warp;
+-    load(ie); // the grid has at most NE warps
++    load(); // the grid has at most NE warps
+     __threadfence();
+     __syncthreads();
+     if (tid == 0) {
+@@ -6475,7 +6489,7 @@ static __global__ void __launch_bounds__(512, 2) kepler_hc_site_q8r(const kg_hc_
+     // One read of the silu output per block, uncached. With plain loads in every warp (480 warps, the same 2 KB of L2) the
+     // phase takes 14 us longer.
+     if (tid < 64*NC) {
+-        sx[tid / 64][tid % 64] = kg_ar_ld_cv_f4((const float4 *) (a.silu + (tid / 64)*a.s_silu_tok) + tid % 64);
++        sx[tid >> 6][tid & 63] = kg_ar_ld_cv_f4((const float4 *) (a.silu + (uint32_t) ((tid >> 6)*(int) a.s_silu_tok)) + (tid & 63));
+     }
+     __syncthreads();
+     float4 xv[NC][4];
+@@ -6487,12 +6501,13 @@ static __global__ void __launch_bounds__(512, 2) kepler_hc_site_q8r(const kg_hc_
+         }
+     }
+     const bool up = lane & 8;
+-    const int  st = 2*sub + (up ? 1 : 0);
+-    for (; ie < NE; ie += step) {
++    const float * xs = a.xn + (2*sub + (up ? 1 : 0))*NE + ie;
++    for (; ie < NE; ie += step, xs += step) {
+         const uint4 q[2] = {pq[0], pq[1]};
+         const float d[2] = {pd[0], pd[1]};
+         if (ie + step < NE) {
+-            load(ie + step);
++            W += wstep;
++            load();
+         }
+         float s[2][NC];
+ #pragma unroll
+@@ -6526,13 +6541,13 @@ static __global__ void __launch_bounds__(512, 2) kepler_hc_site_q8r(const kg_hc_
+             for (int o = 4; o > 0; o >>= 1) {
+                 t += __shfl_xor_sync(0xffffffff, t, o);
+             }
+-            float v = __ldg(a.xn + (c*HC + st)*NE + ie) * (1.0f / (1.0f + expf(-t)));
++            float v = __ldg(xs + c*HC*NE) * (1.0f / (1.0f + expf(-t)));
+ #pragma unroll
+             for (int o = 8; o < 32; o <<= 1) {
+                 v += __shfl_xor_sync(0xffffffff, v, o);
+             }
+             if (lane == 0) {
+-                a.pre[c*a.s_pre_tok + ie] = a.scale_pre * v;
++                a.pre[(uint32_t) (c*(int) a.s_pre_tok + ie)] = a.scale_pre * v;
+             }
+         }
+     }
+@@ -6562,7 +6577,7 @@ bool ggml_cuda_kepler_hc_site(ggml_backend_cuda_context & ctx, const kg_hc_site
+     if (!rows(s.x, NE, nt) || !rows(s.residual, NE*HC, nt) || !rows(s.gamma, NE*HC, 1) || !rows(s.post, NE*HC, nt) || !rows(s.xn, NE*HC, nt) ||
+         !rows(s.silu, 256, nt) || !rows(s.pre, NE, nt) || !rows(s.lo, s.w_down->ne[1], nt) ||
+         s.x->ne[0] != NE || s.residual->ne[0] != NE || s.post->ne[0] != NE || s.gamma->ne[0] != NE || s.pre->ne[0] != NE || s.pre->ne[1] != nt ||
+-        s.lo->ne[1] != nt || s.lo->ne[0] < 256 || s.lo->ne[0] > 512 || s.silu->ne[1] != nt ||
++        s.lo->ne[1] != nt || s.lo->ne[0] < 256 || s.lo->ne[0] > 512 || s.lo->ne[0] % 2 != 0 || s.silu->ne[1] != nt ||
+         s.inject->type != GGML_TYPE_F32 || s.inject->ne[0] != HC || s.inject->ne[1] != nt || s.inject->nb[1] % F != 0) {
+         return false;
+     }
+@@ -6571,7 +6586,8 @@ bool ggml_cuda_kepler_hc_site(ggml_backend_cuda_context & ctx, const kg_hc_site
+     }
+     // within a phase one block's outputs must not be another block's inputs; between the phases the order is that of the graph
+     if (kg_tensors_overlap(s.xn, s.post) || kg_tensors_overlap(s.lo, s.xn) || kg_tensors_overlap(s.silu, s.xn) || kg_tensors_overlap(s.silu, s.lo) ||
+-        kg_tensors_overlap(s.pre, s.xn) || kg_tensors_overlap(s.pre, s.silu)) {
++        kg_tensors_overlap(s.pre, s.xn) || kg_tensors_overlap(s.pre, s.silu) ||
++        kg_tensors_overlap(s.post, s.lo) || kg_tensors_overlap(s.post, s.silu) || kg_tensors_overlap(s.post, s.pre)) { // post is written late
+         return false;
+     }
+     kg_hc_site_args a = {};
+-- 
+2.39.5
+

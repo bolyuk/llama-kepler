@@ -1,0 +1,154 @@
+From e12b19dadef5d108899362924b0bc86a7d500239 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 24 Dec 2026 02:25:12 +0000
+Subject: [PATCH] cuda : Kepler: q8 matrix groups with the addresses in
+ registers
+
+kepler_gemv_q8r_t2_multi recomputed the row address of every read from the row number, the grid and the matrix table.
+Matrix index, base and end now stay in registers and move by a constant step. For 2 tokens the K40m runs 6 smaller
+blocks per SMX. Outputs are bit-identical; 2 tokens -7..-8 %, 3 tokens -10..-13 % with a cold instruction cache.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 77 +++++++++++++++++++------------
+ 1 file changed, 47 insertions(+), 30 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index f4e247fe1..47afdce6e 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -4786,37 +4786,49 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2_multi(c
+     __shared__ float red[2][NW][VP];
+     const int ngroups = a.n_mats == 2 ? a.ng1 : a.ng2;
+     const int ngrid   = gridDim.x;
+-    const int64_t rs  = a.row_stride;
+-    const int qoff    = 2*a.nb + 32*b + 16*half_blk;
++    const uint32_t rs = (uint32_t) a.row_stride, step = (uint32_t) (ngrid*RPW)*rs;
++    const uint32_t qrel = 2*a.nb + 30*b + 16*half_blk; // weights of the lane relative to its scale
+     int buf = 0;
+ 
+     uint4 pfq[RB];
+     half  pfd[RB];
+-    auto load_rt = [&](const int g_idx, const int r0) {
+-        const bool is0 = g_idx < a.ng0;
+-        const bool is1 = !is0 && (a.n_mats == 2 || g_idx < a.ng1);
+-        const char * Wp = is0 ? a.W0  : (is1 ? a.W1  : a.W2);
+-        const int nr    = is0 ? a.nr0 : (is1 ? a.nr1 : a.nr2);
+-        const int rbase = (is0 ? g_idx : (is1 ? g_idx - a.ng0 : g_idx - a.ng1)) * RPW;
++    // the matrix changes at most twice while a block walks over the groups, so its base and end are kept in registers.
++    // The row counts are multiples of RPW (checked by the launcher), no clamp needed
++    int m = 0, g0 = 0, gend = 0;
++    const char * W = nullptr;
++    auto locate = [&](const int g) {
++        m    = g < a.ng0 ? 0 : a.n_mats == 2 || g < a.ng1 ? 1 : 2;
++        g0   = m == 0 ? 0 : m == 1 ? a.ng0 : a.ng1;
++        gend = m == 0 ? a.ng0 : m == 1 ? a.ng1 : a.ng2;
++        W    = (m == 0 ? a.W0 : m == 1 ? a.W1 : a.W2) + (uint32_t) ((g - g0)*RPW)*rs + 2*b;
++    };
++    auto load_rt = [&](const char * Wp) {
+ #pragma unroll
+         for (int j = 0; j < RB; ++j) {
+-            const char * rp = Wp + (int64_t) min(rbase + r0 + j, nr - 1) * rs;
+-            pfd[j] = __ldg((const half *) rp + b);
+-            pfq[j] = __ldg((const uint4 *) (rp + qoff));
++            const char * rp = Wp + j*rs;
++            pfd[j] = __ldg((const half *) rp);
++            pfq[j] = __ldg((const uint4 *) (rp + qrel));
+         }
+     };
++    int g = blockIdx.x;
++    if (g >= ngroups) {
++        return;
++    }
++    locate(g);
+     if constexpr (PF) {
+-        if (blockIdx.x < ngroups) {
+-            load_rt(blockIdx.x, 0);
+-        }
++        load_rt(W);
+     }
+ 
+-    for (int g = blockIdx.x; g < ngroups; g += ngrid) {
+-        const bool is0    = g < a.ng0;
+-        const bool is1    = !is0 && (a.n_mats == 2 || g < a.ng1);
+-        const char * Wp   = is0 ? a.W0  : (is1 ? a.W1  : a.W2);
+-        const int nrows   = is0 ? a.nr0 : (is1 ? a.nr1 : a.nr2);
+-        const int row0    = (is0 ? g : (is1 ? g - a.ng0 : g - a.ng1)) * RPW;
++    for (bool more = true; more;) {
++        // this group; the state moves on to the next one, whose first rows are loaded while this one is computed
++        const int row0 = (g - g0) * RPW, mc = m;
++        const char * Wc = W;
++        g   += ngrid;
++        W   += step;
++        more = g < ngroups;
++        if (more && g >= gend) {
++            locate(g);
++        }
+ 
+         float acc[VP];
+ #pragma unroll
+@@ -4835,16 +4847,16 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2_multi(c
+                     d[j] = __half2float(pfd[j]);
+                 }
+                 if (r + RB < RPW) {
+-                    load_rt(g, r + RB);
+-                } else if (g + ngrid < ngroups) {
+-                    load_rt(g + ngrid, 0);
++                    load_rt(Wc + (r + RB)*rs);
++                } else if (more) {
++                    load_rt(W);
+                 }
+             } else {
++                load_rt(Wc + r*rs);
+ #pragma unroll
+                 for (int j = 0; j < RB; ++j) {
+-                    const char * rp = Wp + (int64_t) min(row0 + r + j, nrows - 1) * rs;
+-                    d[j] = __half2float(__ldg((const half *) rp + b));
+-                    q[j] = __ldg((const uint4 *) (rp + qoff));
++                    q[j] = pfq[j];
++                    d[j] = __half2float(pfd[j]);
+                 }
+             }
+ #pragma unroll
+@@ -4900,14 +4912,14 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2_multi(c
+         __syncthreads();
+         if (tid < RPW*NC) {
+             const int rr = tid / NC, cc = tid % NC;
+-            if (row0 + rr < nrows) {
++            if (row0 + rr < (mc == 0 ? a.nr0 : mc == 1 ? a.nr1 : a.nr2)) {
+                 float u = 0.0f;
+ #pragma unroll
+                 for (int w = 0; w < NW; ++w) {
+                     u += red[buf][w][tid];
+                 }
+-                float * yp      = is0 ? a.y0  : (is1 ? a.y1  : a.y2);
+-                const int64_t s = is0 ? a.sy0 : (is1 ? a.sy1 : a.sy2);
++                float * yp      = mc == 0 ? a.y0  : mc == 1 ? a.y1  : a.y2;
++                const int64_t s = mc == 0 ? a.sy0 : mc == 1 ? a.sy1 : a.sy2;
+                 yp[cc*s + row0 + rr] = u;
+             }
+         }
+@@ -4960,6 +4972,9 @@ bool ggml_cuda_kepler_gemv_q8r_multi(ggml_backend_cuda_context & ctx, ggml_tenso
+         Ws[m]  = W_ptr;
+         ys[m]  = (float *) y->data;
+         nrs[m] = (int) w->ne[1];
++        if (nrs[m] % 8 != 0) {
++            return false; // the kernels walk over groups of 4 or 8 rows without a clamp
++        }
+         sys[m] = (int64_t) (y->nb[1] / sizeof(float));
+     }
+ 
+@@ -4983,7 +4998,9 @@ bool ggml_cuda_kepler_gemv_q8r_multi(ggml_backend_cuda_context & ctx, ggml_tenso
+         a.ng2 = a.ng1 + (n_mats > 2 ? (a.nr2 + RPW - 1) / RPW : 0);
+         const int occ  = nt == 2 ? (cc == 350 ? 6 : 10) : 8;
+         const int grid = std::min(n_mats == 2 ? a.ng1 : a.ng2, nsm * occ);
+-        if (nt == 2) {
++        if (nt == 2 && cc == 350) {
++            kepler_gemv_q8r_t2_multi<4, RPW, 2, 6, 2, true><<<grid, 4*32, 0, stream>>>(a);
++        } else if (nt == 2) {
+             kepler_gemv_q8r_t2_multi<4, RPW, 2, 4, 2, true><<<grid, 4*32, 0, stream>>>(a);
+         } else {
+             kepler_gemv_q8r_t2_multi<4, RPW, 2, 4, 3, true><<<grid, 4*32, 0, stream>>>(a);
+-- 
+2.39.5
+

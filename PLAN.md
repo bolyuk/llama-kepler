@@ -4,7 +4,7 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-23, patches up to 0107)
+## Status (2026-12-23, patches up to 0109)
 - **0083-0088: 100k context** with K/V q8_0 (`-c 102400`), long prompts 200-208 t/s, decode 69.0-69.5 t/s (f16: 70.1), 55.4 t/s at 98k depth.
 - **0081: server MTP 70.3 t/s**, 25.0 ms per round (6 prompts), 71.0 with Q4_K experts (24 prompts).
 - 0073: server MTP 66.2 t/s (6 prompts, `bench/head_test.py`; 64.9 before).

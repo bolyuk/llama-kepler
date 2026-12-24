@@ -1,8 +1,8 @@
-# Research questions, 2026-12-24 (state: patches 0001-0107)
+# Research questions, 2026-12-24 (state: patches 0001-0109)
 
 For a deep-research run. Background: `BRIEF.md` (one page), numbers and negatives: `RESULTS.md`. Hardware: Tesla K40m (GK110B, cc 3.5) and K40c (cc 3.7),
 CUDA 11.8, driver 470, PCIe Gen3 x8 each, no P2P. Model: Qwen4-35B-A3B hybrid (30 gated-delta-net + 10 sparse-attention layers, 40 layers, 256 experts, 8 used),
-tensor split over both cards, one MTP draft. A round = 2-token verify + 1 draft = ~24.0 ms, ~72.6 t/s.
+tensor split over both cards, one MTP draft. A round = 2-token verify + 1 draft = ~23.5 ms, ~74.4 t/s.
 
 Rules for the answer: say for each claim whether it was measured on Kepler, on another GPU, or is an estimate; give the source; no idea from the
 "tried and negative" list of BRIEF.md without a new angle.

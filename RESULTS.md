@@ -2303,6 +2303,49 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - ~+3.8 ms per round for 10 layers (+16 %), ~+2.7 ms with the union of the two lists (estimate). Not measured: next to the AllReduces of a running round.
   A split (newest ~100k in VRAM, older in RAM) would cost less; it depends on how old the selected cells are. Not planned now (owner: speed first).
 
+### 0108: q8 matrix groups with the addresses in registers, +0.8 % (`bench/q8adr.cu`, `ab156.sh`, 2026-12-24)
+- `kepler_gemv_q8r_t2_multi` (33 launches, the second largest item on the K40m) worked out the address of every read from the row number, the grid and the matrix table. Now matrix
+  index, base and end stay in registers and move by a constant step. Outputs bit-identical. us per launch, cold instruction caches:
+
+| rows, tokens | K40m | K40c |
+|---|---|---|
+| 6144 + 32, 2 | 77.8 -> **72.1** | 72.0 -> **66.0** |
+| 6144 + 32, 3 | 95.2 -> 85.7 | 83.1 -> 72.4 |
+| 4096 + 256 + 256, 2 | 61.1 -> 56.7 | 57.3 -> 53.3 |
+| 4096 + 256 + 256, 3 | 76.1 -> 68.9 | 65.9 -> 58.2 |
+| both, 4 | -1 to -2 % | -1 to -2 % |
+
+- 2 tokens on the K40m need 80 instead of 89 registers now if 6 blocks per SMX are asked for; with the old limit of 4 it was slower than before.
+- Model, libs of 0107 / 0108 / 0108 / 0107: 73.14 / **73.68 / 73.74** / 73.09 t/s, 23.9 -> 23.7 ms per round, same texts, KLD 0.000000, same top 1 100 %.
+- No gain: the same change in the single matrix kernel `kepler_gemv_q8r_t2` (the compiler already does it there); a decode bias like in the experts for dense q8; a clamp
+  for the last row (costs more than it is worth, the row counts are multiples of 8 and the launcher checks that).
+- `test-backend-ops` MUL_MAT_ID on the K40m with `KG_XREG=1` and `0`: all k = 256 cases pass (0107).
+
+### 0109: hyper-connection site, less work before the first barrier, +0.8 % (`bench/hc/siteadr.cu`, `sitephase.cu`, `ab157.sh`, 2026-12-24)
+- Clock readings inside the kernel (56 us, both cards): exchange ~7, sum + norms 4.5, **writing the norm output 4.8**, hc_down 17 (13.5 in the blocks with one round less),
+  barrier 2.2, hc_up 14. While the two exchange blocks work, the other 28 wait.
+- In the 4.8 us every one of the 512 threads added up the same 64 numbers of shared memory. Now one thread per stream does it; the hc_post output is written after the other
+  blocks are released; the two exchange blocks get the short end of the rows; the addresses stay in registers.
+- Per site, both cards, cold: 59.9 -> **56.3 us** (warm 56.3 -> 53.8), outputs bit-identical. The kernel spills 8 bytes, inside the 64 registers it must keep.
+- Model, 0108 / 0109 / 0109 / 0108: 73.74 / **74.38 / 74.42** / 73.86 t/s, 23.7 -> 23.5 ms per round, same texts, KLD 0.000000.
+- No gain: residual and gamma loaded before the exchange (+0.4 / +2 us); the last 20 rows one per block instead of two (+2 us).
+- nvcc 11.8 miscompiled a `for (bool more = true; more;)` loop there: the blocks that skip the exchange never entered it. A counted loop is fine.
+
+### Negative: exchange without flags (`bench/hc/artag.cu`, 2026-12-24)
+- Idea: every float4 carries 3 floats and the number of the exchange, the reader polls the data itself; no fence, no flags. Loop inside a kernel, 512 threads, us:
+
+| floats | flags (today) | tagged data | one flag per warp |
+|---|---|---|---|
+| 256 | 4.9 | **3.4** | 4.4 |
+| 1024 | 5.5 | **4.5** | 4.8 |
+| 2048 | 7.4 | 7.0 | 6.6 |
+| 4096 (ours) | 10.1 | 10.5 | **9.2** |
+
+- Our exchanges have 4096 floats: polling the data eats the read bandwidth it wants to save. One flag per warp would be ~0.05 ms per round, but it changes a protocol that
+  plain and fused kernels share. Not taken. Worth remembering for small payloads.
+- Polling loops in CUDA C: both nvcc and ptxas drop a loop around `ld.global.cv` (the load counts as constant inside the loop). It has to be `ld.volatile.global`.
+  The first runs looked 2 us faster only because nobody waited.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
