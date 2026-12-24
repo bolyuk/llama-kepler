@@ -1,4 +1,4 @@
-# llama-kepler in one page (state 2026-12-24, patches 0001-0115; production runs 0109)
+# llama-kepler in one page (state 2026-12-24, patches 0001-0117; production runs 0109)
 
 Compact context for reviewers with a small context window. Full numbers: RESULTS.md, open items: PLAN.md.
 
@@ -20,6 +20,7 @@ Compact context for reviewers with a small context window. Full numbers: RESULTS
 | t/s | start (2026-12-15) | now |
 |---|---|---|
 | server, MTP, short context | 28 (without MTP) | ~78.0 (0115) |
+| server, MTP, code edits and copies (suffix drafts) | - | 105-112 (0117) |
 | server, MTP, after a 24k prompt | - | ~65 (before 0105, not measured since) |
 | server, MTP, after a 98k prompt | - | ~69 (0113) |
 | prefill, pp4096 at depth 0 / 32k, `-ub 1024` | 143 (pp512) | ~398 (0103); 357 at 41-45k |

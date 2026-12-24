@@ -4,8 +4,8 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-24, patches up to 0115; production runs 0109, 0115 is tested and waits for the deployment)
-- **0110-0113: server MTP 77.2 t/s**, 22.7 ms per round; fix of a server abort on a repeated prompt (0111). 0114 closes a possible hang of 0112 after images. **0115: 78.0 t/s**, 22.5 ms per round.
+## Status (2026-12-24, patches up to 0117; production runs 0109, 0117 is tested and waits for the deployment)
+- **0110-0113: server MTP 77.2 t/s**, 22.7 ms per round; fix of a server abort on a repeated prompt (0111). 0114 closes a possible hang of 0112 after images. **0115: 78.0 t/s**, 22.5 ms per round. 0117: edits and copies of code 105-112 t/s (before: 98-104).
 - **0105-0109: server MTP 74.4 t/s**, 23.5 ms per round (6 prompts), 68.9 t/s after a 98k prompt, prompts 355 t/s at 98k. The rig is on again since 2026-12-24 10:39 CET for the list below; production is stopped while tests run.
 
 ### What is open (2026-12-24, after the second research report; this list goes before the older item texts below)
@@ -31,10 +31,11 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 | A15 | K/V tiering for more than 128k context | only if more than 125k is wanted; log the age of the selected cells first |
 | A16 | acceptance calibrator / entropy gate, block verification for temperature > 0 (item 23) | low, nothing for greedy |
 | A17 | chunked WY delta net for prompts; LaRoSA / TEAL activation sparsity (item 25) | low |
-| A18 | checkpoint right before the trailing `<think>` of the prompt, kept when the one at the prompt end is made (TOTEST) | after A8: check first what a second chat turn reuses today |
-| A19 | guards for the SAM drafter: ring of rejected suffixes, cooldown, larger minimum at long context, gate against a confident MTP head (TOTEST) | after A18 |
+| A18 | checkpoint right before the trailing `<think>` of the prompt, kept when the one at the prompt end is made (TOTEST) | **closed, not needed**: turn 2 already reuses all but 4 tokens. Found on the way: **0116**, -0.09 s per turn |
+| A19 | guards for the SAM drafter: ring of rejected suffixes, cooldown, larger minimum at long context, gate against a confident MTP head (TOTEST) | **done, 0117**: the guards give +2.5 % on JSON and nothing elsewhere; more rows put off by the head: **+7..8 % on edits and copies** |
 | A20 | rebuilt graphs at every step of n_kv | **done, 0113: 74.7 -> 77.3 t/s**. Left: ~60 ms per rebuild (build, one direct run, capture), once per 1024 tokens, and once per width at the start of a request |
 | A21 | `kepler_gemv_q8r_t2_multi` (0108) keeps a `for (bool more = true; more;)` loop, the form that nvcc 11.8 compiled wrongly in 0109 | low; the current build is bit-identical, a counted loop would not depend on the next build |
+| A22 | suffix drafts of up to 7 tokens while the cursor stays locked on (copies): ~6.5 ms per further token, so ~7.4 instead of 8.3 ms per token | est. +10 % on copies only; needs `n_rs_seq` 7 (memory for the GDN replay) and verify batches of 8 tokens in the narrow kernels |
 | - | more layer glue in fewer launches (stage 4) | partly done (0105, 0109); A8 is in 0115 |
 | - | hc_post + norm in one kernel for prompts (Q9-3) | **done, neutral** (ab159): 398.0 vs 399.1 t/s, dropped |
 

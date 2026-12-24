@@ -2511,8 +2511,26 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **78.05/76.61 and 77.88/76.47 t/s against 77.37/75.90 and 77.15/75.60: +0.9 %**, 22.5 against 22.7 ms per round. Memory -6 / -2 MiB.
 - Texts differ from 0114 (the 12 sites now sum in another order), and are the same in every run of 0115. KLD to the independent reference 0.00570 (0114: 0.00617), PPL 7.338 (7.345; reference 7.340).
   0115 against itself 0.000000, also with `KG_SITE_ROUTER=0`: the router part is exact and there is no race.
-- Production test (ab187): pp4096 398.3 t/s, head_test 77.83 t/s, 13 repeated prompts, 98k prompt 352 t/s with the needle found and 69.6 t/s after it, 40 of 40 varied requests, images fine; at most 12054 MiB, 72 C.
+- Production test (ab187): pp4096 398.3 t/s, head_test 77.83 t/s, 13 repeated prompts, 98k prompt 352 t/s with the needle found and 69.6 t/s after it, 40 of 40 varied requests, 30 of 30 images; at most 12062 MiB, 72 C.
 - Not done: the router phase for 3 and 4 tokens; three sites that still are not fused.
+
+### 0116: a chat turn keeps the checkpoint it was restored from (A18: `bench/turns.py`, ab188, ab189, 2026-12-24)
+- The planned checkpoint before the trailing `<think>` is **not needed**: the server already makes one 4 tokens before the end of the prompt, which is just that place.
+  4 turns with a 4.4k first message, thinking on, only the answers sent back: turn 2 reuses 4462 of the 4466 old prompt tokens and processes 85 (the new message), turn 3 125, turn 4 22.
+- The trace showed something else: after every restore the server read the same state back (70 MiB) and replaced the checkpoint with an identical one. Now it is kept.
+  Turns 2-4: 1.11 / 1.22 / 0.70 s -> 1.02 / 1.13 / 0.61 s, a repeated prompt 0.18 -> 0.10 s; the same answer lengths.
+
+### 0117: fewer catch-ups of the head during suffix drafts, pause after a miss (A19: `bench/samload.py`, `bench/samsim.py`, `bench/sam-log.diff`, ab189-ab191, 2026-12-24)
+- Prices from the round log: suffix round with 1 / 2 / 3 drafted tokens 20.8 / 26.7 / 33.2 ms, head round 23.4 ms, but 27 with 1-3 rows waiting, 30 with 5-12 rows waiting, 33 with ~20, 40 with ~55, 51 with ~110.
+  The head could put off 16 rows at most, so 181 of 245 series of suffix rounds ended after exactly three rounds with an expensive head round.
+- Limit of the waiting rows 16 / 32 / 64 / 120 (ab190, same texts): rename 106.5 / 111.4 / 113.5 / **114.8** t/s, copy 104.0 / 108.7 / 111.6 / **112.3**. Memory unchanged. 120 is the new default (`KG_MTP_DEFER`).
+- Simulator on the logged texts (11 requests: code edits, JSON, prose, 24k prompts; it gives 108 and 116 t/s where the rig gives 106.5 and 114.8). The guards of the plan:
+  other minimum match (6-32): -0.3..+0.2 %; no second try of a rejected continuation: +0.2 %; larger minimum at long context: -0.04 %; pause after a miss, doubled each time: +0.24 %, **all of it from JSON (+2.5 %)**.
+  A gate against a confident head has nothing to win: a suffix match of 16+ is right in 87-100 % of the cases, and shorter ones start few rounds.
+- Built: the limit and the pause (16 tokens, then 32, ... up to 256; `KG_MTP_SAM_PAUSE=0` = off).
+- ab191, same binary, new against old rules: rename 112.4 / 104.3, comments 105.2 / 97.8, JSON 86.0 / 81.1, long edit after 24k 103.0 / 96.8 t/s; prose and explanations equal within 0.5 %, refactor +1.8 % with another text.
+  All 11 requests **83.5 / 81.6 t/s, +2.3 %**. head_test (no suffix hits) 77.64 t/s. 13 repeated prompts and 40 varied requests fine, at most 12058 MiB, 73 C.
+- Most texts are identical, some differ after a few hundred tokens: verification batches of another width round differently, as before.
 
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.

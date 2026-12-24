@@ -1,0 +1,49 @@
+From da40260f7df6bc40f20b54ffb68c3676b49e08d4 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 24 Dec 2026 19:34:44 +0000
+Subject: [PATCH 116/117] server : keep the context checkpoint a task was
+ restored from
+
+A chat turn that starts from a checkpoint read the same state back from the
+devices and replaced the checkpoint with an identical one: 70 MiB and ~90 ms
+per turn on two K40. Keep it instead, and do not prune it during this task.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ tools/server/server-context.cpp | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index aa9e92291..1ccc76738 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2730,6 +2730,18 @@ private:
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+         const int id_task = slot.task->id;
+ 
++        // the checkpoint this task was restored from: the state is still the same, no need to read it back again
++        {
++            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
++            for (const auto & it : slot.prompt.checkpoints) {
++                if (it->n_tokens == n_tokens_new && n_tokens_new == (int64_t) slot.stats.n_prompt_cached && it->id_task != -1 &&
++                    it->pos_min == pos_min && it->pos_max == pos_max && it->data_dft.empty() == (ctx_dft == nullptr)) {
++                    SLT_TRC(slot, "keeping the context checkpoint at n_tokens = %" PRId64 "\n", it->n_tokens);
++                    return;
++                }
++            }
++        }
++
+         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
+         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
+         {
+@@ -2742,6 +2754,7 @@ private:
+ 
+                 const bool keep =
+                     cur.id_task == id_task ||
++                    cur.n_tokens == (int64_t) slot.stats.n_prompt_cached || // the one this task was restored from
+                     it == slot.prompt.checkpoints.begin() ||
+                     cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
+                     cur.n_tokens + params_base.checkpoint_min_step <= next;
+-- 
+2.39.5
+

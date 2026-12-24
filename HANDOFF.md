@@ -5,10 +5,10 @@ DONE.md / RESULTS.md (closed items, all numbers and negatives). Owner rule: work
 between items; push after each finished item; everything (negatives too) goes into RESULTS.md.
 
 ## Rig state
-- **On again since 2026-12-24 10:39 CET** (woken by WoL). llama-server is stopped while tests run: start it at the end, then power off (owner). Production binaries: **0109, which can abort on a repeated prompt (fixed in 0111)**. 0115 passed the full test (`ab187.sh`) and waits for the deployment (the owner does not need the server now).
+- **On again since 2026-12-24 10:39 CET** (woken by WoL). llama-server is stopped while tests run: start it at the end, then power off (owner). Production binaries: **0109, which can abort on a repeated prompt (fixed in 0111)**. 0115 passed the full test (`ab187.sh`), 0117 the server tests (`ab191.sh`); 0117 waits for the deployment (the owner does not need the server now).
 - gpu-rig (address and login: not in this public repo). Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0, K40c (reports cc 3.7, like GK210) CPU 00:01.1, both **PCIe Gen3 x8** since 2026-12-23 (before: x16 and Gen2 x4). Driver 470.256.02, CUDA 11.8.
-- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0115; build-rig has the same code. The old q8r_exact
+- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0117; build-rig has the same code. The old q8r_exact
   WIP is dropped (negative), diff in `patches/wip-0071-q8r-exact.diff`.
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to

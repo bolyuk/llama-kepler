@@ -1,0 +1,105 @@
+From 2a9eb4ab2d4fed8e836c2bfcbe63de8ed07be8da Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 24 Dec 2026 19:34:44 +0000
+Subject: [PATCH 117/117] speculative : fewer catch-ups of the MTP head during
+ suffix drafts
+
+The head may now put off up to 120 rows instead of 16 while the suffix
+automaton drafts (KG_MTP_DEFER). The catch-up costs ~7 ms for 12 rows and
+~28 ms for 110, so three suffix rounds in a row were always followed by an
+expensive head round.
+After a suffix draft with no accepted token there is no new one for 16 tokens,
+twice as long after every further miss (KG_MTP_SAM_PAUSE, 0 = off). Helps with
+tables and JSON, where long matches go on differently every time.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ common/speculative.cpp | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index dbc1d6200..31d77bedb 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2002,6 +2002,9 @@ struct kg_sam_drafter {
+     int32_t last_ep      = -1;
+     int32_t last_n_sam   = 0;
+     bool    last_all_acc = false;
++    // after a draft with no accepted token: no new one for a while, twice as long for each further miss
++    int32_t n_miss       = 0;
++    int32_t miss_pos     = 0;
+ 
+     kg_sam_drafter() { reset(); }
+ 
+@@ -2017,6 +2020,8 @@ struct kg_sam_drafter {
+         last_ep = -1;
+         last_n_sam = 0;
+         last_all_acc = false;
++        n_miss = 0;
++        miss_pos = 0;
+     }
+ 
+     void advance_query(llama_token c) {
+@@ -2104,6 +2109,10 @@ struct kg_sam_drafter {
+ 
+     void on_accept(uint16_t n_accepted) {
+         last_all_acc = (last_n_sam > 0 && (int32_t) n_accepted >= last_n_sam);
++        if (last_n_sam > 0) {
++            n_miss   = n_accepted > 0 ? 0 : n_miss + 1;
++            miss_pos = (int32_t) toks.size();
++        }
+     }
+ 
+     // Query SAM for id_last WITHOUT inserting id_last yet (avoids self-matching current position).
+@@ -2158,6 +2167,10 @@ struct kg_sam_drafter {
+         if (n_want > max_sam) {
+             n_want = max_sam;
+         }
++        static const int32_t pause = getenv("KG_MTP_SAM_PAUSE") ? atoi(getenv("KG_MTP_SAM_PAUSE")) : 8;
++        if (n_miss > 0 && !lock_on && n_toks - miss_pos < pause << std::min(n_miss, 5)) {
++            n_want = 0;
++        }
+         if (n_want <= 0 || ep < 0 || ep + 1 >= n_toks) {
+             last_n_sam = 0;
+             last_all_acc = false;
+@@ -2232,6 +2245,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     // without a draft() in between flushes them first. KG_MTP_MERGE=0 restores the eager catch-up.
+     bool merge_catchup = false;
+     bool sam_on        = false;
++    // rows the head may put off while the suffix automaton drafts (KG_MTP_DEFER). the catch-up costs about the same for
++    // 12 rows as for 2, so long copies want few of them. stays below the 128 rows of a draft ubatch
++    int32_t defer_max  = 120;
+     std::vector<bool>                     defer_on;   // [n_seq]
+     std::vector<int32_t>                  defer_n;    // [n_seq] entries still valid (accepted prefix)
+     std::vector<int32_t>                  defer_base; // [n_seq] valid entries before latest process()
+@@ -2419,6 +2435,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             merge_catchup = !is_mem_shared && !chain_heads && !(e && atoi(e) == 0);
+         }
+         sam_on = merge_catchup && kg_sam_enabled();
++        if (getenv("KG_MTP_DEFER")) {
++            defer_max = std::max(4, atoi(getenv("KG_MTP_DEFER")));
++        }
+         if (sam_on) {
+             this->n_max = std::max<int32_t>(this->params.n_max, 3);
+         }
+@@ -2554,7 +2573,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 const int32_t beg = i_batch_beg[seq_id];
+                 const int32_t n_rows = i_batch_end[seq_id] - beg + 1;
+                 if (defer_on[seq_id]) {
+-                    if (defer_n[seq_id] <= 0 || defer_n[seq_id] + n_rows > 16 ||
++                    if (defer_n[seq_id] <= 0 || defer_n[seq_id] + n_rows > defer_max ||
+                             defer_pos[seq_id][defer_n[seq_id] - 1] + 1 != batch_in.tokens[beg].pos[0]) {
+                         can_defer = false;
+                         break;
+@@ -2757,7 +2776,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+ 
+             // Zero-GPU-cost SAM hybrid: skip 3.45 ms MTP head on suffix matches >= 6 (strictly <= 3 tokens for 0058 graph cache)
+-            if (sam_on && !dp.result_q && dp.prompt != nullptr && (!defer_on[seq_id] || defer_n[seq_id] <= 12)) {
++            if (sam_on && !dp.result_q && dp.prompt != nullptr && (!defer_on[seq_id] || defer_n[seq_id] + 4 <= defer_max)) {
+                 int32_t max_sam = dp.n_max > 0 ? std::min<int32_t>(3, dp.n_max) : 3;
+                 const int32_t rs_cap = (int32_t) llama_n_rs_seq(params.ctx_tgt);
+                 if (rs_cap > 0) {
+-- 
+2.39.5
+

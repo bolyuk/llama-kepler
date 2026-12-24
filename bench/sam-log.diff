@@ -1,0 +1,99 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index dbc1d6200..7ef4d5d32 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2182,6 +2182,7 @@ static bool kg_sam_enabled() {
+ }
+ 
+ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
++    size_t g_seen = 0; int g_src = -1, g_na = 0; llama_tokens g_res; int64_t g_t = 0; // round log
+     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
+ 
+     common_batch batch;
+@@ -2232,6 +2233,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     // without a draft() in between flushes them first. KG_MTP_MERGE=0 restores the eager catch-up.
+     bool merge_catchup = false;
+     bool sam_on        = false;
++    int32_t defer_max  = 16; // rows the head may put off while the suffix drafter does the drafting (KG_MTP_DEFER)
+     std::vector<bool>                     defer_on;   // [n_seq]
+     std::vector<int32_t>                  defer_n;    // [n_seq] entries still valid (accepted prefix)
+     std::vector<int32_t>                  defer_base; // [n_seq] valid entries before latest process()
+@@ -2419,6 +2421,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             merge_catchup = !is_mem_shared && !chain_heads && !(e && atoi(e) == 0);
+         }
+         sam_on = merge_catchup && kg_sam_enabled();
++        if (getenv("KG_MTP_DEFER")) {
++            defer_max = std::max(4, atoi(getenv("KG_MTP_DEFER")));
++        }
+         if (sam_on) {
+             this->n_max = std::max<int32_t>(this->params.n_max, 3);
+         }
+@@ -2465,6 +2470,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         // reset here rather than per round, or two identical requests differ
+         common_sampler_reset(smpls[seq_id].get());
+ 
++        g_src = -1; g_seen = 0; fprintf(stderr, "SGB\n");
+         const int32_t N = (int32_t) prompt.size();
+         if (N <= 0) {
+             return;
+@@ -2554,7 +2560,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 const int32_t beg = i_batch_beg[seq_id];
+                 const int32_t n_rows = i_batch_end[seq_id] - beg + 1;
+                 if (defer_on[seq_id]) {
+-                    if (defer_n[seq_id] <= 0 || defer_n[seq_id] + n_rows > 16 ||
++                    if (defer_n[seq_id] <= 0 || defer_n[seq_id] + n_rows > defer_max ||
+                             defer_pos[seq_id][defer_n[seq_id] - 1] + 1 != batch_in.tokens[beg].pos[0]) {
+                         can_defer = false;
+                         break;
+@@ -2751,13 +2757,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 continue;
+             }
+ 
++            if (seq_id == 0 && dp.prompt) {
++                const int64_t t = ggml_time_us(); std::string o;
++                if (g_src >= 0) {
++                    o = "SGR " + std::to_string(g_src) + " " + std::to_string(g_na) + " " + std::to_string(t - g_t);
++                    for (auto x : g_res) { o += " " + std::to_string(x); }
++                    o += "\n";
++                }
++                o += "SGT";
++                for (; g_seen < dp.prompt->size(); g_seen++) { o += " " + std::to_string((*dp.prompt)[g_seen]); }
++                fprintf(stderr, "%s\nSGL %d\n", o.c_str(), dp.id_last);
++                g_t = t; g_na = 0; g_src = 0; g_res.clear();
++            }
++
+             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
+             if (!params.probabilistic) {
+                 dp.result_q = nullptr;
+             }
+ 
+             // Zero-GPU-cost SAM hybrid: skip 3.45 ms MTP head on suffix matches >= 6 (strictly <= 3 tokens for 0058 graph cache)
+-            if (sam_on && !dp.result_q && dp.prompt != nullptr && (!defer_on[seq_id] || defer_n[seq_id] <= 12)) {
++            if (sam_on && !dp.result_q && dp.prompt != nullptr && (!defer_on[seq_id] || defer_n[seq_id] + 4 <= defer_max)) {
+                 int32_t max_sam = dp.n_max > 0 ? std::min<int32_t>(3, dp.n_max) : 3;
+                 const int32_t rs_cap = (int32_t) llama_n_rs_seq(params.ctx_tgt);
+                 if (rs_cap > 0) {
+@@ -2765,6 +2784,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 }
+                 const int32_t n_sam = sam[seq_id].try_draft(*dp.prompt, dp.id_last, max_sam, *dp.result);
+                 if (n_sam > 0) {
++                    if (seq_id == 0) { g_src = 1; g_res = *dp.result; }
+                     sam_used[seq_id] = true;
+                     sam_hits++;
+                     sam_tokens += (size_t) n_sam;
+@@ -2897,6 +2917,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 auto & result = *dp.result;
+ 
+                 result.push_back(id);
++                if (seq_id == 0) { g_res = result; }
+ 
+                 if (dp.result_q) {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+@@ -2972,6 +2993,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             return;
+         }
+ 
++        if (seq_id == 0) { g_na = n_accepted; }
+         if (acc_wait[seq_id]) {
+             acc_wait[seq_id] = false;
+             acc_ema[seq_id] += ((n_accepted > 0 ? 1.0f : 0.0f) - acc_ema[seq_id]) / 16.0f;
