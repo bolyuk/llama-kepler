@@ -19,6 +19,8 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
 | MTP head (item 26) | A1 brought nothing; needs a new idea for the training. Owner |
 | Q4_K down experts in layers 32-39 | -268 MB over both cards (~+20k context, calculated), KLD +0.0016 (`research/2026-12-24-sensitivity-map.md`). Owner |
 | gate/up IQ4_XS -> Q4_K | ~-2 % ms per round, +237 MiB per card. Owner |
+| experts as FWHT-256 + Q4_1 | not started; quality unknown, KLD of one converted group first (TOTEST) |
+| PCIe read request size, relaxed ordering, StreamMemOps | never tried; system settings. Owner |
 | VBIOS clocks / voltage | owner only |
 
 ### Older status lines

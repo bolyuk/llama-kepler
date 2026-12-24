@@ -64,4 +64,4 @@ server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55,
 - Scripts containing backticks: write locally, scp, run (remote heredocs execute them).
 - CUDA graph replay skips host code in launch paths: host-side state must be recorded at capture and replayed (0053).
 - Skipping a graph node on the CUDA side is unsafe when its input's buffer is reused after it (gallocr): change the
-  graph instead (see TOTEST.md, QSA gate).
+  graph instead (see TOTEST.md, "Facts to keep").
