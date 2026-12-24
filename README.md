@@ -152,4 +152,4 @@ Documented with full numbers in [`BRIEF.md`](BRIEF.md) and [`RESULTS.md`](RESULT
 
 ## Upstream & Licensing
 
-The patch series in `patches/` applies to [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (MIT License).
+This repository is licensed under the [MIT License](LICENSE). The patch series in `patches/` applies to [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (also MIT License).
