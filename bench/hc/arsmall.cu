@@ -34,7 +34,7 @@ int main() {
     char * h[2]; float4 * x[2]; cudaEvent_t e0[2], e1[2];
     for (int d = 0; d < 2; ++d) {
         CK(cudaSetDevice(d));
-        CK(cudaHostAlloc((void **) &h[d], 2*SLOT, cudaHostAllocMapped | cudaHostAllocPortable));
+        CK(cudaHostAlloc((void **) &h[d], 2*SLOT, cudaHostAllocMapped | cudaHostAllocPortable | (getenv("WC") ? cudaHostAllocWriteCombined : 0)));
         CK(cudaMalloc(&x[d], MAXN*4)); CK(cudaMemset(x[d], 0, MAXN*4));
         CK(cudaEventCreate(&e0[d])); CK(cudaEventCreate(&e1[d]));
     }

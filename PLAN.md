@@ -23,8 +23,8 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 | A7 | producer kernels (wo, ssm_out, shexp down) write the AllReduce partial to host memory themselves | **closed, negative**: -1.6 us per exchange in the bench, -0.6 % in the model (ab183) |
 | A8 | router + top-8 at the end of the site kernel (40 MoE sites) | **done, 0115: +0.9 %** (77.4 -> 78.0 t/s), with 12 more sites fused |
 | A9 | V cache smaller than K (V = q5_0, or q4_0 + FWHT); skip V cells with weight < 1e-6 | KLD + dNLL + 98k needle; est. -0.1..-0.2 ms at 95k, ~121-125k context |
-| A10 | cuBLAS algorithm sweep (`cublasGemmEx`), 2048 x 2048 is 19 % slower on the K40c | 5 min bench. The K40c waits ~400 ms per 1024 tokens for the K40m anyway, so only a gain on the K40m counts |
-| A11 | write-combined host memory for the exchange | 5 min A/B; est. at most -0.05..-0.15 ms |
+| A10 | cuBLAS algorithm sweep (`cublasGemmEx`), 2048 x 2048 is 19 % slower on the K40c | **closed**: `cublasGemmEx` does not run on Kepler (status 8) |
+| A11 | write-combined host memory for the exchange | **closed**: no difference in the bench |
 | A12 | gate/up iq4_xs from BF16 in a sign + 3-bit codebook, or FWHT-256 + Q4_1 | KLD + dNLL of one converted group first, no kernel; est. -0.35..-0.6 ms per round, no extra VRAM |
 | A13 | one cell list for both verify tokens (item 25, Q9-1) | low: high quality risk, est. -0.5 ms at 95k, ~0.1 ms short |
 | A14 | GDN state in FP16 with stochastic rounding (item 25) | low; est. -0.25 ms per token, quality risk |
