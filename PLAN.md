@@ -4,7 +4,8 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-24, patches up to 0109, in production)
+## Status (2026-12-24, patches up to 0113; production runs 0109, 0113 is tested and waits for the deployment)
+- **0110-0113: server MTP 77.2 t/s**, 22.7 ms per round; fix of a server abort on a repeated prompt (0111).
 - **0105-0109: server MTP 74.4 t/s**, 23.5 ms per round (6 prompts), 68.9 t/s after a 98k prompt, prompts 355 t/s at 98k. The rig is on again since 2026-12-24 10:39 CET for the list below; production is stopped while tests run.
 
 ### What is open (2026-12-24, after the second research report; this list goes before the older item texts below)
@@ -16,8 +17,8 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 | A1 | limit of captured graphs against two drafts (0076, 0098) | **closed, negative** (ab164-ab170): merging the graphs saves ~6 MiB per width and no time; captures only for the usual widths: n-max 2 73.7 against 74.6 t/s for n-max 1. Only 6 % of the rounds have a 3-token pass |
 | A2 | mix of PRMT and I2F in q8r, iq4_xs, q4_K, q5_K | **done, 0110**: iq4_xs GLU -11 % in the bench, a tie end to end (ab163); q4_K, q5_K slower |
 | A3 | cubic instead of the codebook lookup for iq4_xs (half / all weights) | **closed**: no gain in the bench |
-| A4 | `kepler_hc_site_q8r` for 3 tokens (today 2 only: `ne[1] != 2`) | **next**; est. -0.8..-1.0 ms per 3-token round, i.e. ~0.06 ms per round until the draft length rule takes the second draft more often: tune the rule again after it |
-| A5 | expert dedup for 3 tokens on top of 0107 | not started; count the unique experts of 3 consecutive tokens first. For 2 tokens it is closed |
+| A4 | `kepler_hc_site_q8r` for 3 tokens (today 2 only: `ne[1] != 2`) | **done, 0112** (3 and 4 tokens): 30.9 -> 30.4 ms per 3-token round, +1.5 % with always two drafts. n-max 2 is still behind n-max 1 (75.5 against 77.3 t/s with 0113) |
+| A5 | expert dedup for 3 tokens on top of 0107 | low now: 3-token passes in ~6 % of the rounds; only after a better head (B, `K_train` = 1) |
 | A6 | no draft at all after a very unsure token (p1 < ~0.22-0.36) | offline simulation on logged rounds first |
 | A7 | producer kernels (wo, ssm_out, shexp down) write the AllReduce partial to host memory themselves | microbench first; est. -0.25..-0.4 ms per round, bit-exact |
 | A8 | router + top-8 at the end of the site kernel (40 MoE sites) | registers first (64 on the K40m); est. -0.2 ms per round, bit-exact |
@@ -32,6 +33,8 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 | A17 | chunked WY delta net for prompts; LaRoSA / TEAL activation sparsity (item 25) | low |
 | A18 | checkpoint right before the trailing `<think>` of the prompt, kept when the one at the prompt end is made (TOTEST) | after A8: check first what a second chat turn reuses today |
 | A19 | guards for the SAM drafter: ring of rejected suffixes, cooldown, larger minimum at long context, gate against a confident MTP head (TOTEST) | after A18 |
+| A20 | rebuilt graphs at every step of n_kv | **done, 0113: 74.7 -> 77.3 t/s**. Left: ~60 ms per rebuild (build, one direct run, capture), once per 1024 tokens, and once per width at the start of a request |
+| A21 | `kepler_gemv_q8r_t2_multi` (0108) keeps a `for (bool more = true; more;)` loop, the form that nvcc 11.8 compiled wrongly in 0109 | low; the current build is bit-identical, a counted loop would not depend on the next build |
 | - | more layer glue in fewer launches (stage 4) | partly done (0105, 0109); A7 and A8 are the next pieces |
 | - | hc_post + norm in one kernel for prompts (Q9-3) | **done, neutral** (ab159): 398.0 vs 399.1 t/s, dropped |
 

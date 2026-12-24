@@ -1,0 +1,126 @@
+From 370964c836ebf50dc4299dcc1967e83ca87d64fd Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 24 Dec 2026 15:28:34 +0000
+Subject: [PATCH] kv-cache : larger steps of n_kv for decode batches
+
+n_kv grew in steps of 256 cells and the pool list of the indexer in steps of 64 pools, at slightly different tokens. Each step means
+new graphs for every batch width in use (target 2, draft 2 and 3 tokens): a round of ~85 ms instead of 23, twice per 256 tokens.
+
+Batches of up to 8 tokens now pad n_kv to 1024 cells and take the pool count from n_kv, so both change at once. The step comes 8 cells
+early, so that the pools never exceed n_kv/kpool: with more pools than the selection takes (2048 cells) the top-k has to run.
+The added cells are masked. Prompt batches keep 256.
+
+server, 6 prompts, 256 tokens: 74.72 -> 77.27 t/s, 23.3 -> 22.7 ms per round; 1200 tokens: 73.75 -> 75.26 t/s.
+KG_KV_STEP = step in cells (default 1024, 0 = 256 as before).
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/llama-kv-cache.cpp          | 14 ++++++++++++--
+ src/llama-kv-cache.h            |  4 ++++
+ src/llama-memory-hybrid-idx.cpp | 13 +++++++++++--
+ 3 files changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index a20b3e1d7..53fbe48ca 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1316,17 +1316,27 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
+     return seq_to_stream[seq_id];
+ }
+ 
++uint32_t llama_kv_cache::kv_decode_step() {
++    static const uint32_t n_step = getenv("KG_KV_STEP") ? GGML_PAD((uint32_t) std::max(0, atoi(getenv("KG_KV_STEP"))), 256u) : 1024u;
++    return n_step;
++}
++
+ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+     uint32_t result = 0;
+ 
+     // pad the n_kv value so that the graph remains constant across batches and can be reused
+     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
+-    const uint32_t n_pad = 256;
++    // decode: every new n_kv means new graphs for each batch width (~60 ms with captured CUDA graphs), so take larger steps there
++    const uint32_t n_step = kv_decode_step();
++    const bool     decode = n_step > 256 && !sinfo.empty() && sinfo.size() <= KV_DECODE_TOKENS;
++    const uint32_t n_pad  = decode ? n_step : 256;
++    // step a few cells early: then the k-pools of the used cells plus one unused pool always fit in n_kv/kpool, and both change at once
++    const uint32_t n_free = decode ? 8 : 0;
+ 
+     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+         const auto & cells = v_cells[sinfo.strm[s]];
+ 
+-        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
++        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1() + n_free, n_pad))), result);
+     }
+ 
+     return result;
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index ad4284344..66158377f 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -196,6 +196,10 @@ public:
+ 
+     uint32_t get_n_kv(const slot_info & sinfo) const;
+ 
++    // batches of up to this many tokens per stream pad n_kv to a multiple of kv_decode_step() (KG_KV_STEP, default 1024, 0 = 256)
++    static constexpr uint32_t KV_DECODE_TOKENS = 8;
++    static uint32_t kv_decode_step();
++
+     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
+     // the ubatch splits into n_slices groups of tokens with one sequence each
+     // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 49aac5602..5ff3533d4 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -514,6 +514,7 @@ struct llama_memory_hybrid_idx_context::kpool_state {
+ 
+     uint32_t n_pool_real = 0;
+     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
++    uint32_t n_pool_g    = 0; // graph size of the pool list, > n_pool_ub
+     uint32_t n_new       = 0;
+     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+ };
+@@ -653,6 +654,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
+         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
+         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
+         st.n_pool_ub   = st.n_pool_real;
++        st.n_pool_g    = kpool_pad(st.n_pool_ub);
+         // the compact storage never re-pools a restored sequence
+         st.n_new   = mem->get_compact().n_raw > 0 ? std::min(st.n_pool_real, mem->get_n_pool_new_max()) : st.n_pool_real;
+         st.n_new_g = std::max(st.n_new, 1u);
+@@ -891,6 +893,13 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
+         st.n_pool_ub += (uint32_t) lay.seqs[ubatch.seq_id_unq[i]].pools.size();
+     }
+ 
++    // decode: as many pools as n_kv can hold, so that the graph keeps its shape for the whole step of n_kv
++    st.n_pool_g = kpool_pad(st.n_pool_ub);
++    if (llama_kv_cache::kv_decode_step() > 256 && ubatch.n_seqs_unq == 1 && ubatch.n_tokens <= llama_kv_cache::KV_DECODE_TOKENS) {
++        // not one more: with more pools than the selection takes (2048 cells) the top-k has to run
++        st.n_pool_g = std::max(st.n_pool_g, GGML_PAD(get_idx()->get_n_kv()/kpool, 64u));
++    }
++
+     // in order mode a token's cell gives its rank, and the rank its pool: positions cannot, as an image shares one
+     const bool by_order = mem->get_kpool_by_order();
+     const auto *   sinfo = by_order ? &sinfos_kpool[i_cur] : nullptr;
+@@ -938,7 +947,7 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
+ }
+ 
+ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
+-    return kpool_pad(kpool_cur().n_pool_ub);
++    return kpool_cur().n_pool_g;
+ }
+ 
+ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
+@@ -968,7 +977,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+ 
+     const bool by_order = mem->get_kpool_by_order();
+ 
+-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
++    GGML_ASSERT(n_pool == st.n_pool_g && n_pool >= kpool_pad(st.n_pool_ub));
+     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
+     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
+-- 
+2.39.5
+

@@ -17,12 +17,15 @@ UNIT=${UNIT:-llama-server.service}
 SLOTS=${SLOTS:-http://127.0.0.1:8080/slots}
 LOG=${LOG:-/opt/llm/gpu-watchdog.log}
 # Matrix + ntfy via the Grafana-webhook relay on CT125 (best effort, 5 s max) -> the owner learns why the box vanished.
-RELAY=${RELAY:-http://10.0.4.125:9099/}
+# Set RELAY in the unit; empty = no alerts, only the log.
+RELAY=${RELAY:-}
 # matched against the path of the executable, not the command line: `journalctl -u llama-server` must survive
 JOBS='/llama-[a-z-]*$|/test-backend-ops$|^/opt/llm/llama.cpp-master/build|^/opt/llm/kepler-bench/|^/tmp/q8r2|^/tmp/ggap'
 
 log() { echo "$(date -Is) $*" >> "$LOG"; }
+[ -n "$RELAY" ] || log "RELAY is not set: no alerts will be sent"
 notify() {  # $1 severity, $2 summary
+  [ -n "$RELAY" ] || return 0
   curl -s -m 5 -o /dev/null -H 'Content-Type: application/json' -X POST "$RELAY" -d "{\"status\":\"firing\",\"alerts\":[{\"labels\":{\"alertname\":\"GPU rig watchdog\",\"severity\":\"$1\",\"area\":\"gpu\"},\"annotations\":{\"summary\":\"$2\"}}]}" || true
 }
 job_pids() {

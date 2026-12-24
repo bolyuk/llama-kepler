@@ -1,0 +1,104 @@
+From 53e91b23fb1aeef7d9e5e07b22a38de838146741 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 24 Dec 2026 14:37:44 +0000
+Subject: [PATCH] cuda : Kepler: hyper-connection site kernel for 3 and 4
+ tokens
+
+The whole site in one launch (0105) worked for 2 tokens only. 3 and 4 tokens need ~120 registers per thread, so one block of 512
+threads per SMX on cc 3.5 and two on cc 3.7. With two blocks and spills on cc 3.5 it is slower than the three kernels.
+
+bench (cold, both cards): 3 tokens 77.9 -> 66.6 us, 4 tokens 91.6 -> 76.7 us per site, bit-identical.
+server, always two drafts: 30.9 -> 30.4 ms per round, 67.92 -> 68.92 t/s, same texts.
+KG_HC_SITE = largest number of tokens (default 4, 0 = off).
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fusion.cu       |  6 +++---
+ ggml/src/ggml-cuda/kepler-gemv.cu  | 18 ++++++++++++------
+ ggml/src/ggml-cuda/kepler-gemv.cuh |  2 +-
+ 3 files changed, 16 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 8b5ea2d4d..fbee99b2c 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2574,10 +2574,10 @@ static int ggml_cuda_try_fuse_hc_up_pre(ggml_backend_cuda_context * cuda_ctx, gg
+ }
+ 
+ // Kepler: the rest of the hyper-connection site after rms_norm*gamma (node i_mul): hc_down -> scale -> silu -> hc_up -> HC_PRE.
+-// With the pending AllReduce and hc_post they run as one kernel (KG_HC_SITE=0 disables it). Returns the index of HC_PRE or 0.
++// With the pending AllReduce and hc_post they run as one kernel, for 2 to KG_HC_SITE tokens (default 4, 0 disables it). Returns the index of HC_PRE or 0.
+ static int ggml_cuda_try_fuse_hc_site(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i_mul, kg_hc_site & s, const ggml_cuda_ar_dev_args & ar) {
+-    static const bool enabled = !getenv("KG_HC_SITE") || atoi(getenv("KG_HC_SITE")) != 0;
+-    if (!enabled || s.x->ne[1] != 2) {
++    static const int max_tokens = getenv("KG_HC_SITE") ? atoi(getenv("KG_HC_SITE")) : 4;
++    if (s.x->ne[1] < 2 || s.x->ne[1] > max_tokens) {
+         return 0;
+     }
+     const auto next = [&](int j) {
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index d946655e4..84d0a1a25 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -6267,8 +6267,8 @@ bool ggml_cuda_kepler_router_f16_topk8(ggml_backend_cuda_context & ctx, const gg
+ //      their first hc_down rows meanwhile
+ //   1  all blocks: rows of hc_down + scale + silu, as kepler_gemv_q8r_t2<16, 2, 1, ...>
+ //   2  all blocks: hc_up + HC_PRE, as kepler_gemv_q8r_hc_pre_t2; the first rows are loaded before the wait
+-// Bit-identical to the three kernels. The whole grid must be resident at once (2 blocks per SMX by __launch_bounds__), else
+-// the waits never end. The last block out resets the counters, so a replayed CUDA graph starts clean.
++// Bit-identical to the three kernels. The whole grid must be resident at once (MINB blocks per SMX by __launch_bounds__), else
++// the waits never end. 2 tokens fit into 63 registers (MINB 2), 3 and 4 need ~120: MINB 1, of which cc 3.7 holds two. The last block out resets the counters, so a replayed CUDA graph starts clean.
+ struct kg_hc_site_args {
+     float       * x;
+     const float * residual, * inject, * gamma;
+@@ -6287,8 +6287,8 @@ static __device__ __forceinline__ void kg_grid_wait(int * ctr, const int n) {
+     }
+ }
+ 
+-template <int NC>
+-static __global__ void __launch_bounds__(512, 2) kepler_hc_site_q8r(const kg_hc_site_args a) {
++template <int NC, int MINB>
++static __global__ void __launch_bounds__(512, MINB) kepler_hc_site_q8r(const kg_hc_site_args a) {
+     constexpr int NW = 16, RPW = 2, HC = 4, NE = 2048, VP = kg_p2<RPW*NC>::v;
+     __shared__ float  red[2][NW][VP];
+     __shared__ float  nrm[NW][HC];
+@@ -6587,7 +6587,7 @@ static __global__ void __launch_bounds__(512, 2) kepler_hc_site_q8r(const kg_hc_
+ bool ggml_cuda_kepler_hc_site(ggml_backend_cuda_context & ctx, const kg_hc_site & s, const ggml_cuda_ar_dev_args & ar) {
+     constexpr int64_t NE = 2048, HC = 4, F = sizeof(float);
+     const int64_t nt = s.x->ne[1];
+-    if (nt != 2 || kg_ar_dt_fmt() != 0) {
++    if (nt < 2 || nt > 4 || kg_ar_dt_fmt() != 0) {
+         return false;
+     }
+     const auto rows = [](const ggml_tensor * t, const int64_t n0, const int64_t n1) { // F32, n0 per token, tokens in dim n1
+@@ -6649,7 +6649,13 @@ bool ggml_cuda_kepler_hc_site(ggml_backend_cuda_context & ctx, const kg_hc_site
+     a.scale_lo   = s.scale_lo;
+     a.scale_pre  = s.scale_pre;
+     a.ar         = ar;
+-    kepler_hc_site_q8r<2><<<2*ggml_cuda_info().devices[ctx.device].nsm, 512, 0, ctx.stream()>>>(a);
++    const auto & dev = ggml_cuda_info().devices[ctx.device];
++    if (nt == 2) {
++        kepler_hc_site_q8r<2, 2><<<2*dev.nsm, 512, 0, ctx.stream()>>>(a);
++    } else {
++        auto kf = nt == 3 ? kepler_hc_site_q8r<3, 1> : kepler_hc_site_q8r<4, 1>;
++        kf<<<(dev.cc == 370 ? 2 : 1)*dev.nsm, 512, 0, ctx.stream()>>>(a);
++    }
+     CUDA_CHECK(cudaGetLastError());
+     return true;
+ }
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cuh b/ggml/src/ggml-cuda/kepler-gemv.cuh
+index 47cad6c8d..e8bc0ae91 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cuh
++++ b/ggml/src/ggml-cuda/kepler-gemv.cuh
+@@ -82,7 +82,7 @@ bool ggml_cuda_kepler_q8r_hc_pre(ggml_backend_cuda_context & ctx, const ggml_ten
+         const ggml_tensor * xn, ggml_tensor * dst, float scale);
+ 
+ // One Qwen4 hyper-connection site in one launch: deferred AllReduce of x + hc_post + rms_norm*gamma, hc_down (+ scale + silu),
+-// hc_up + gated HC_PRE. 2 tokens. false = not handled, nothing launched
++// hc_up + gated HC_PRE. 2 to 4 tokens. false = not handled, nothing launched
+ struct kg_hc_site {
+     const ggml_tensor * x, * residual, * inject, * gamma;   // hc_post inputs
+     ggml_tensor       * post, * xn;                         // hc_post and rms_norm*gamma outputs
+-- 
+2.39.5
+

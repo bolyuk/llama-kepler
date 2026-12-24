@@ -2401,7 +2401,7 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - A cubic polynomial instead of the iq4_xs codebook lookup: no gain.
 - Model: 74.27 / 74.45 (old) against 74.34 / 74.50 t/s (new), pp4096 399.6 vs 397.9: a tie, although the profile shows -0.23 ms per round.
 - KLD against 0109: mean 0.0064 +- 0.0004, median 0.0017, same top-1 96.8 %. Only the order of additions in iq4_xs changed, but this is above the
-  usual floor of two equal builds (mean 0.0043, median 0.00044). Kept at the owner's word.
+  usual floor of two equal builds (mean 0.0043, median 0.00044). Kept at the owner's word. Later (`ab178.sh`): both are equally far from an independent reference, so it is only another rounding.
 
 ### Negative: the graphs of a pass collected into few CUDA graphs (`bench/0112-merged-graphs.diff`, `gmem.cu`, `gmem2.cu`, `ab164.sh` - `ab169.sh`, 2026-12-24)
 - Every AllReduce cuts the pass, ~80 captured graphs per batch width. Tried: the AllReduce as an ordinary node inside one capture.
@@ -2433,6 +2433,51 @@ Room for a capture only from a graph unused for 1 s, otherwise the graph runs wi
   needs the raw indexer keys of the incomplete pool, which the ring of the draft context (768 rows) no longer has.
 - Fix: decode these tokens before a checkpoint, a prompt cache entry or a slot file is written. And a draft context that cannot be cut is cleared instead of
   aborting (only the drafts get worse). Both parts tested separately: 13 requests with every remainder by 4, chat with a repeated and an edited turn. 74.1 t/s, unchanged.
+
+### 0112: hyper-connection site kernel for 3 and 4 tokens (`bench/hc/mksite3.py`, `bench/hc/run3.sh`, `ab171.sh`, 2026-12-24)
+- 0105 fused the site for 2 tokens only. 3 and 4 tokens need ~120 registers per thread: one block of 512 threads per SMX on the K40m, two on the K40c.
+
+| us per site, cold, both cards | 3 tokens | 4 tokens |
+|---|---|---|
+| three kernels (before) | 77.9 | 91.6 |
+| one kernel, 1 block per SMX (K40m) / 2 (K40c) | **66.6** | **76.7** |
+| one kernel, 2 blocks per SMX on both, spills | 101.5 | 206 |
+
+- Bit-identical. Server, always two drafts: 30.9 -> 30.4 ms per round, 67.92 -> 68.92 t/s, same texts.
+- Two drafts still lose: a 3-token round costs 29.4 ms against 23.0. Threshold of the second draft (`KG_MTP_ADAPT`, no graph limit) 0.85 / 0.75 / 0.65 / 0.55:
+  73.45 / 73.87 / 72.38 / 71.78 t/s, one draft 74.93.
+
+### 0113: larger steps of n_kv for decode, +3.4 % (`bench/round-log.diff`, `ab172.sh` - `ab178.sh`, 2026-12-24)
+- Found while looking for the price of a changed batch width: the mean of the ordinary rounds was 23.0 ms, the server reported 23.3 (n-max 2: 23.6 and 24.3). The rest was a
+  few rounds of 75-95 ms. In them the graphs were built and captured again.
+- Cause: n_kv grows in steps of 256 cells and the pool list of the indexer in steps of 64 pools (also 256 tokens), at slightly different tokens. Each step makes the
+  graphs of every width invalid: twice per 256 tokens, for the target and each width of the draft context. Not a fixed price per request, as assumed first (ab172).
+- Now: batches of up to 8 tokens pad n_kv to 1024 cells, and the pool count follows from n_kv, so both change at once.
+
+| t/s (ms per round) | 6 x 256 tokens | 6 x 1200 tokens |
+|---|---|---|
+| step 256 (before) | 74.72 (23.3) | 73.75 (23.3) |
+| step 512 | 76.70 (22.7) | 74.58 (23.1) |
+| **step 1024** | **77.27 (22.7)** | **75.26 (22.9)** |
+| step 2048 | 77.25 (22.8) | 75.27 (23.0) |
+| step 1024, n-max 2 | 75.45 (23.6) | 74.19 (23.6) |
+
+- Part of the gain in t/s is luck with the texts (acceptance 74.7 -> 75.3 %); the time per round says +2.6 % and +1.7 %.
+- First version: 2048 was slower than 1024 (75.67 / 73.78). With one pool more than the selection takes (512 pools = 2048 cells) the top-k has to run. Now the pool count stays at n_kv/4
+  and the step comes 8 cells early.
+- Quality: the added cells are masked, only the order of the additions changes. Distance to an independent reference (0109 kernels, prompt path `-ub 256`, 4 chunks, `ab178.sh`):
+
+| | mean KLD | median | same top-1 | PPL (reference 7.347) |
+|---|---|---|---|---|
+| 0109 kernels, step 256 | 0.0061 +- 0.0003 | 0.00146 | 97.0 % | 7.329 |
+| 0112, step 256 | 0.0063 +- 0.0003 | 0.00152 | 97.3 % | 7.336 |
+| 0113, step 1024 | 0.0062 +- 0.0003 | 0.00145 | 96.9 % | 7.345 |
+
+  All the same, so neither 0110 nor 0113 costs quality. The same build twice gives KLD 0.
+
+### Full production test of 0110-0113 (`ab177.sh`, 2026-12-24)
+77.15 t/s, 22.7 ms per round (0109: 74.4 / 23.5); pp4096 396.8; 98056-token prompt 277 s (354 t/s), then 68.6 t/s, needle found; 13 repeated prompts and 40 varied requests without an
+error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<2, 2>`, 8 bytes, known since 0109.
 
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.

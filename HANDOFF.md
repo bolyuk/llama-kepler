@@ -5,10 +5,10 @@ DONE.md / RESULTS.md (closed items, all numbers and negatives). Owner rule: work
 between items; push after each finished item; everything (negatives too) goes into RESULTS.md.
 
 ## Rig state
-- **On again since 2026-12-24 10:39 CET** (woken by WoL). llama-server is stopped while tests run: start it at the end, then power off (owner). Production binaries: 0109.
-- gpu-rig 10.0.1.174, user bolyuk0. Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
-  K40m (cc 3.5) CPU 00:01.0, K40c (cc 3.7, GK210) CPU 00:01.1, both **PCIe Gen3 x8** since 2026-12-23 (before: x16 and Gen2 x4). Driver 470.256.02, CUDA 11.8.
-- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0109; build-rig has the same code. The old q8r_exact
+- **On again since 2026-12-24 10:39 CET** (woken by WoL). llama-server is stopped while tests run: start it at the end, then power off (owner). Production binaries: **0109, which can abort on a repeated prompt (fixed in 0111)**. 0113 passed the full test (`ab177.sh`) and waits for the deployment.
+- gpu-rig (address and login: not in this public repo). Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
+  K40m (cc 3.5) CPU 00:01.0, K40c (reports cc 3.7, like GK210) CPU 00:01.1, both **PCIe Gen3 x8** since 2026-12-23 (before: x16 and Gen2 x4). Driver 470.256.02, CUDA 11.8.
+- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0113; build-rig has the same code. The old q8r_exact
   WIP is dropped (negative), diff in `patches/wip-0071-q8r-exact.diff`.
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
@@ -27,9 +27,13 @@ between items; push after each finished item; everything (negatives too) goes in
 - **Back to 40k:** stop, `bin` <- the backup, drop-in <- the backup, daemon-reload, start (the old binaries also run without the q8_0 flags only).
 - gpu-watchdog (82 C kill, 90 C / nvidia-smi failure power-off) and gpu-fan run as units. Since 2026-12-23 (owner's OK) the watchdog also sends SIGKILL to
   what survives SIGTERM for 10 s, takes every process that uses a card, and restarts llama-server.service when `/slots` gives no answer for 180 s with a
-  busy card or 900 s otherwise. It does not watch servers on other ports. Source `tools/gpu-watchdog.sh`, old one `/usr/local/sbin/gpu-watchdog.sh.bak-20261223`.
+  busy card or 900 s otherwise. It does not watch servers on other ports. The address for its alerts is no longer in `tools/gpu-watchdog.sh`:
+  **set `RELAY` in the unit before that file is installed again**, without it no alert is sent (the installed copy still has it). Source `tools/gpu-watchdog.sh`, old one `/usr/local/sbin/gpu-watchdog.sh.bak-20261223`.
 
-## Current numbers (0109, 2026-12-24)
+## Current numbers (0113, 2026-12-24, not deployed yet)
+Server MTP 77.2 t/s, 22.7 ms per round; after a 98k prompt 68.6 t/s, that prompt 277 s; at most 12063 of 12206 MiB, 73 C.
+
+## Production numbers (0109, 2026-12-24)
 Server MTP 74.4 t/s, 23.5 ms per round (`bench/head_test.py`, 6 prompts); after a 98k prompt 68.9 t/s, that prompt 276 s; at most 12063 of 12206 MiB, 73 C.
 
 ## Old baseline (0070 on the Xeon, 2026-12-21, `bench/hwab.sh`, log `/opt/llm/tmp/hwab.log`)
