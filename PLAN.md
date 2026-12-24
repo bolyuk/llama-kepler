@@ -13,10 +13,10 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 **A. No owner decision needed, in this order**
 | # | item | state |
 |---|---|---|
-| A1 | limit of captured graphs against two drafts (0076, 0098) | **measured (ab160): the limit of 120 thrashes at n-max 2**: 6028 captures in 6 prompts, 2063 without a limit; 73.35 -> 74.30 t/s. Next: smallest limit without thrashing that fits the VRAM at 100k, then the v3 head again |
-| A2 | mix of PRMT and I2F in q8r, iq4_xs, q4_K, q5_K | bench written (`mkmix.py`), running; est. -0.4..-0.9 ms per round |
-| A3 | cubic instead of the codebook lookup for iq4_xs (half / all weights) | same bench; changes values (rmse 0.46 of a +-127 table), needs a KLD run if faster |
-| A4 | `kepler_hc_site_q8r` for 3 tokens (today 2 only: `ne[1] != 2`) | not started; only matters with two drafts; est. -0.8..-1.0 ms per 3-token round |
+| A1 | limit of captured graphs against two drafts (0076, 0098) | **closed, negative** (ab164-ab170): merging the graphs saves ~6 MiB per width and no time; captures only for the usual widths: n-max 2 73.7 against 74.6 t/s for n-max 1. Only 6 % of the rounds have a 3-token pass |
+| A2 | mix of PRMT and I2F in q8r, iq4_xs, q4_K, q5_K | **done, 0110**: iq4_xs GLU -11 % in the bench, a tie end to end (ab163); q4_K, q5_K slower |
+| A3 | cubic instead of the codebook lookup for iq4_xs (half / all weights) | **closed**: no gain in the bench |
+| A4 | `kepler_hc_site_q8r` for 3 tokens (today 2 only: `ne[1] != 2`) | **next**; est. -0.8..-1.0 ms per 3-token round, i.e. ~0.06 ms per round until the draft length rule takes the second draft more often: tune the rule again after it |
 | A5 | expert dedup for 3 tokens on top of 0107 | not started; count the unique experts of 3 consecutive tokens first. For 2 tokens it is closed |
 | A6 | no draft at all after a very unsure token (p1 < ~0.22-0.36) | offline simulation on logged rounds first |
 | A7 | producer kernels (wo, ssm_out, shexp down) write the AllReduce partial to host memory themselves | microbench first; est. -0.25..-0.4 ms per round, bit-exact |
@@ -30,6 +30,8 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 | A15 | K/V tiering for more than 128k context | only if more than 125k is wanted; log the age of the selected cells first |
 | A16 | acceptance calibrator / entropy gate, block verification for temperature > 0 (item 23) | low, nothing for greedy |
 | A17 | chunked WY delta net for prompts; LaRoSA / TEAL activation sparsity (item 25) | low |
+| A18 | checkpoint right before the trailing `<think>` of the prompt, kept when the one at the prompt end is made (TOTEST) | after A8: check first what a second chat turn reuses today |
+| A19 | guards for the SAM drafter: ring of rejected suffixes, cooldown, larger minimum at long context, gate against a confident MTP head (TOTEST) | after A18 |
 | - | more layer glue in fewer launches (stage 4) | partly done (0105, 0109); A7 and A8 are the next pieces |
 | - | hc_post + norm in one kernel for prompts (Q9-3) | **done, neutral** (ab159): 398.0 vs 399.1 t/s, dropped |
 

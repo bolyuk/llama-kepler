@@ -1,0 +1,110 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 58ac92a18..840037e8b 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2956,26 +2956,32 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+ #endif // USE_CUDA_GRAPH
+ 
+ #ifdef USE_CUDA_GRAPH
+-// Every captured executable takes ~1 MiB of device memory outside of the ggml buffers. The driver keeps the memory of a
+-// destroyed one for the next (it is not returned to the device), so the peak count decides, and a failed
+-// cudaGraphInstantiate is fatal. Before a capture, drop the least recently used graphs above KG_GRAPH_MAX_INST (default 120, 0 = no limit).
+-static void ggml_cuda_graph_limit_instances(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
++// A captured graph takes device memory outside of the ggml buffers, 20-70 KiB per kernel (~60 MiB per batch width of the 35B model).
++// The driver keeps the memory of a destroyed one for the next (it is not returned to the device), so the peak count decides, and a
++// failed cudaGraphInstantiate is fatal. At most KG_GRAPH_MAX_INST executables (default 120, 0 = no limit) are kept.
++// Room for a capture comes from the least recently used graph, but only from one not used for KG_GRAPH_STALE_MS (default 1000):
++// when all of them are in use, the graph runs without a capture. Otherwise a rare batch width pushes out the graphs of the usual
++// one, and both are captured again and again. Returns false if the graph must run without a capture.
++static bool ggml_cuda_graph_make_room(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
+     static const size_t max_instances = [] {
+         const char * env = getenv("KG_GRAPH_MAX_INST");
+         return (size_t) (env != nullptr ? std::max(0, atoi(env)) : 120);
+     }();
+-    static const bool log = getenv("KG_GRAPH_MEM_LOG") && atoi(getenv("KG_GRAPH_MEM_LOG")) != 0;
+-    if (max_instances == 0 && !log) {
+-        return;
++    static const int64_t stale_us = [] {
++        const char * env = getenv("KG_GRAPH_STALE_MS");
++        return (int64_t) (env != nullptr ? std::max(0, atoi(env)) : 1000)*1000;
++    }();
++    if (max_instances == 0) {
++        return true;
+     }
+ 
+     auto & graphs = cuda_ctx->cuda_graphs;
+     size_t n_instances = 0;
+     for (const auto & [key, graph] : graphs) {
+-        n_instances += graph->instances.size();
++        n_instances += key != graph_key ? graph->instances.size() : 0;
+     }
+-    int n_dropped = 0;
+-    while (max_instances != 0 && n_instances >= max_instances) {
++    const int64_t time_now = ggml_time_us();
++    while (n_instances >= max_instances) {
+         auto lru = graphs.end();
+         for (auto it = graphs.begin(); it != graphs.end(); ++it) {
+             if (it->first != graph_key && !it->second->instances.empty() &&
+@@ -2986,16 +2992,36 @@ static void ggml_cuda_graph_limit_instances(ggml_backend_cuda_context * cuda_ctx
+         if (lru == graphs.end()) {
+             break;
+         }
++        if (time_now - lru->second->last_used_time < stale_us) {
++            return false;
++        }
+         n_instances -= lru->second->instances.size();
+         graphs.erase(lru);
+-        n_dropped++;
+     }
+-    if (log) {
++    return true;
++}
++
++// KG_GRAPH_MEM_LOG=1: how the backend graphs ran, every 16384 of them
++static void ggml_cuda_graph_log(ggml_backend_cuda_context * cuda_ctx, bool use_cuda_graph, bool capture) {
++    static const bool log = getenv("KG_GRAPH_MEM_LOG") && atoi(getenv("KG_GRAPH_MEM_LOG")) != 0;
++    if (!log) {
++        return;
++    }
++    static std::map<int, std::array<int64_t, 3>> counts; // [device]
++    static std::mutex mutex;
++    std::lock_guard<std::mutex> lock(mutex);
++    auto & c = counts[cuda_ctx->device];
++    c[!use_cuda_graph ? 0 : capture ? 1 : 2]++;
++    if ((c[0] + c[1] + c[2]) % 16384 == 0) {
+         size_t free  = 0;
+         size_t total = 0;
+         CUDA_CHECK(cudaMemGetInfo(&free, &total));
+-        GGML_LOG_WARN("%s: device %d: free %zu MiB, dropped %d, %zu graphs, %zu instances\n", __func__, cuda_ctx->device,
+-            free >> 20, n_dropped, graphs.size(), n_instances);
++        size_t n_instances = 0;
++        for (const auto & [key, graph] : cuda_ctx->cuda_graphs) {
++            n_instances += graph->instances.size();
++        }
++        GGML_LOG_WARN("%s: device %d: direct %" PRId64 ", captured %" PRId64 ", replayed %" PRId64 "; %zu instances, free %zu MiB\n", __func__,
++            cuda_ctx->device, c[0], c[1], c[2], n_instances, free >> 20);
+     }
+ }
+ #endif // USE_CUDA_GRAPH
+@@ -3048,6 +3074,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+             }
+         }
+     }
++    if (use_cuda_graph && cuda_graph_update_required && !ggml_cuda_graph_make_room(cuda_ctx, graph_key)) {
++        use_cuda_graph             = false;
++        cuda_graph_update_required = false;
++    }
+     // Kepler deferred AllReduce: a graph captured with one pending runs it (first kernel) on every replay, so a replay
+     // is only valid when one is pending now as well, and vice versa
+     if (use_cuda_graph) {
+@@ -3068,9 +3098,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+             pd.active = false;
+         }
+     }
+-    if (use_cuda_graph && cuda_graph_update_required) {
+-        ggml_cuda_graph_limit_instances(cuda_ctx, graph_key);
+-    }
++    ggml_cuda_graph_log(cuda_ctx, use_cuda_graph, cuda_graph_update_required);
+ #endif // USE_CUDA_GRAPH
+ 
+     if (use_cuda_graph) {

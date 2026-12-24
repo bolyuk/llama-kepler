@@ -1,0 +1,146 @@
+From 442d87e7ea710bc86bd223643ba130131d895d0b Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 24 Dec 2026 12:47:35 +0000
+Subject: [PATCH] server : save the draft context only after the tokens the MTP
+ head has put off
+
+The MTP head keeps batches of up to 8 tokens back and decodes them with the next draft. A context checkpoint
+taken in between held a draft context without these tokens. Rolling back to it later needs the raw indexer
+keys of the last incomplete pool (4 tokens). After an answer longer than the ring of raw keys (768 tokens for
+the draft context) they were gone and the server aborted: "failed to remove sequence 0 with p0=6, p1=-1".
+
+- decode the tokens before a checkpoint, a prompt cache entry or a slot file is written
+- a draft context that cannot be cut is cleared instead of aborting: only the drafts get worse
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ common/common.cpp               |  6 ++++--
+ common/speculative.cpp          | 19 +++++++++++++++++++
+ common/speculative.h            |  3 +++
+ tools/server/server-context.cpp |  7 +++++++
+ 4 files changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/common/common.cpp b/common/common.cpp
+index b0fb56038..f06278a8b 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1662,8 +1662,10 @@ void common_memory::init(llama_context * ctx_tgt, llama_context * ctx_dft) {
+ 
+ void common_memory::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+     common_context_seq_rm(ctx_tgt, seq_id, p0, p1);
+-    if (ctx_dft) {
+-        common_context_seq_rm(ctx_dft, seq_id, p0, p1);
++    if (ctx_dft && !llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, p0, p1)) {
++        // drafts get worse until the context has filled up again, the output does not change
++        COM_WRN("the draft context cannot remove [%d, %d) of sequence %d, clearing the sequence\n", p0, p1, seq_id);
++        common_context_seq_rm(ctx_dft, seq_id, -1, -1);
+     }
+ }
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 1794b1a4d..e6b82d714 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -211,6 +211,9 @@ struct common_speculative_impl {
+ 
+     virtual void prompt_end(llama_seq_id /*seq_id*/, llama_pos /*pos_end*/) {}
+ 
++    // decode what process() has put off, so that the draft context can be saved
++    virtual bool flush() { return true; }
++
+     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
+ 
+     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+@@ -2276,6 +2279,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+     }
+ 
++    bool flush() override {
++        return !merge_catchup || flush_deferred();
++    }
++
+     bool flush_deferred() {
+         batch.clear();
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+@@ -4254,6 +4261,18 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+ }
+ 
+ // TODO: support the case of more than one speculative implementations having a state
++bool common_speculative_flush(common_speculative * spec) {
++    bool res = true;
++
++    if (spec != nullptr) {
++        for (auto & impl : spec->impls) {
++            res = impl->flush() && res;
++        }
++    }
++
++    return res;
++}
++
+ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
+     if (spec == nullptr) {
+         return false;
+diff --git a/common/speculative.h b/common/speculative.h
+index ac2fc6a02..237e4c1a7 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -98,6 +98,9 @@ void common_speculative_draft(common_speculative * spec);
+ // informs the speculative context that n_accepted tokens were accepted by the target model
+ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+ 
++// the MTP head puts off short batches: bring the draft context up to date with the target, needed before its state is saved
++bool common_speculative_flush(common_speculative * spec);
++
+ // (optional) get/set internal state
+ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
+ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index f96ad1dc7..aa9e92291 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1858,6 +1858,7 @@ private:
+             if (slot.id != id_slot_keep && !slot.is_processing()) {
+                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
+ 
++                common_speculative_flush(spec.get());
+                 if (slot.prompt_save(*prompt_cache)) {
+                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
+                     prompt_cache->update();
+@@ -1877,6 +1878,7 @@ private:
+ 
+         const int64_t t_start = ggml_time_us();
+ 
++        common_speculative_flush(spec.get());
+         slot.prompt_save(*prompt_cache);
+ 
+         const auto lora = get_task_lora(task);
+@@ -2700,6 +2702,7 @@ private:
+         GGML_ASSERT(child_slots.size() == parent_task.child_tasks.size());
+         for (auto * slot : child_slots) {
+             // keep the state that the child task is about to overwrite
++            common_speculative_flush(spec.get());
+             if (prompt_cache && slot->prompt_save(*prompt_cache)) {
+                 prompt_cache->update();
+             }
+@@ -2788,6 +2791,9 @@ private:
+         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
+         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
+ 
++        // without the tokens the MTP head has put off, the draft context cannot be rolled back to this checkpoint
++        common_speculative_flush(spec.get());
++
+         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+         // stash the draft's speculative state with the checkpoint
+@@ -3269,6 +3275,7 @@ private:
+                     }
+ 
+                     size_t nwrite_dft = 0;
++                    common_speculative_flush(spec.get());
+                     if (!save_slot_draft(filepath, *slot, nwrite_dft)) {
+                         send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
+                         break;
+-- 
+2.39.5
+

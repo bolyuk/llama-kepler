@@ -2393,6 +2393,47 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 
 - So part of the "a change of the length costs extra" of 0098 is explained. Without the limit two drafts reach one draft, with the stock head. +330 MiB do not fit at 100k context.
 
+### 0110: part of the weight bytes converted by the I2F pipe, no measurable gain end to end (`bench/mkmix.py`, `bench/cvt.cu`, `ab161.sh`, `ab163.sh`, 2026-12-24)
+- Idea: Kepler converts integers (I2F) in another pipe than byte permutes (PRMT). `I2F.F32.U8 Rd, Rs.Bk` takes a byte directly, but only for
+  `bfe` + `cvt` in PTX inline asm; from C++ ptxas adds a PRMT or BFE and the gain is gone.
+- Bench (cold, K40m / K40c): iq4_xs GLU 87.2 -> 77.9 / 85.0 -> 75.3 us with 4 of 8 weights through I2F; q8r multi 2 of 4: -1..-2 %, bit-exact.
+  Slower: q4_K, q5_K, and the 512-thread q8r kernel on the K40m (71.9 -> 74.9 us, 52 calls), so these stay as they were.
+- A cubic polynomial instead of the iq4_xs codebook lookup: no gain.
+- Model: 74.27 / 74.45 (old) against 74.34 / 74.50 t/s (new), pp4096 399.6 vs 397.9: a tie, although the profile shows -0.23 ms per round.
+- KLD against 0109: mean 0.0064 +- 0.0004, median 0.0017, same top-1 96.8 %. Only the order of additions in iq4_xs changed, but this is above the
+  usual floor of two equal builds (mean 0.0043, median 0.00044). Kept at the owner's word.
+
+### Negative: the graphs of a pass collected into few CUDA graphs (`bench/0112-merged-graphs.diff`, `gmem.cu`, `gmem2.cu`, `ab164.sh` - `ab169.sh`, 2026-12-24)
+- Every AllReduce cuts the pass, ~80 captured graphs per batch width. Tried: the AllReduce as an ordinary node inside one capture.
+- **Memory:** the driver needs memory per kernel (21-66 KiB), not per graph (30-80 KiB for one more cut). One width is ~62 MiB; merging returns ~6 MiB.
+- **Speed** (no limit, t/s): whole pass in one graph 74.3 against 74.9 split; pieces of 2 / 4 / 8 / 20 segments 74.46 / 74.77 / 74.93 / 74.14 against 74.88 split.
+  With capture and launch in turn on both cards, one 1500-token answer each: split 69.60 / 69.14, 8 segments 70.10 / 69.87, all 69.27: at most +0.8 % in two pairs. Dropped.
+- A graph boundary costs ~3.4 us (81 -> 284 graphs: +0.70 ms per round), but a merged graph makes the GPU wait for the host.
+
+### Negative: captures only for the batch widths in use (`bench/0112-selective-capture.diff`, `ab170.sh`, 2026-12-24)
+Room for a capture only from a graph unused for 1 s, otherwise the graph runs without a capture. Two passes of 6 prompts each:
+
+| | t/s | MiB | device 0: direct / captured / replayed |
+|---|---|---|---|
+| n-max 1, limit 120, old rule | 74.56 / 74.63 | 11497 | 11377 / 4571 / 278964 |
+| n-max 1, limit 120, new rule | 74.53 / 74.55 | 11495 | 27462 / 3370 / 264080 |
+| n-max 1, limit 200, new rule | 74.56 / 74.61 | 11551 | 10701 / 3401 / 280810 |
+| n-max 2, limit 120, new rule | 72.89 / 73.33 | 11523 | 37695 / 4204 / 236629 |
+| n-max 2, limit 200, new rule | 73.27 / 73.72 | 11580 | 17846 / 5489 / 255193 |
+| n-max 2, no limit | 73.43 / 73.93 | 11957 | 10317 / 4237 / 263974 |
+
+- Target passes by width at n-max 2 (last count, built + reused): 1 token 16, **2 tokens 3152, 3 tokens 220**, 4 tokens 36. The rule for the draft length takes the
+  second draft in ~6 % of the rounds (1.06 drafted per round), so the graphs are not what holds n-max 2 back: the price of a 3-token pass is.
+- The +330 MiB are mostly old generations of the same widths: a rebuilt graph leaves its captures alive for up to 10 s.
+
+### 0111: server abort when a prompt is sent again after a long answer (`bench/crash2.sh`, `bench/crash2.py`, 2026-12-24)
+- Found by `ab169.sh`, **production 0109 has it**: `failed to remove sequence 0 with p0=6, p1=-1`, the whole server aborts (systemd starts it again after 30 s).
+- Needs: a prompt chunk of up to 8 tokens before a checkpoint, a prefix whose length is not a multiple of 4, and an answer of more than ~768 tokens after it.
+- Cause: the merged catch-up of the MTP head keeps batches of up to 8 tokens back. A checkpoint taken then holds a draft context without them. The rollback later
+  needs the raw indexer keys of the incomplete pool, which the ring of the draft context (768 rows) no longer has.
+- Fix: decode these tokens before a checkpoint, a prompt cache entry or a slot file is written. And a draft context that cannot be cut is cleared instead of
+  aborting (only the drafts get worse). Both parts tested separately: 13 requests with every remainder by 4, chat with a repeated and an edited turn. 74.1 t/s, unchanged.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

@@ -1,0 +1,375 @@
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index d5f7a9d83..689938267 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -227,6 +227,9 @@ extern "C" {
+ 
+     typedef void   (*ggml_backend_comm_free_t)(void * comm_ctx);
+     typedef bool   (*ggml_backend_comm_allreduce_tensor_t)(void * comm_ctx, struct ggml_tensor ** tensors);
++    // Optional: compute a whole series of graphs on all backends of the communicator, cgraphs[rank*n_graphs + i], with an AllReduce of the last node
++    // of every graph but the last. The graphs were computed before with the same uid. Returns false if nothing was done.
++    typedef bool   (*ggml_backend_comm_compute_merged_t)(void * comm_ctx, struct ggml_cgraph ** cgraphs, size_t n_graphs);
+ 
+     // Split buffer type for tensor parallelism (old)
+     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 99d56e811..fb25a9b4f 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -2072,6 +2072,7 @@ struct ggml_backend_meta_context {
+         uint64_t                                uid         = 0;
+         uint64_t                                lru         = 0;
+         size_t                                  n_subgraphs = 0;
++        bool                                    merge_failed = false; // comm_compute_merged refused this graph
+         ggml_context_ptr                        ctx;
+         std::vector<std::vector<cgraph_config>> cgraphs; // [n_backends][n_subgraphs]
+         std::vector<buf_slot_ref>               buf_refs;
+@@ -2100,6 +2101,7 @@ struct ggml_backend_meta_context {
+ 
+     void *                               comm_ctx       = nullptr;
+     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
++    ggml_backend_comm_compute_merged_t   comm_merged    = nullptr; // optional
+ 
+     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
+         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
+@@ -2131,6 +2133,9 @@ struct ggml_backend_meta_context {
+                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
+             GGML_ASSERT(comm_allreduce != nullptr);
++            comm_merged = (ggml_backend_comm_compute_merged_t)
++                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
++                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_compute_merged");
+         }
+     }
+ 
+@@ -2342,6 +2347,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+         }
+         auto & cg = backend_ctx->graph_cache[active_slot];
+         cg.uid = 0;
++        cg.merge_failed = false;
+         cg.buf_refs.clear();
+ 
+         size_t n_subgraphs  = 0;
+@@ -2897,6 +2903,21 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+     };
+ 
+ 
++    // a repeated graph: the backend may take all subgraphs at once if the AllReduces need no help from the host
++    if (!needs_rebuild && active_n_subgraphs > 1 && backend_ctx->comm_merged != nullptr && !active_cg.merge_failed) {
++        std::vector<ggml_cgraph *> all;
++        all.reserve(n_backends*active_n_subgraphs);
++        for (size_t j = 0; j < n_backends; j++) {
++            for (size_t i = 0; i < active_n_subgraphs; i++) {
++                all.push_back(active_cg.cgraphs[j][i].cgraph_main);
++            }
++        }
++        if (backend_ctx->comm_merged(backend_ctx->comm_ctx, all.data(), active_n_subgraphs)) {
++            return GGML_STATUS_SUCCESS;
++        }
++        active_cg.merge_failed = true;
++    }
++
+     for (size_t i = 0; i < active_n_subgraphs; i++) {
+         for (size_t j = 0; j < n_backends; j++) {
+             auto & bcj = backend_ctx->backend_configs[j];
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index ad521a251..0f8c9d2dc 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -960,6 +960,42 @@ static bool ggml_cuda_ar_allreduce_bfp(ggml_cuda_ar_pipeline * p, ggml_backend_t
+     return ggml_cuda_ar_allreduce_copy_impl<kg_ar_bfp<T_q>, float>(p, backends, src, dst, all, ne, wire_bytes);
+ }
+ 
++bool ggml_cuda_ar_can_defer(const ggml_cuda_ar_pipeline * p, ggml_tensor * const * tensors) {
++    if (!p->dt_enabled || p->n_devices != 2) {
++        return false;
++    }
++    const size_t  nbytes = ggml_nbytes(tensors[0]);
++    const int64_t ne     = ggml_nelements(tensors[0]);
++    if ((p->bf16_threshold > 0 && nbytes >= p->bf16_threshold) || (p->copy_threshold > 0 && nbytes >= p->copy_threshold) ||
++            ne <= 0 || ne % 4 != 0 || ne > KG_AR_DT_MAX_ELEMS || !ggml_are_same_shape(tensors[0], tensors[1])) {
++        return false;
++    }
++    for (int i = 0; i < 2; ++i) {
++        if (tensors[i]->type != GGML_TYPE_F32 || (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_is_contiguous(tensors[i]) ||
++                (uintptr_t) tensors[i]->data % 16 != 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
++void ggml_cuda_ar_defer(ggml_cuda_ar_pipeline * p, ggml_backend_t backend, ggml_tensor * tensor, int rank) {
++    const int peer = 1 - rank;
++    ggml_cuda_ar_pending & pd = g_ar_pending[p->devices[rank]];
++    if (pd.active) { // the previous one was never consumed (no graph_compute in between)
++        ggml_cuda_ar_flush_pending(p->devices[rank]);
++    }
++    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
++    pd.active = true;
++    pd.t      = tensor;
++    pd.stream = cuda_ctx->stream(cuda_ctx->device, 0);
++    pd.a.ctr        = p->dt_ctr[rank];
++    pd.a.host_mine  = (float *) p->dt_buf[rank].dev;
++    pd.a.host_other = (const float *) p->dt_buf[peer].dev;
++    pd.a.arr_mine   = (int *) p->dt_arrival.dev + (size_t) rank*2*KG_AR_DT_SLOT_INTS;
++    pd.a.arr_other  = (const int *) p->dt_arrival.dev + (size_t) peer*2*KG_AR_DT_SLOT_INTS;
++}
++
+ bool ggml_cuda_ar_allreduce(
+         ggml_cuda_ar_pipeline * p,
+         ggml_backend_t        * backends,
+@@ -1004,24 +1040,9 @@ bool ggml_cuda_ar_allreduce(
+         nbytes >= p->copy_threshold;
+ 
+     // Kepler: defer small F32 reductions to the start of each device's next graph_compute (allreduce.cuh)
+-    if (p->dt_enabled && input_type == GGML_TYPE_F32 && !use_bf16 && !use_copy_engine && compute_flag[0] && compute_flag[1] &&
+-            ne % 4 == 0 && ne <= KG_AR_DT_MAX_ELEMS && ggml_is_contiguous(tensors[0]) && ggml_is_contiguous(tensors[1]) &&
+-            (uintptr_t) tensors[0]->data % 16 == 0 && (uintptr_t) tensors[1]->data % 16 == 0) {
++    if (ggml_cuda_ar_can_defer(p, tensors)) {
+         for (int i = 0; i < n; ++i) {
+-            const int peer = 1 - i;
+-            ggml_cuda_ar_pending & pd = g_ar_pending[p->devices[i]];
+-            if (pd.active) { // the previous one was never consumed (no graph_compute in between)
+-                ggml_cuda_ar_flush_pending(p->devices[i]);
+-            }
+-            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+-            pd.active = true;
+-            pd.t      = tensors[i];
+-            pd.stream = cuda_ctx->stream(cuda_ctx->device, 0);
+-            pd.a.ctr        = p->dt_ctr[i];
+-            pd.a.host_mine  = (float *) p->dt_buf[i].dev;
+-            pd.a.host_other = (const float *) p->dt_buf[peer].dev;
+-            pd.a.arr_mine   = (int *) p->dt_arrival.dev + (size_t) i*2*KG_AR_DT_SLOT_INTS;
+-            pd.a.arr_other  = (const int *) p->dt_arrival.dev + (size_t) peer*2*KG_AR_DT_SLOT_INTS;
++            ggml_cuda_ar_defer(p, backends[i], tensors[i], i);
+         }
+         return true;
+     }
+@@ -1219,6 +1240,11 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline *) {
+ bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tensor **) {
+     return false;
+ }
++bool ggml_cuda_ar_can_defer(const ggml_cuda_ar_pipeline *, ggml_tensor * const *) {
++    return false;
++}
++void ggml_cuda_ar_defer(ggml_cuda_ar_pipeline *, ggml_backend_t, ggml_tensor *, int) {
++}
+ static ggml_cuda_ar_pending g_ar_pending[GGML_CUDA_MAX_DEVICES];
+ ggml_cuda_ar_pending & ggml_cuda_ar_pending_get(int device) {
+     return g_ar_pending[device];
+diff --git a/ggml/src/ggml-cuda/allreduce.cuh b/ggml/src/ggml-cuda/allreduce.cuh
+index 4a9ad0b92..6d91da710 100644
+--- a/ggml/src/ggml-cuda/allreduce.cuh
++++ b/ggml/src/ggml-cuda/allreduce.cuh
+@@ -28,6 +28,11 @@ bool ggml_cuda_ar_allreduce(
+     ggml_tensor           ** tensors);
+ 
+ 
++// true if the reduction of tensors[0..1] can be deferred (below), without doing anything
++bool ggml_cuda_ar_can_defer(const ggml_cuda_ar_pipeline * pipeline, ggml_tensor * const * tensors);
++// record it for one rank only: that device's part of a pass is captured as one graph, the peer's part gets its own call
++void ggml_cuda_ar_defer(ggml_cuda_ar_pipeline * pipeline, ggml_backend_t backend, ggml_tensor * tensor, int rank);
++
+ // Kepler: deferred AllReduce (KG_AR_DEFER, default on). Small F32 reductions are not launched by the comm call but
+ // recorded per device and launched at the start of the device's next graph_compute: there they can be fused with the
+ // first consumer (hc_post + rms_norm) and they become part of that graph's CUDA graph. The token and the staging slot
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 58ac92a18..a87a31da5 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2959,7 +2959,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+ // Every captured executable takes ~1 MiB of device memory outside of the ggml buffers. The driver keeps the memory of a
+ // destroyed one for the next (it is not returned to the device), so the peak count decides, and a failed
+ // cudaGraphInstantiate is fatal. Before a capture, drop the least recently used graphs above KG_GRAPH_MAX_INST (default 120, 0 = no limit).
+-static void ggml_cuda_graph_limit_instances(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
++static void ggml_cuda_graph_limit_instances(ggml_backend_cuda_context * cuda_ctx, const void * graph_key, const size_t n_new = 1) {
+     static const size_t max_instances = [] {
+         const char * env = getenv("KG_GRAPH_MAX_INST");
+         return (size_t) (env != nullptr ? std::max(0, atoi(env)) : 120);
+@@ -2972,10 +2972,10 @@ static void ggml_cuda_graph_limit_instances(ggml_backend_cuda_context * cuda_ctx
+     auto & graphs = cuda_ctx->cuda_graphs;
+     size_t n_instances = 0;
+     for (const auto & [key, graph] : graphs) {
+-        n_instances += graph->instances.size();
++        n_instances += graph->instances.size()*graph->weight;
+     }
+     int n_dropped = 0;
+-    while (max_instances != 0 && n_instances >= max_instances) {
++    while (max_instances != 0 && n_instances + n_new > max_instances) {
+         auto lru = graphs.end();
+         for (auto it = graphs.begin(); it != graphs.end(); ++it) {
+             if (it->first != graph_key && !it->second->instances.empty() &&
+@@ -2986,7 +2986,7 @@ static void ggml_cuda_graph_limit_instances(ggml_backend_cuda_context * cuda_ctx
+         if (lru == graphs.end()) {
+             break;
+         }
+-        n_instances -= lru->second->instances.size();
++        n_instances -= lru->second->instances.size()*lru->second->weight;
+         graphs.erase(lru);
+         n_dropped++;
+     }
+@@ -3106,6 +3106,141 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     return GGML_STATUS_SUCCESS;
+ }
+ 
++// One CUDA graph per device for a whole pass of the meta backend. cgraphs[j*n_seg + i] is the backend graph i of rank j, and the last node of
++// every one but the last is reduced over the ranks. When all of these reductions can be deferred (allreduce.cuh) they are kernels like the rest and
++// the host has nothing to do between the backend graphs: they are evaluated one by one, fusions included, into a single capture, which saves the
++// ~80 graph boundaries of a pass (~3.4 us each on Kepler). The caller passes backend graphs that ran before with the same uid.
++// Returns false without having done anything if this is not possible. KG_GRAPH_MERGE=0 disables it
++static bool ggml_backend_cuda_comm_compute_merged(void * comm_ctx_v, struct ggml_cgraph ** cgraphs, size_t n_seg) {
++#ifdef USE_CUDA_GRAPH
++    static const size_t n_piece = [] { // backend graphs per CUDA graph
++        const char * merge = getenv("KG_GRAPH_MERGE");
++        const char * opt   = getenv("GGML_CUDA_GRAPH_OPT");
++        return (size_t) (opt != nullptr && atoi(opt) == 1 ? 0 : merge != nullptr ? std::max(0, atoi(merge)) : 8);
++    }();
++    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
++    if (n_piece == 0 || comm_ctx == nullptr || comm_ctx->ar_pipeline == nullptr || comm_ctx->backends.size() != 2 || n_seg < 2) {
++        return false;
++    }
++    constexpr int n = 2;
++    ggml_backend_cuda_context * ctx[n];
++    ggml_cuda_graph * graph[n];
++    const void * key[n];
++    bool replay = true;
++    for (int j = 0; j < n; ++j) {
++        ctx[j] = (ggml_backend_cuda_context *) comm_ctx->backends[j]->context;
++        ggml_cgraph * first = cgraphs[j*n_seg];
++        if (first->uid == 0 || first->n_nodes == 0) {
++            return false;
++        }
++        ggml_cuda_set_device(ctx[j]->device);
++        key[j] = (const char *) ggml_cuda_graph_get_key(first) + 1; // next to the entry of the first backend graph itself
++        ggml_cuda_graph_set_enabled(ctx[j], key[j]);
++        graph[j] = ctx[j]->cuda_graph(key[j]);
++        if (!graph[j]->is_enabled()) {
++            return false;
++        }
++        replay = replay && graph[j]->uid == first->uid && !graph[j]->instances.empty();
++    }
++
++    if (!replay) {
++        for (size_t i = 0; i + 1 < n_seg; ++i) {
++            ggml_tensor * t[n];
++            for (int j = 0; j < n; ++j) {
++                const ggml_cgraph * cg = cgraphs[j*n_seg + i];
++                if (cg->n_nodes == 0) {
++                    return false;
++                }
++                t[j] = cg->nodes[cg->n_nodes - 1];
++            }
++            if (!ggml_cuda_ar_can_defer(comm_ctx->ar_pipeline, t)) {
++                return false;
++            }
++        }
++        for (int j = 0; j < n; ++j) {
++            ggml_cuda_set_device(ctx[j]->device);
++            for (size_t i = 0; i < n_seg; ++i) {
++                if (!ggml_cuda_graph_check_compability(cgraphs[j*n_seg + i])) {
++                    return false;
++                }
++            }
++        }
++    }
++
++    ggml_cuda_ar_flush_pending_except(-1);
++
++    if (replay) {
++        for (size_t k = 0; k < graph[0]->instances.size(); ++k) { // in turn, so that both devices work while the host enqueues the rest
++            for (int j = 0; j < n; ++j) {
++                ggml_cuda_set_device(ctx[j]->device);
++                CUDA_CHECK(cudaGraphLaunch(graph[j]->instances[k], ctx[j]->stream()));
++            }
++        }
++    } else {
++        for (int j = 0; j < n; ++j) {
++            ggml_cuda_set_device(ctx[j]->device);
++            for (cudaGraphExec_t instance : graph[j]->instances) {
++                CUDA_CHECK(cudaGraphExecDestroy(instance));
++            }
++            graph[j]->instances.clear();
++            graph[j]->uid    = 0;
++            graph[j]->weight = n_piece;
++            ggml_cuda_graph_limit_instances(ctx[j], key[j], n_seg);
++
++            ggml_cuda_kepler_sketch_rec rec;
++            (void) ggml_cuda_kepler_sketch_take_run(ctx[j]->device, &rec); // drop a record left by an earlier compute
++        }
++        // A launched piece waits for the reductions of the peer's piece, so no host call may depend on it before that one is launched too:
++        // capture and launch piece k of one device, then of the other. The capture of a device can only wait for its own earlier pieces
++        for (size_t i0 = 0; i0 < n_seg; i0 += n_piece) {
++            const size_t i1 = std::min(n_seg, i0 + n_piece);
++            for (int j = 0; j < n; ++j) {
++                ggml_cuda_set_device(ctx[j]->device);
++                {
++                    std::lock_guard<std::mutex> lock(ggml_cuda_lock);
++                    ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
++                }
++                CUDA_CHECK(cudaStreamBeginCapture(ctx[j]->stream(), cudaStreamCaptureModeRelaxed));
++                if (i0 > 0) {
++                    const ggml_cgraph * prev = cgraphs[j*n_seg + i0 - 1];
++                    ggml_cuda_ar_defer(comm_ctx->ar_pipeline, comm_ctx->backends[j], prev->nodes[prev->n_nodes - 1], j);
++                }
++                for (size_t i = i0; i < i1; ++i) {
++                    ggml_cgraph * cg = cgraphs[j*n_seg + i];
++                    // not as a graph of its own: the launches go into the open capture
++                    ggml_cuda_graph_evaluate_and_capture(ctx[j], cg, /*use_cuda_graph =*/ false, /*update =*/ false, nullptr);
++                    ctx[j]->convert_scratch_clear(); // [TAG_CONVERT_SCRATCH]
++                    if (i + 1 < i1) {
++                        ggml_cuda_ar_defer(comm_ctx->ar_pipeline, comm_ctx->backends[j], cg->nodes[cg->n_nodes - 1], j);
++                    }
++                }
++                ggml_cuda_graph_launch_chunk(ctx[j], graph[j], graph[j]->instances.size());
++
++                std::lock_guard<std::mutex> lock(ggml_cuda_lock);
++                if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
++                    ggml_cuda_lock_cv.notify_all();
++                }
++            }
++        }
++        for (int j = 0; j < n; ++j) {
++            graph[j]->kgs = ggml_cuda_kepler_sketch_take_run(ctx[j]->device, &graph[j]->kgs_rec);
++            graph[j]->uid = cgraphs[j*n_seg]->uid;
++        }
++    }
++    for (int j = 0; j < n; ++j) {
++        if (replay && graph[j]->kgs) {
++            ggml_cuda_kepler_sketch_replay(ctx[j]->device, graph[j]->kgs_rec);
++        }
++    }
++    return true;
++#else
++    GGML_UNUSED(comm_ctx_v);
++    GGML_UNUSED(cgraphs);
++    GGML_UNUSED(n_seg);
++    return false;
++#endif // USE_CUDA_GRAPH
++}
++
+ static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
+ 
+@@ -4407,6 +4542,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
+         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
+     }
++    if (strcmp(name, "ggml_backend_comm_compute_merged") == 0) {
++        return (void *)ggml_backend_cuda_comm_compute_merged;
++    }
+ #ifdef GGML_USE_NCCL
+     if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {
+         return (void *)ggml_backend_cuda_comm_init_rank;
+diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
+index 415e9b85b..8984aaa3a 100644
+--- a/ggml/src/ggml-cuda/graph.cuh
++++ b/ggml/src/ggml-cuda/graph.cuh
+@@ -49,6 +49,7 @@ struct ggml_cuda_graph {
+     }
+     // the ggml graph is captured as a series of CUDA graphs, so the GPU can run one chunk while the next is enqueued
+     std::vector<ggml_cuda_graph_instance> instances;
++    size_t weight = 1; // backend graphs held by one instance, for the limit: the memory goes with the number of kernels
+     size_t num_nodes = 0;
+     std::vector<cudaGraphNode_t> nodes;
+     bool disable_due_to_gpu_arch = false;
