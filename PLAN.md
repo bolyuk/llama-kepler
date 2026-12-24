@@ -60,7 +60,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
        softmax in `ex2.approx`, sigmoid gate fused into the split merge, iterates selected blocks + tail directly (no
        row list). basalt (MIT) `qsa_dec_attn_body_chunk.inc`: 64 selected rows per CTA, all GQA heads' partial sums
        reduce-scattered in one shuffle tree; `qsa_dec_fused_body.inc`: norm + partial M-RoPE + KV append in one kernel.
-11. [ ] **Shape autotuner**: every real GEMV shape x config per device (sm_35 vs sm_37) at load, cached to a file;
+11. [~] (2026-12-24: the hot shapes were tuned by hand per card in 0090, 0107-0109; an autotuner only pays for another model or card) **Shape autotuner**: every real GEMV shape x config per device (sm_35 vs sm_37) at load, cached to a file;
        replaces hand-written row-count heuristics (configs differ up to 2.2x). Fold in:
        - [x] (2026-12-23: GEMV for all batches is 256 -> 207 t/s, closed; 0090 fixed the K40m kernel instead) per-device `mmid` threshold (`kepler_mmid_gemm` is 2.5x slower on K40m than K40c -> GEMV for all batch sizes on K40m);
        - **SMX memory knobs**: 8-byte smem bank mode (`cudaSharedMemBankSizeEightByte`, already +8 % on `q6_K` in 0026)
@@ -83,7 +83,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
        [x] AVX: the rig has a Xeon E3-1220 v2 now (AVX + F16C, no AVX2 / FMA), build.sh is right as it is; build-rig has them on since 2026-12-23, so its files can be copied to production as they are.
        [x] (2026-12-23, `tools/spillgate.py`, baseline in `tools/spill-baseline.txt`) Spill gate: `cuobjdump --dump-resource-usage` over libggml-cuda.so after a build, fail on any Kepler kernel with
        STACK/LOCAL > 0 that was 0 before (spills silently broke moe-dedup / moe4k V6 earlier).
-20. [ ] Small kernel items from research v3 (checked): (a) CSA / Harley-Seal reduction of the scorer's 20 POPC per
+20. [x] (2026-12-24: (a) is a loss on paper, (b) changes numerics for < 0.1 %, (c) neutral; RESULTS "Instruction audit") Small kernel items from research v3 (checked): (a) CSA / Harley-Seal reduction of the scorer's 20 POPC per
        group to ~10 - POPC 32/clk vs LOP 160/clk, but each CSA costs ~5 LOP issue slots, so expect issue-bound
        break-even to ~-20 %; try in bench/kgsbp.cu. (b) `__expf` / `__fdividef` sigmoid in the hot glue kernels:
        fewer instructions per warp, changes numerics -> KLD. NOT a gain: masking the 28 redundant lanes of
@@ -186,7 +186,7 @@ q8r and experts share the GEMV budget): they do not add up.
       context). Needs the BF16 source (re-quantising iq4_xs -> q4_K compounds the error), then KLD vs the current Mix.
       If VRAM is tight, apply **DynaExq / MODE** hot-expert mixed precision (convert only frequently-activated experts
       to `q4_K`).
-- [ ] Experts: lossless repack of q4_K / iq4_xs into a layout with fewer integer ops per weight (same size: VRAM has
+- [x] (2026-12-24: closed, see RESULTS "Instruction audit"; 0107 got the gain without a repack) Experts: lossless repack of q4_K / iq4_xs into a layout with fewer integer ops per weight (same size: VRAM has
       no room for larger experts). ~+1-3 %; earlier kernel-level attempts gave nothing (RESULTS: moe4k V3-V6).
 
 ## Stage 4 - approach change: kernels below CUDA C

@@ -2350,6 +2350,26 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Same test as for 0104: 98k prompt 276 s (355 t/s, unchanged), then 64.4 -> **68.9 t/s**, needle found, text md5 `eaff77f4` (0107 rounds differently); 6 prompts
   70.1 -> **74.5 t/s**, 40 of 40 varied requests, last one 68.8 t/s, 12063 of 12206 MiB, at most 73 C. Live service after the start: 74.4 t/s, same texts.
 
+### Instruction audit after 0109: what is left in the kernels (2026-12-24)
+- Instructions of the inner loop, and how many of them are the decode + FMA that cannot go away:
+
+| kernel (K40m, 2 tokens) | loop | decode + FMA | ms per round |
+|---|---|---|---|
+| hc_site, down / up part | 265 / 233 | 128 / 128 | 3.6 |
+| iq4_xs gate + up | 337 | 194 | 2.0 |
+| q4_K gate + up | 541 | 288 | 1.1 |
+| q4_K down / q5_K down | 265 / 345 | 144 / 144 | 1.0 / 0.8 |
+| shared expert gate + up (q8) | 238 | 128 | 0.6 |
+| q8 narrow | 144 | 64 | 0.5 |
+
+- What is left around it is shuffles, sums over the warps, nibble masks and scales. One full pass over all of them would give ~1-2 % per round, each piece below 0.3 %.
+- One thread per stream for the norm sum (the gain of 0109) in the separate exchange kernel `kg_ar_hc_post_rms_norm_f32` (`bench/hc/arnorm.cu`): 20.4 -> 20.0 us with
+  2 tokens, ~0.005 ms per round. Not taken.
+- Scorer of the target sketch (0.42 ms per round, PLAN 20a): `POPC` has the AND built in, so a carry-save adder costs 5 LOP plus the ANDs it needs separately (~1.6 clocks)
+  and saves one POPC (1 clock). A loss on paper, closed without a run.
+- Lossless repack of the experts: the nibble masks stay (same size), only the 6-bit scales could be stored as bytes: 40-60 of 265-541 instructions at best, and the bytes for it
+  are not there. Closed.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
