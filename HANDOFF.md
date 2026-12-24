@@ -5,6 +5,8 @@ DONE.md / RESULTS.md (closed items, all numbers and negatives). Owner rule: work
 between items; push after each finished item; everything (negatives too) goes into RESULTS.md.
 
 ## Rig state
+- **Powered off 2026-12-24 ~05:00 CET** on the owner's request, plan finished. Wakes by WoL; llama-server (0109) starts by itself. Next: owner decisions (VBIOS, Q4_K down experts in
+  32-39, MTP head) and the research questions in `research/2026-12-24-questions.md`.
 - gpu-rig 10.0.1.174, user bolyuk0. Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0, K40c (cc 3.7, GK210) CPU 00:01.1, both **PCIe Gen3 x8** since 2026-12-23 (before: x16 and Gen2 x4). Driver 470.256.02, CUDA 11.8.
 - Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0109; build-rig has the same code. The old q8r_exact
