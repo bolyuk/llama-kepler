@@ -4,9 +4,9 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-24, patches up to 0117; production runs 0109, 0117 is tested and waits for the deployment)
+## Status (2026-12-24, patches up to 0119; production runs 0109, 0117 is tested and waits for the deployment)
 - **0110-0113: server MTP 77.2 t/s**, 22.7 ms per round; fix of a server abort on a repeated prompt (0111). 0114 closes a possible hang of 0112 after images. **0115: 78.0 t/s**, 22.5 ms per round. 0117: edits and copies of code 105-112 t/s (before: 98-104).
-- A1-A8, A10, A11, A18-A20 and A22 are done or closed. Left in part A: A5 (needs a better head), A9 and A12-A14 (change the quality: owner's word), A15 (only for more than 128k), A16, A17 (low), A21 (no gain, robustness).
+- A1-A8, A10, A11, A18-A20 and A22 are done or closed. Left in part A: A5 (needs a better head), A9 and A12-A14 (change the quality: owner's word), A15 (only for more than 128k), the sparsity half of A17 (quality), A21 (no gain, robustness).
 - **0105-0109: server MTP 74.4 t/s**, 23.5 ms per round (6 prompts), 68.9 t/s after a 98k prompt, prompts 355 t/s at 98k. The rig is on again since 2026-12-24 10:39 CET for the list below; production is stopped while tests run.
 
 ### What is open (2026-12-24, after the second research report; this list goes before the older item texts below)
@@ -30,8 +30,8 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 | A13 | one cell list for both verify tokens (item 25, Q9-1) | low: high quality risk, est. -0.5 ms at 95k, ~0.1 ms short |
 | A14 | GDN state in FP16 with stochastic rounding (item 25) | low; est. -0.25 ms per token, quality risk |
 | A15 | K/V tiering for more than 128k context | only if more than 125k is wanted; log the age of the selected cells first |
-| A16 | acceptance calibrator / entropy gate, block verification for temperature > 0 (item 23) | low, nothing for greedy |
-| A17 | chunked WY delta net for prompts; LaRoSA / TEAL activation sparsity (item 25) | low |
+| A16 | acceptance calibrator / entropy gate, block verification for temperature > 0 (item 23) | **closed**: within the noise at temperature 0.7 (ab121); one draft token leaves block verification nothing to win |
+| A17 | chunked WY delta net for prompts; LaRoSA / TEAL activation sparsity (item 25) | delta net **done, 0119** (exact, other data layout instead of WY): +4.5 % on prompts. LaRoSA / TEAL open: changes the quality, the owner decides |
 | A18 | checkpoint right before the trailing `<think>` of the prompt, kept when the one at the prompt end is made (TOTEST) | **closed, not needed**: turn 2 already reuses all but 4 tokens. Found on the way: **0116**, -0.09 s per turn |
 | A19 | guards for the SAM drafter: ring of rejected suffixes, cooldown, larger minimum at long context, gate against a confident MTP head (TOTEST) | **done, 0117**: the guards give +2.5 % on JSON and nothing elsewhere; more rows put off by the head: **+7..8 % on edits and copies** |
 | A20 | rebuilt graphs at every step of n_kv | **done, 0113: 74.7 -> 77.3 t/s**. Left: ~60 ms per rebuild (build, one direct run, capture), once per 1024 tokens, and once per width at the start of a request |

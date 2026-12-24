@@ -1,0 +1,240 @@
+From 4ce6675c6b6fe90a58538464626b6db2b7749b36 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 24 Dec 2026 22:03:44 +0000
+Subject: [PATCH] cuda : delta net kernels for prompt batches below Turing
+
+The kernel that takes the tokens one by one keeps 16 rows of one state column
+per lane, so every warp reads the same q and k rows once per column group, and
+every block computes the norms and exponentials of every token again.
+From 32 tokens on (one sequence, single gate, S_v 128) the rows are now spread
+over the whole warp: a lane holds 4 rows of 8 columns, q and k are read once per
+warp from the read-only cache. The scales of a token are computed in a launch of
+their own, and so is the gated norm of the output. Pending tokens of a replay run
+first with the old kernel.
+2 x K40, 16 heads x 1024 tokens: 5.75 -> 1.88 ms, prompts +4.5 %.
+KG_GDN_PP=N: from N tokens on, 0 = off.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/gated_delta_net.cu | 191 ++++++++++++++++++++++++++
+ 1 file changed, 191 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index ed04fb5ef..12fd6525a 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -3,6 +3,7 @@
+ #include "ggml-cuda/common.cuh"
+ 
+ #include <cstdint>
++#include <cstdlib>
+ 
+ constexpr int gdn_cols_per_warp = 4;
+ 
+@@ -484,6 +485,166 @@ gated_delta_net_cuda(const float * q,
+     }
+ }
+ 
++#ifndef GGML_USE_HIP
++// Prompt batches below Turing (single gate, S_v 128, one sequence). The kernel above keeps 16 rows of one column per lane, so every warp reads
++// the same q and k rows once per column group. Here the 128 rows are spread over the warp, a lane holds 4 rows of GDP_NC columns: q and k
++// are read once per warp and come from the read-only cache. The scales of a token are computed once per head, in a launch of their own, and
++// so is the gated norm of the output. K40, 16 heads x 1024 tokens: 5.75 -> 1.88 ms. Benchmark: bench/gdnpp.cu
++static constexpr int GDP_D  = 128;
++static constexpr int GDP_NC = 8; // columns per warp
++static constexpr int GDP_NW = 2; // warps per block
++
++// the sums of s[j] over the warp: lane j of every 8 lanes gets s[j]
++static __device__ __forceinline__ float gdp_reduce(float * s, const int lane) {
++#pragma unroll
++    for (int o = GDP_NC/2; o > 0; o >>= 1) {
++        const bool up = lane & o;
++#pragma unroll
++        for (int i = 0; i < o; ++i) {
++            const float x = s[i];
++            const float y = s[i + o];
++            s[i] = (up ? y : x) + __shfl_xor(up ? x : y, o);
++        }
++    }
++    float r = s[0];
++#pragma unroll
++    for (int o = GDP_NC; o < 32; o <<= 1) {
++        r += __shfl_xor(r, o);
++    }
++    return r;
++}
++
++// per token and head: factor of k, factor of the output (with the one of q), beta, decay
++template <bool prologue>
++static __global__ void __launch_bounds__(256) gdp_scales(const float * q, const float * k, const float * g, const float * beta, float4 * sc,
++        const int H, const int H_k, const int n, const int64_t sq1, const int64_t sq2, const int64_t sb1, const int64_t sb2, const float scale,
++        const float eps, const float qk_scale, const float * dt, const float * a) {
++    const int lane = threadIdx.x & 31;
++    const int id   = blockIdx.x*8 + (threadIdx.x >> 5);
++    if (id >= n*H) {
++        return;
++    }
++    const int t = id / H;
++    const int h = id - t*H;
++    const float gv = g[t*sb2 + h*sb1];
++    const float bv = beta[t*sb2 + h*sb1];
++    if (prologue) {
++        const int64_t off = t*sq2 + (h % H_k)*sq1;
++        const float sk = gdn_rms_norm_scale(k + off, lane, eps);
++        const float sq = gdn_rms_norm_scale(q + off, lane, eps);
++        if (lane == 0) {
++            const float alpha = gv + dt[h];
++            const float g_log = ((alpha > 20.0f) ? alpha : log1pf(expf(alpha))) * a[h];
++            sc[id] = make_float4(sk*qk_scale, sq*qk_scale*scale, 1.0f / (1.0f + expf(-bv)), expf(g_log));
++        }
++    } else if (lane == 0) {
++        sc[id] = make_float4(1.0f, scale, bv, expf(gv));
++    }
++}
++
++static __global__ void __launch_bounds__(32*GDP_NW, 8) gdp_main(
++        const float * GGML_CUDA_RESTRICT q, const float * GGML_CUDA_RESTRICT k, const float * GGML_CUDA_RESTRICT v, const float4 * GGML_CUDA_RESTRICT sc,
++        const float * s_in, float * s_out, float * dst, const int H, const int H_k, const int n,
++        const int64_t sq1, const int64_t sq2, const int64_t sv1, const int64_t sv2) {
++    const int lane = threadIdx.x & 31;
++    const int w    = threadIdx.x >> 5;
++    const int h    = blockIdx.y;
++    const int c0   = (blockIdx.x*GDP_NW + w)*GDP_NC;
++    __shared__ __align__(16) float ex[GDP_NW][GDP_NC];
++
++    s_in  += (h*GDP_D + c0)*GDP_D;
++    s_out += (h*GDP_D + c0)*GDP_D;
++    q     += (h % H_k)*sq1;
++    k     += (h % H_k)*sq1;
++    v     += h*sv1 + c0 + (lane & (GDP_NC - 1));
++    dst   += h*GDP_D + c0 + lane;
++    sc    += h;
++
++    float s[GDP_NC][4];
++#pragma unroll
++    for (int j = 0; j < GDP_NC; ++j) {
++        const float4 x = ((const float4 *) (s_in + j*GDP_D))[lane];
++        s[j][0] = x.x; s[j][1] = x.y; s[j][2] = x.z; s[j][3] = x.w;
++    }
++
++    for (int t = 0; t < n; ++t) {
++        const float4 c  = __ldg(sc);
++        const float4 k4 = __ldg((const float4 *) k + lane);
++        const float  kr[4] = { k4.x*c.x, k4.y*c.x, k4.z*c.x, k4.w*c.x };
++
++        // delta[col] = (v[col] - g * sum_i S[i][col] k[i]) * beta, each one computed by one lane and handed out through shared memory
++        float d[GDP_NC];
++#pragma unroll
++        for (int j = 0; j < GDP_NC; ++j) {
++            d[j] = s[j][0]*kr[0] + s[j][1]*kr[1] + s[j][2]*kr[2] + s[j][3]*kr[3];
++        }
++        const float4 q4 = __ldg((const float4 *) q + lane);
++        const float delta = (__ldg(v) - c.w*gdp_reduce(d, lane))*c.z;
++        if (lane < GDP_NC) {
++            ex[w][lane] = delta;
++        }
++        asm volatile("" ::: "memory"); // same warp: the store is done before the loads, only the compiler must keep the order
++#pragma unroll
++        for (int j = 0; j < GDP_NC; j += 4) {
++            const float4 x = *(const float4 *) &ex[w][j];
++            d[j] = x.x; d[j + 1] = x.y; d[j + 2] = x.z; d[j + 3] = x.w;
++        }
++
++        float o[GDP_NC];
++#pragma unroll
++        for (int j = 0; j < GDP_NC; ++j) {
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                s[j][i] = c.w*s[j][i] + kr[i]*d[j];
++            }
++            o[j] = s[j][0]*q4.x + s[j][1]*q4.y + s[j][2]*q4.z + s[j][3]*q4.w;
++        }
++        const float r = gdp_reduce(o, lane);
++        if (lane < GDP_NC) {
++            *dst = r*c.y;
++        }
++
++        q   += sq2;
++        k   += sq2;
++        v   += sv2;
++        dst += H*GDP_D;
++        sc  += H;
++    }
++
++#pragma unroll
++    for (int j = 0; j < GDP_NC; ++j) {
++        ((float4 *) (s_out + j*GDP_D))[lane] = make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
++    }
++}
++
++// the epilogue: out = rms_norm(o)*w*sigmoid(z), can be in place
++static __global__ void __launch_bounds__(256) gdp_norm(const float * o, const float * w, const float * z, float * out,
++        const int H, const int n, const int64_t sz1, const int64_t sz2, const float eps) {
++    const int lane = threadIdx.x & 31;
++    const int id   = blockIdx.x*8 + (threadIdx.x >> 5);
++    if (id >= n*H) {
++        return;
++    }
++    const int t = id / H;
++    const float4  x  = ((const float4 *) (o + (int64_t) id*GDP_D))[lane];
++    const float   sc = gdn_rms_norm_scale(o + (int64_t) id*GDP_D, lane, eps);
++    const float4  ww = ((const float4 *) w)[lane];
++    const float * zz = z + t*sz2 + (id - t*H)*sz1 + lane*4;
++    ((float4 *) (out + (int64_t) id*GDP_D))[lane] = make_float4(
++        (sc * x.x * ww.x) * (1.0f / (1.0f + expf(-zz[0]))), (sc * x.y * ww.y) * (1.0f / (1.0f + expf(-zz[1]))),
++        (sc * x.z * ww.z) * (1.0f / (1.0f + expf(-zz[2]))), (sc * x.w * ww.w) * (1.0f / (1.0f + expf(-zz[3]))));
++}
++
++static bool gdp_supported(int device, int64_t S_v, int64_t n_tokens, int64_t n_seqs, bool kda, bool keep_rs, const gdn_replay_args & rep,
++        const float * q, const float * k, const float * s, const float * state, int64_t sq1, int64_t sq2) {
++    static const int n_min = getenv("KG_GDN_PP") ? atoi(getenv("KG_GDN_PP")) : 32; // from this many tokens on, 0 = off
++    const int cc = ggml_cuda_info().devices[device].cc;
++    return n_min > 0 && n_tokens >= n_min && GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_TURING && S_v == GDP_D && n_seqs == 1 && !kda && !keep_rs &&
++        !rep.keep && rep.st[0] == nullptr && (uintptr_t) q % 16 == 0 && (uintptr_t) k % 16 == 0 && (uintptr_t) s % 16 == 0 &&
++        (uintptr_t) state % 16 == 0 && sq1 % 4 == 0 && sq2 % 4 == 0;
++}
++#endif // GGML_USE_HIP
++
+ template <bool KDA, bool keep_rs_t, bool replay = false>
+ static void launch_gated_delta_net(
+         const float * q_d, const float * k_d, const float * v_d,
+@@ -734,6 +895,36 @@ static void ggml_cuda_op_gated_delta_net_impl(
+         sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, stream)
+ #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
+ 
++#ifndef GGML_USE_HIP
++    const auto launch_prompt = [&](const float * s_in) {
++        ggml_cuda_pool_alloc<float4> sc(ctx.pool(), n_tokens*H);
++        const int nb = (n_tokens*H + 7)/8;
++        if (pro) {
++            gdp_scales<true><<<nb, 256, 0, stream>>>(q_d, k_d, g_d, b_d, sc.ptr, H, neqk1, n_tokens, sq1, sq2, sb1, sb2, scale,
++                pro->eps, pro->qk_scale, pro->dt, pro->a);
++        } else {
++            gdp_scales<false><<<nb, 256, 0, stream>>>(q_d, k_d, g_d, b_d, sc.ptr, H, neqk1, n_tokens, sq1, sq2, sb1, sb2, scale, 0.0f, 0.0f, nullptr, nullptr);
++        }
++        gdp_main<<<dim3(GDP_D/(GDP_NC*GDP_NW), H), 32*GDP_NW, 0, stream>>>(q_d, k_d, v_d, sc.ptr, s_in, state_d, dst_d, H, neqk1, n_tokens, sq1, sq2, sv1, sv2);
++        if (epi) {
++            gdp_norm<<<nb, 256, 0, stream>>>(dst_d, epi->w, epi->z, epi->out, H, n_tokens, epi->sz1, epi->sz2, epi->eps);
++        }
++        CUDA_CHECK(cudaGetLastError());
++    };
++    if (gdp_supported(ctx.device, S_v, n_tokens, n_seqs, kda, keep_rs, rep, q_d, k_d, s_d, state_d, sq1, sq2) && !(pro && src_pend)) {
++        if (src_pend) {
++            // the pending tokens first, into the state output
++            gdn_replay_args rep_only = rep;
++            rep_only.keep = true;
++            GDN_LAUNCH_N(false, false, true, 0, rep_only);
++            launch_prompt(state_d);
++        } else {
++            launch_prompt(s_d);
++        }
++        return;
++    }
++#endif // GGML_USE_HIP
++
+     if (pro) {
+         GGML_ASSERT(cache && ggml_cuda_gated_delta_net_prologue_supported(ctx.device, dst, *cache));
+         rep.eps      = pro->eps;
+-- 
+2.39.5
+

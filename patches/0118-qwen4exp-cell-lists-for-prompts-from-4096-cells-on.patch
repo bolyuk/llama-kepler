@@ -1,0 +1,50 @@
+From 0ca600318c906b9d466482dbd1a9c2c3e9b6e48c Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 24 Dec 2026 21:33:24 +0000
+Subject: [PATCH] qwen4exp : cell lists for prompts from 4096 cells on
+
+The limit from which the sparse attention gets cell lists instead of a mask was
+measured before the Kepler kernel for prompt batches existed. With that kernel
+the lists win from 4096 cells on, not from 8200: a batch of 1024 tokens at depth
+6144 goes from 344 to 391 t/s, a whole prompt of 8192 tokens from 371 to 395.
+Decode switches at 6144 cells instead of 7168 (+0.7 %).
+KG_QSA_LISTS_PP / _MID / _DEC: the limits in units of the selection.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/models/qwen4exp.cpp | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 95cd519d0..66985e805 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -890,15 +890,22 @@ public:
+     bool     lists   = false; // see sel_lists
+ 
+     // Kepler: one compact cell list per token and no mask at all (the mask over the cache is 1 MiB per 1k cells with 512 tokens).
+-    // KG_QSA_LISTS=0: the mask. Below 3 (decode) / 4 (prefill) times the selection the dense kernel over the mask is faster, these are
+-    // the limits of ggml_cuda_flash_attn_ext_tile_nv_shall_use_sparse
++    // KG_QSA_LISTS=0: the mask. With only a few times more cells than the selection the dense kernel over the mask is faster. The limits
++    // (cells / selection) are measured: prompt batches with the kernel of kepler-qsa.cu break even at 4096 cells, small batches at
++    // 7-8k, decode at 5-6k. The cells come in steps of 1024, so the limits stay below a step
+     static bool lists_enabled() {
+         static const bool on = !getenv("KG_QSA_LISTS") || atoi(getenv("KG_QSA_LISTS")) != 0;
+         return on;
+     }
++    static float limit(uint32_t n_tokens) {
++        static const float dec = getenv("KG_QSA_LISTS_DEC") ? atof(getenv("KG_QSA_LISTS_DEC")) : 2.9f;
++        static const float mid = getenv("KG_QSA_LISTS_MID") ? atof(getenv("KG_QSA_LISTS_MID")) : 4.0f;
++        static const float pp  = getenv("KG_QSA_LISTS_PP")  ? atof(getenv("KG_QSA_LISTS_PP"))  : 1.9f;
++        return n_tokens <= 4 ? dec : n_tokens < 256 ? mid : pp;
++    }
+     static bool sel_lists(const llama_cparams & cparams, const llama_ubatch & ubatch, uint32_t n_kv, uint32_t n_sel) {
+         return lists_enabled() && cparams.flash_attn && cparams.fused_kv_rows && cparams.fused_top_k_mask &&
+-            n_kv >= (ubatch.n_tokens <= 4 ? 3 : 4)*n_sel;
++            n_kv >= limit(ubatch.n_tokens)*n_sel;
+     }
+ };
+ 
+-- 
+2.39.5
+

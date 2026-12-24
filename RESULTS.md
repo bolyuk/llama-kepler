@@ -2544,6 +2544,29 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - `n_rs_seq` 5-7 costs nothing in normal rounds (77.2-77.6 against 78.0-78.2 t/s, near the noise) but +65 MiB per card.
 - Only worth another look with 8-column versions of all narrow kernels: a lot of work for copies alone.
 
+### Where the time of a prompt goes (ab194, `bench/kprof3.cpp` + `bench/proftop.py`, 0117, 2026-12-24)
+- ms of GPU time per 1024 tokens at depth 4k-8k (K40m / K40c), about 2683 of 2850 ms busy: MoE GEMM `kepler_mmid_gemm` 799 / 615, cuBLAS 780 / 722, attention with a dense
+  mask 636 / 453, delta net 173 / 168, shared-expert tail 38 / 31, q8_0 row dequantisation 36 / 38, RMS norm 28, hc_pre 25, hc_post 24, QSA index 17 / 16, all others below 16 each.
+
+### 0118: cell lists for prompts from 4096 cells on (ab195-ab197, 2026-12-24)
+- The sparse attention may read only the selected cells or use a dense mask. Up to now prompts took the dense path up to 4x the number of selected cells.
+- Depth sweep, t/s, dense / lists: 3072 cells 389 / 385, 4096 371 / 386-392, 6144 344 / 391. Limits now: 256 tokens and more 1.9x (4096 cells), 5-255 tokens 4x as before, decode 2.9x (6144 cells; tie at 5120, +0.7 % at 6144).
+- **pp8192 371 -> 395 t/s (+6.3 %)**, pp4096 equal. KLD to an independent reference: wikitext 0.0067 old / 0.0066 new, code 0.0015 / 0.0013: same quality.
+
+### 0119: delta net kernels for prompts (A17 first half: `bench/gdnpp.cu`, ab198, 2026-12-24)
+- The recurrence stays exact and token by token. Not the chunked WY form of the plan: rows are spread over lanes (8 columns x 4 rows each, 2 warps per block) and the state stays in registers for the whole batch.
+- Kernel 5.75 -> 1.88 ms per layer and 1024 tokens (K40m), 1.90 (K40c), error to the CPU 1e-6, no spills. Used from 32 tokens on with one sequence (`KG_GDN_PP`, 0 = off).
+- **pp512 344.7 -> 359, pp4096 401 -> 420, pp8192 395 -> 413 t/s (+4.5 %)**. Server: 8969 tokens 25.26 -> 24.59 s, 24k prompt 372 t/s, needle found. Op test 94 of 94 (also forced from 1 token), KLD 0.0070 old / 0.0067 new.
+- In the server the state replay keeps the norms and scales as separate nodes, so the gain there is a little smaller.
+
+### Server against llama-bench on prompts (ab199, `bench/ppsrv.py`, 16000 tokens, 2026-12-24)
+- t/s on the second pass of a text: no MTP head 411 (same without checkpoints), head with `--spec-draft-n-ubatch` 128 / 512 / 1024: 388.6 / 394 / 396 (11469 / 11577 / 11729 MiB at `-c 32768`); llama-bench 399.5.
+  So the head costs ~5.5 % and nothing else is lost. 128 stays: at 100k context the memory is needed.
+- The first pass of a new text takes 1.6-2.5 s longer (~6 %): n-gram rows from the SSD. This corrects "~1 % of disk reads" in the entry on PLAN 14, whose texts were mostly in the page cache already.
+
+### A16 closed without code: temperature > 0 (2026-12-24)
+- Greedy against probabilistic drafting at temperature 0.7 is within the noise (ab121), and with one draft token block verification accepts exactly what token verification accepts.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

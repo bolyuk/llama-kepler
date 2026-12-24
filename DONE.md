@@ -144,6 +144,7 @@ Closed items moved out of PLAN.md (open work stays there). Numbers and negatives
 - 2026-12-24: **0110** half of the iq4_xs weights through I2F (neutral), **0111** server abort on a repeated prompt, **0112** hyper-connection site for 3 and 4 tokens, **0113** n_kv in steps of 1024 for decode: 74.7 -> 77.3 t/s, **0114** wait for short catch-up decodes of the draft head (possible hang, never seen).
 - 2026-12-24: **0115** router + top-8 in the site kernel, 12 more sites fused: 77.4 -> 78.0 t/s. A6 (draft gate) and A7 (early staging) closed, negative.
 - 2026-12-24: **0116** a chat turn keeps the checkpoint it was restored from (-0.09 s per turn), **0117** fewer catch-ups of the head during suffix drafts (+7..8 % on code edits). A18 (checkpoint before `<think>`) not needed.
+- 2026-12-24: **0118** cell lists for prompts from 4096 cells on (pp8192 +6.3 %), **0119** delta net kernels for prompts (+4.5 %). A16 closed without code.
 - 2026-12-24: **0107** expert kernels with x in registers and a shorter decode: 24.8 -> 24.0 ms per round, 70.9 -> 72.6 t/s. **0106** sync for draft decodes that nobody reads.
 - 2026-12-24: **0105** one launch per hyper-connection site (AllReduce + hc_post + norm + hc_down + hc_up + hc_pre), 2-token batches: 70.1 -> 70.8 t/s, identical texts.
   Negative the same night: hc chain split between the cards, MTP head A1 (RESULTS).

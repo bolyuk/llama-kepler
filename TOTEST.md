@@ -14,9 +14,6 @@ this file says what the check is. New claims come in with the report for `resear
 | **one cell list for both verify tokens** (Q9-1, report #10 — **deprioritized**) | KLD + ΔNLL on 98k-depth text + multi-turn needle; close immediately if above noise floor | **high quality risk**: token 1 loses 25-39 % of top-2050 cells (up to 50 % worst layer) and *SparseRepairer* shows inherited KV corruption; ceiling only -0.50..-0.63 ms at 95k (~0.1 ms short) |
 | **HiSparse-style KV tiering for >128k** (90k tail + 10k LRU in VRAM, rest in pinned RAM + UVA/3:1-cadence async prefetch, report #8 + MobiInfer `qwen4-kv-streamer`) | log QSA selected-cell age histogram on 128k-200k chat/code and compute exact miss rate `\|D_t\| / 2050`; note Qwen4's 3:1 cadence (3 GDN layers = ~1-1.5 ms between FA layers) hides async PCIe prefetch of <=2048 selected 64-tok K/V blocks for the next FA layer | only if >125k context is needed; saves ~3.2-3.4 ms vs full RAM offload (>100k), 0 ms below 100k |
 | GDN state in FP16 with stochastic rounding | long-text KLD | quality drift; ~-0.25 ms per token (estimate) |
-| acceptance calibrator / entropy gate for temperature > 0 | offline simulator on logged (p, entropy, accepted) | low: refinements of the simple gate stay near +2 % (RESULTS), nothing for greedy |
-| block verification for temperature > 0 | needs the true sampling distribution of the draft; check against the sketch lm_head | low |
-| chunked WY delta net for prompts (arXiv 2412.06464) | share of the delta net in a pp1024 profile | estimate only, large work |
 | LaRoSA / TEAL activation sparsity | KLD with plain top-k 10 / 20 / 30 % of the activations | probably fails like skipping weak experts did |
 
 ## Open, but a change of the system: owner's word needed
