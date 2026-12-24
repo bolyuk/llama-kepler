@@ -6,6 +6,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
 
 ## Status (2026-12-24, patches up to 0117; production runs 0109, 0117 is tested and waits for the deployment)
 - **0110-0113: server MTP 77.2 t/s**, 22.7 ms per round; fix of a server abort on a repeated prompt (0111). 0114 closes a possible hang of 0112 after images. **0115: 78.0 t/s**, 22.5 ms per round. 0117: edits and copies of code 105-112 t/s (before: 98-104).
+- A1-A8, A10, A11, A18-A20 and A22 are done or closed. Left in part A: A5 (needs a better head), A9 and A12-A14 (change the quality: owner's word), A15 (only for more than 128k), A16, A17 (low), A21 (no gain, robustness).
 - **0105-0109: server MTP 74.4 t/s**, 23.5 ms per round (6 prompts), 68.9 t/s after a 98k prompt, prompts 355 t/s at 98k. The rig is on again since 2026-12-24 10:39 CET for the list below; production is stopped while tests run.
 
 ### What is open (2026-12-24, after the second research report; this list goes before the older item texts below)

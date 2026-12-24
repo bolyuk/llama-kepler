@@ -2530,6 +2530,7 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - Built: the limit and the pause (16 tokens, then 32, ... up to 256; `KG_MTP_SAM_PAUSE=0` = off).
 - ab191, same binary, new against old rules: rename 112.4 / 104.3, comments 105.2 / 97.8, JSON 86.0 / 81.1, long edit after 24k 103.0 / 96.8 t/s; prose and explanations equal within 0.5 %, refactor +1.8 % with another text.
   All 11 requests **83.5 / 81.6 t/s, +2.3 %**. head_test (no suffix hits) 77.64 t/s. 13 repeated prompts and 40 varied requests fine, at most 12058 MiB, 73 C.
+- Production test of the clean build (ab193): pp4096 399.9 t/s, head_test 77.89, rename 114.4, copy 111.9, 98k prompt 354 t/s with the needle found and 69.7 t/s after it, 13 repeated prompts, 40 of 40 varied requests, 30 of 30 images; at most 12059 MiB, 76 C (sampled every few seconds).
 - Most texts are identical, some differ after a few hundred tokens: verification batches of another width round differently, as before.
 
 ### Closed: other cuBLAS algorithms, write-combined exchange memory (A10, A11: `bench/gemmalgo.cpp`, `bench/hc/arsmall.cu`, 2026-12-24)
