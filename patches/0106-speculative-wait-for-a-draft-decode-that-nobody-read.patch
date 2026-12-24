@@ -1,0 +1,33 @@
+From 16ee852fbc10c07913e4bf22ee72a54caea5d041 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 24 Dec 2026 01:24:33 +0000
+Subject: [PATCH] speculative : wait for a draft decode that nobody reads
+
+With -sm tensor the kernels of a context wait for each other across the cards. The site kernel of 0105 fills the register file of a K40m, so
+kernels of the target and the draft context must not overlap there.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ common/speculative.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 218d149bd..1794b1a4d 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2793,6 +2793,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+ 
++        if (n_drafting == 0) {
++            // nobody reads this draft decode, so nothing else would wait for it: the kernels of -sm tensor wait for each other
++            // across the cards, and those of two contexts must not hold the registers of one card between them
++            llama_synchronize(ctx_dft);
++        }
++
+         int i = 0;
+ 
+         while (n_drafting > 0) {
+-- 
+2.39.5
+

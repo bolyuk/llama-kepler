@@ -140,6 +140,7 @@ Closed items moved out of PLAN.md (open work stays there). Numbers and negatives
 
 ## Patch log (details in RESULTS.md)
 - 2026-12-23: slot save / restore tested across a restart: 98k tokens back in 4 s instead of ~7 minutes. No code needed.
+- 2026-12-24: **0107** expert kernels with x in registers and a shorter decode: 24.8 -> 24.0 ms per round, 70.9 -> 72.6 t/s. **0106** sync for draft decodes that nobody reads.
 - 2026-12-24: **0105** one launch per hyper-connection site (AllReduce + hc_post + norm + hc_down + hc_up + hc_pre), 2-token batches: 70.1 -> 70.8 t/s, identical texts.
   Negative the same night: hc chain split between the cards, MTP head A1 (RESULTS).
 - 2026-12-24: **0104** NaN survives the int16 wire. **0001-0104 deployed**: 98k prompt 276 s, then 64.4 t/s; 70.3 t/s on the 6 prompts.

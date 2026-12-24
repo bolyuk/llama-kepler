@@ -2214,8 +2214,8 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   varied requests, 12066 of 12206 MiB, at most 73 C. Live service after the start: 70.3 t/s, same texts.
 
 ### 0105: one launch per hyper-connection site in the 2-token round, +0.9 % (`ab149.sh`, `ab151.sh`, 2026-12-24)
-- A site was four launches: AllReduce + hc_post + rms_norm, hc_down (+ scale + silu), hc_up, hc_pre. `kepler_hc_site_q8r<2>` does all of it, one block per
-  SMX, the blocks wait for each other at two grid-wide points (`kg_grid_wait`, counters in `KG_AR_DT_CTR_INTS`). Only for 2-token batches. `KG_HC_SITE=0` = old.
+- A site was four launches: AllReduce + hc_post + rms_norm, hc_down (+ scale + silu), hc_up, hc_pre. `kepler_hc_site_q8r<2>` does all of it, two blocks
+  per SMX (512 threads, 64 registers, so the whole register file of the K40m), the blocks wait for each other at two grid-wide points (`kg_grid_wait`, counters in `KG_AR_DT_CTR_INTS`). Only for 2-token batches. `KG_HC_SITE=0` = old.
 - Microbenches (`bench/hc/`), us per site, cold = other weights in between:
 
 | | K40m | K40c |
@@ -2231,6 +2231,10 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Model: 6 prompts off / on / on / off 70.26 / **70.72 / 70.80** / 70.02 t/s, same texts. KLD on vs off 0.000000 (max 0.000055), same top 1 100 %. -6 MiB, 72 C at most.
 - Profile per round at 1k: K40m 22.16 -> 22.08 ms with 789 -> 666 launches, K40c 21.53 -> 20.62 ms (less waiting in the AllReduce).
   With `GGML_CUDA_DISABLE_GRAPHS=1` the K40c flushes its pending AllReduce before the fusion, so a profile shows the old four launches there.
+
+- Two contexts at once (review by another session): the site kernel of the target and a spinning kernel of the draft do not fit on the K40m together. No hang on
+  our cards because both fit on the K40c (128K registers), but with nothing left. 0106 waits for a draft decode that nobody reads. A pair of K40m-class cards
+  or a third spinning kernel would need more than that.
 
 ### Negative: hyper-connection chain split between the cards (`bench/hc/hcsplit.cu`, 2026-12-24)
 - Today both cards compute the same hc_down / hc_up. Half the rows per card plus a small exchange: 46.5-47 us against 43.6 of the production
@@ -2254,6 +2258,50 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
   A difference below the floor of the same text and path is not a difference between formats.
 - On our 6 x 2048 text the floor is at most 0.0056 (all production kernels and q8_0 K/V against the reference, above). So the Q4_K gate/up at 0.0185-0.0201 are real, but
   **0.0185 with the imatrix against 0.0196-0.0201 without is not an established gain.** Every KLD comparison of formats needs a replicate with flipped low bits next to it.
+
+### 0107: expert kernels with x in registers and a shorter decode, +2.4 % (`bench/px.cu`, `ab152.sh`, `ab153.sh`, 2026-12-24)
+- **The experts are bound by the number of instructions, nothing else** (`bench/moearith.cu`): with all weights in the texture cache the production kernels are only 5 % faster
+  (iq4_xs GLU, 2 tokens, K40m: DRAM 93.0, L2 90.0, texture cache 88.0 us; loads alone 53.1). Better prefetching cannot win anything there.
+- The SASS of the iq4_xs loop had 5.0 instructions per weight; 3.5 is the minimum for this decode. The rest was x (8 loads + 32 FADD per 4 rows), 64-bit addresses, and an
+  AND 0x7777 that `__byte_perm` adds to every selector that is not a constant. Raw `prmt.b32` does not need it.
+- New kernels (`kx_glu`, `kx_down`): the lanes hold all of x in registers and walk over the rows; q4_K / q5_K unpack the four 6-bit scales and mins of a lane at once.
+  us per launch, 2 tokens, cold instruction caches:
+
+| | K40m | K40c |
+|---|---|---|
+| iq4_xs gate + up (24 layers) | 98.4 -> **84.0** | 86.8 -> **81.7** |
+| q4_K gate + up | 79.3 -> **72.7** | 71.7 -> **68.1** |
+| q4_K down | 51.1 -> **42.8** | 45.3 -> **39.5** |
+| q5_K down | 63.1 -> **52.8** | 57.4 -> **48.8** |
+
+- One token: -10 to -17 % as well. down is bit-identical. The GLU sums in another order; its error against a double reference is the same as before
+  (iq4_xs 7.9e-5 relative, from the float bias; q4_K 2.6e-6). KLD on vs off 0.0039 on 6 x 2048 tokens, **at the noise floor** (below).
+- 6 prompts off / on / on / off: 70.85 / **72.67 / 72.48** / 70.91 t/s; the texts differ (rounding), so compare **ms per round: 24.8 -> 24.0 (-3.1 %)**. `KG_XREG=0` = old.
+- Tried on the way, 2 tokens, K40m (production 92.9 us, x in registers + raw prmt 77.2):
+
+| decode | us |
+|---|---|
+| texture lookup of a byte -> two weights | 105.6 |
+| the same table in shared memory | 128.5 |
+| weights through ld.cg instead of the texture path | 89.1 |
+| blocks that walk over all experts instead of one | 83.2 (4 rows) / 86.6 (2 rows) |
+| the same with the next weights prefetched | 95.9 |
+
+### Noise floor of our KLD text (`ab154.sh`, 2026-12-24)
+- 268 weights of the down experts of layer 0 changed by one code step, 6 x 2048 tokens, 2-token batches: **mean KLD 0.0043 +- 0.0002**, median 0.00044, maximum 0.42, same
+  top 1 97.9 %. A pure rounding change (0107 on / off) 0.0039, median 0.00037. So on this text and path a mean below ~0.005 says nothing.
+  The mean is 10x the median: the floor sits in few tokens, and the median separates better.
+- Q4_K gate/up in layers 0-23 (0.0185-0.0201) is ~4x above it and real.
+
+### 0106: wait for a draft decode that nobody reads (2026-12-24)
+- See the last point of 0105. One `llama_synchronize` in rounds without a draft; rounds with a draft are synced by the sampling anyway. No speed difference in `ab152.sh`.
+
+### K/V in pinned host RAM for contexts past 100k, step 1 (`bench/pinkv.cu`, 2026-12-24)
+- Idea of the second session: keep the K/V of the sparse attention in host RAM and read only the ~2051 selected cells (544 bytes per cell, layer and card).
+- Zero copy from the kernel, both cards at once: 201 us for one query, **393 us for two** (5.6 GB/s per card); 186 / 365 us with one card alone. Gathering into VRAM on the
+  way +1 %. From VRAM 13 / 20 us. It is pure PCIe bandwidth, block sizes make no difference.
+- ~+3.8 ms per round for 10 layers (+16 %), ~+2.7 ms with the union of the two lists (estimate). Not measured: next to the AllReduces of a running round.
+  A split (newest ~100k in VRAM, older in RAM) would cost less; it depends on how old the selected cells are. Not planned now (owner: speed first).
 
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.

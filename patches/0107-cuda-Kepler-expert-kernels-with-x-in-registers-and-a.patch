@@ -1,0 +1,218 @@
+From 5057a740c1a287e50537c541333e23479f870811 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 24 Dec 2026 01:50:22 +0000
+Subject: [PATCH] cuda : Kepler: expert kernels with x in registers and a
+ shorter decode
+
+The expert GEMVs of the tensor split (gate + up GLU with K = 2048, down with K = 256) are bound by the number of instructions, not by the
+loads. The lanes of a block now hold all of x and walk over the rows, iq4_xs uses raw prmt (__byte_perm adds an AND to every selector),
+q4_K / q5_K unpack the four scales and mins of a lane together. A round with one draft 24.8 -> 24.0 ms. KG_XREG=0 = old kernels.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 175 ++++++++++++++++++++++++++++++
+ 1 file changed, 175 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 05345691b..f4e247fe1 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -1403,6 +1403,175 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_iq4_xs(const k
+     }
+ }
+ 
++// MoE experts of Qwen4 on two cards (gate + up GLU with K = 2048, down with K = 256): these GEMVs are bound by the number of instructions,
++// not by the loads (weights in the texture cache are only 5 % faster), so
++// - the lanes of a block (GLU) or of an 8-lane group (down) hold all of x in registers and walk over the rows: x is loaded and summed once
++// - iq4_xs: raw prmt, __byte_perm adds an AND 0x7777 to every selector that is not a constant
++// - q4_K / q5_K: the four 6-bit scales and mins of a lane are unpacked together, with masks and selectors that depend on the lane only
++// Settings measured with cold instruction caches (bench/px.cu), us per launch with 2 tokens, K40m / K40c: iq4_xs GLU 98 -> 84 / 86 -> 82, q4_K GLU
++// 79 -> 73 / 72 -> 68, q4_K down 51 -> 43 / 45 -> 39, q5_K down 63 -> 53 / 57 -> 49. KG_XREG=0 = the kernels above
++static __device__ __forceinline__ uint32_t kx_prmt(uint32_t a, uint32_t b, uint32_t s) { uint32_t r; asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(s)); return r; }
++
++static __device__ __forceinline__ void kx_iq4nl(const uint32_t q, uint32_t & t0, uint32_t & t1) {
++    const uint32_t k = q & 0x77777777u, sel = ((q >> 1) & 0x44444444u) + 0x32103210u, kh = k >> 16;
++    t0 = kx_prmt(kx_prmt(KG_IQ4NL_B0, KG_IQ4NL_B1, k),  kx_prmt(KG_IQ4NL_B2, KG_IQ4NL_B3, k),  sel);
++    t1 = kx_prmt(kx_prmt(KG_IQ4NL_B0, KG_IQ4NL_B1, kh), kx_prmt(KG_IQ4NL_B2, KG_IQ4NL_B3, kh), sel >> 16);
++}
++
++// F: 0 iq4_xs, 1 q4_K, 2 q5_K. One lane decodes the 32 weights of segment s (0..7) of a 256-weight block
++template <int F> struct kx_fmt { static constexpr int BB = F == 0 ? 136 : F == 1 ? 144 : 176; };
++
++template <int F> struct kx_lane { // what depends on the lane only
++    int s; uint32_t selH, sh, mH, mC;
++    __device__ __forceinline__ kx_lane(int s_) : s(s_) {
++        if (F) {
++            const int j = s >> 1, b = (j & 1)*2;
++            selH = (0x5410u + b*0x1111u); sh = j >= 2 ? 2 : 0; mH = j >= 2 ? 0x30303030u : 0x3F3F3F3Fu; mC = j >= 2 ? 0x0F0F0F0Fu : 0u;
++        }
++    }
++};
++template <int F> struct kx_row { uint4 q, h; uint4 q5; uint2 a, b, c; };
++
++template <int F> static __device__ __forceinline__ void kx_load(kx_row<F> & w, const char * p, const kx_lane<F> & l) {
++    if (F == 0) {
++        const uint2 * c = (const uint2 *) (p + 16*l.s);
++        w.a = __ldcg((const uint2 *) p); w.b = __ldg(c + 1); w.c = __ldg(c + 2);
++    } else {
++        w.q = __ldg((const uint4 *) (p + (F == 2 ? 48 : 16)) + l.s);
++        if (F == 2) w.q5 = __ldg((const uint4 *) (p + 16) + (l.s & 1));
++        w.h = __ldcg((const uint4 *) p);
++    }
++}
++struct kx_x { float4 v[8]; float s0, s1; };
++template <int F> static __device__ __forceinline__ void kx_loadx(kx_x & x, const float * xb, const int s) { // xb = x of the block
++    const float4 * p = (const float4 *) (xb + (F ? 64*(s >> 1) + 16*(s & 1) : 32*s));
++    float a[2] = {0.0f, 0.0f};
++#pragma unroll
++    for (int i = 0; i < 8; ++i) x.v[i] = __ldg(p + (F && i >= 4 ? i + 4 : i));
++#pragma unroll
++    for (int i = 0; i < 8; ++i) a[F ? i >> 2 : 0] += (x.v[i].x + x.v[i].y) + (x.v[i].z + x.v[i].w); // order as in the kernels above
++    x.s0 = F ? a[0] : 32896.0f*a[0]; x.s1 = a[1];
++}
++template <int F> static __device__ __forceinline__ float kx_dot(const kx_row<F> & w, const kx_x & x, const kx_lane<F> & l) {
++    if (F == 0) {
++        const uint32_t qq[4] = {w.b.x, w.b.y, w.c.x, w.c.y};
++        float sum = 0.0f;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            uint32_t t0, t1; kx_iq4nl(qq[i], t0, t1); const float4 p = x.v[i], q = x.v[4 + i];
++            sum = fmaf(KG_B2F16(t0, 0), p.x, sum); sum = fmaf(KG_B2F16(t0, 1), q.x, sum);
++            sum = fmaf(KG_B2F16(t0, 2), p.y, sum); sum = fmaf(KG_B2F16(t0, 3), q.y, sum);
++            sum = fmaf(KG_B2F16(t1, 0), p.z, sum); sum = fmaf(KG_B2F16(t1, 1), q.z, sum);
++            sum = fmaf(KG_B2F16(t1, 2), p.w, sum); sum = fmaf(KG_B2F16(t1, 3), q.w, sum);
++        }
++        const int ls = ((w.a.y >> (4*l.s)) & 0xF) | (((w.a.x >> (16 + 2*l.s)) & 3) << 4);
++        const float d = __half2float(__ushort_as_half((unsigned short) (w.a.x & 0xFFFF)));
++        return (d * (float) (ls - 32)) * fmaf(65536.0f, sum, -x.s0);
++    }
++    const uint32_t qq[4] = {w.q.x, w.q.y, w.q.z, w.q.w}, hh[4] = {w.q5.x, w.q5.y, w.q5.z, w.q5.w};
++    float al = 0.0f, ah = 0.0f; const int j2 = l.s & 6;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        uint32_t tl = qq[i] & 0x0F0F0F0Fu, th = (qq[i] >> 4) & 0x0F0F0F0Fu;
++        if (F == 2) { const uint32_t h = hh[i] >> j2; tl |= (h << 4) & 0x10101010u; th |= (h << 3) & 0x10101010u; }
++        const float4 a = x.v[i], c = x.v[4 + i];
++        al = fmaf(KG_NIB2F(tl, 0), a.x, al); al = fmaf(KG_NIB2F(tl, 1), a.y, al); al = fmaf(KG_NIB2F(tl, 2), a.z, al); al = fmaf(KG_NIB2F(tl, 3), a.w, al);
++        ah = fmaf(KG_NIB2F(th, 0), c.x, ah); ah = fmaf(KG_NIB2F(th, 1), c.y, ah); ah = fmaf(KG_NIB2F(th, 2), c.z, ah); ah = fmaf(KG_NIB2F(th, 3), c.w, ah);
++    }
++    // the 6-bit scales and mins of sub-blocks 2j, 2j+1 as bytes (scl, sch, ml, mh)
++    const uint32_t H = kx_prmt(w.h.y, w.h.z, l.selH), C = kx_prmt(w.h.w, w.h.w >> 4, l.selH);
++    const uint32_t U = ((H >> l.sh) & l.mH) | (C & l.mC);
++    const float scl = (float) (U & 0xFF), sch = (float) ((U >> 8) & 0xFF), ml = (float) ((U >> 16) & 0xFF), mh = (float) (U >> 24);
++    const float d = __half2float(__ushort_as_half((unsigned short) (w.h.x & 0xFFFF))), dm = __half2float(__ushort_as_half((unsigned short) (w.h.x >> 16)));
++    return fmaf(d*256.0f, fmaf(scl, al - 0.5f*x.s0, sch*(ah - 0.5f*x.s1)), -dm*fmaf(ml, x.s0, mh*x.s1));
++}
++// acc[0..R-1] -> sums over the L lanes of a group; lane i*(L/R) ends with sum i in acc[0] (R <= L, powers of 2)
++template <int R, int L> static __device__ __forceinline__ void kx_reduce(float * acc, const int lane) {
++    int len = R;
++#pragma unroll
++    for (int o = L/2; o >= 1; o >>= 1) {
++        if (len > 1) {
++            const bool up = lane & o; const int h = len >> 1;
++#pragma unroll
++            for (int i = 0; i < R/2; ++i) if (i < h) {
++                const float snd = up ? acc[i] : acc[i + h], keep = up ? acc[i + h] : acc[i];
++                acc[i] = keep + __shfl_xor_sync(0xffffffff, snd, o, 32);
++            }
++            len = h;
++        } else acc[0] += __shfl_xor_sync(0xffffffff, acc[0], o, 32);
++    }
++}
++
++// gate + up: 64 lanes hold all of x (K = 2048) and walk over RP rows of both matrices at a time
++template <int F, int RP, int MINB>
++static __global__ void __launch_bounds__(64, MINB) kx_glu(const kg_args a) {
++    constexpr int R = 2*RP;
++    __shared__ float red[2][2][R];
++    const int tid = threadIdx.x, lane = tid & 31, ib = tid >> 3;
++    const char * W, * W2; const float * xb; float * y;
++    if (!kg_channel(a, W, xb, y, &W2)) { // skipped expert: its rows are zero
++        for (int i = blockIdx.x*64 + tid; i < a.nrows; i += gridDim.x*64) y[i] = 0.0f;
++        return;
++    }
++    const kx_lane<F> l(tid & 7); kx_x x; kx_loadx<F>(x, xb + ib*256, l.s);
++    W += ib*kx_fmt<F>::BB; W2 += ib*kx_fmt<F>::BB;
++    int buf = 0;
++    for (int row0 = blockIdx.x*RP; row0 < a.nrows; row0 += gridDim.x*RP) {
++        kx_row<F> w[R]; float acc[R];
++#pragma unroll
++        for (int r = 0; r < R; ++r) kx_load<F>(w[r], (r >= RP ? W2 : W) + (uint32_t) min(row0 + r % RP, a.nrows - 1)*(uint32_t) a.row_stride, l);
++#pragma unroll
++        for (int r = 0; r < R; ++r) acc[r] = kx_dot<F>(w[r], x, l);
++        kx_reduce<R, 32>(acc, lane);
++        if (lane % (32/R) == 0) red[buf][tid >> 5][lane/(32/R)] = acc[0];
++        __syncthreads();
++        if (tid < RP && row0 + tid < a.nrows)
++            y[row0 + tid] = kg_swiglu(red[buf][0][RP + tid] + red[buf][1][RP + tid], red[buf][0][tid] + red[buf][1][tid]);
++        buf ^= 1;
++    }
++}
++// down, K = 256: 8 lanes hold all of x, every warp walks over 4 groups of R rows at a time
++template <int F, int R, int NW, int MINB>
++static __global__ void __launch_bounds__(NW*32, MINB) kx_down(const kg_args a) {
++    const int lane = threadIdx.x & 31, grp = lane >> 3;
++    const char * W; const float * xb; float * y;
++    if (!kg_channel(a, W, xb, y)) {
++        for (int i = blockIdx.x*NW*32 + threadIdx.x; i < a.nrows; i += gridDim.x*NW*32) y[i] = 0.0f;
++        return;
++    }
++    const kx_lane<F> l(lane & 7); kx_x x; kx_loadx<F>(x, xb, l.s);
++    for (int row0 = (blockIdx.x*NW + threadIdx.x/32)*4*R; row0 < a.nrows; row0 += gridDim.x*NW*4*R) {
++        const int g0 = row0 + grp*R; kx_row<F> w[R]; float acc[R];
++#pragma unroll
++        for (int r = 0; r < R; ++r) kx_load<F>(w[r], W + (uint32_t) min(g0 + r, a.nrows - 1)*(uint32_t) a.row_stride, l);
++#pragma unroll
++        for (int r = 0; r < R; ++r) acc[r] = kx_dot<F>(w[r], x, l);
++        kx_reduce<R, 8>(acc, lane & 7);
++        if ((lane & 7) % (8/R) == 0) { const int i = g0 + (lane & 7)/(8/R); if (i < a.nrows) y[i] = acc[0]; }
++    }
++}
++
++static bool kg_launch_xreg(const kg_args & a, const ggml_type type, const bool glu, const int channels, cudaStream_t stream) {
++    static const bool en = !getenv("KG_XREG") || atoi(getenv("KG_XREG")) != 0;
++    if (!en || a.ids == nullptr || a.nb != (glu ? 8 : 1)) {
++        return false;
++    }
++    if (glu) {
++        const dim3 grid(min(64, a.nrows), channels);
++        switch (type) {
++            case GGML_TYPE_IQ4_XS: kx_glu<0, 1, 12><<<grid, 64, 0, stream>>>(a); return true;
++            case GGML_TYPE_Q4_K:   kx_glu<1, 2, 12><<<grid, 64, 0, stream>>>(a); return true;
++            default: return false;
++        }
++    }
++    const dim3 grid(min(16, (a.nrows + 31)/32), channels);
++    switch (type) {
++        case GGML_TYPE_Q4_K: kx_down<1, 2, 4, 4><<<grid, 128, 0, stream>>>(a); return true;
++        case GGML_TYPE_Q5_K: kx_down<2, 2, 4, 6><<<grid, 128, 0, stream>>>(a); return true;
++        default: return false;
++    }
++}
++
+ // rows with fewer q4_K/q5_K blocks than this use the narrow (G = 1) kernel; KG_NARROW_NB overrides (tuning)
+ static int kg_narrow_nb() {
+     static const int v = getenv("KG_NARROW_NB") ? atoi(getenv("KG_NARROW_NB")) : 8;
+@@ -4985,6 +5154,9 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         }
+         return;
+     }
++    if (dst->op == GGML_OP_MUL_MAT_ID && kg_launch_xreg(a, src0->type, false, channels, ctx.stream())) {
++        return;
++    }
+     cudaStream_t stream = ctx.stream();
+     switch (src0->type) {
+         case GGML_TYPE_Q4_K: {
+@@ -5340,6 +5512,9 @@ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tenso
+         kg_launch_xr<false, true>(a, channels, ctx.stream());
+         return;
+     }
++    if (up->op == GGML_OP_MUL_MAT_ID && kg_launch_xreg(a, src0->type, true, channels, ctx.stream())) {
++        return;
++    }
+     cudaStream_t stream = ctx.stream();
+     switch (src0->type) {
+         case GGML_TYPE_IQ4_XS: { // 2 up + 2 gate rows per warp: the register footprint of the R = 4 kernel
+-- 
+2.39.5
+

@@ -1,4 +1,4 @@
-# llama-kepler in one page (state 2026-12-24, patches 0001-0105; production runs 0104)
+# llama-kepler in one page (state 2026-12-24, patches 0001-0107; production runs 0104)
 
 Compact context for reviewers with a small context window. Full numbers: RESULTS.md, open items: PLAN.md.
 
@@ -31,7 +31,7 @@ A round with one draft takes ~24 ms (2-token verify + draft). Only alternating A
 - Own Kepler GEMVs (q4_K/q5_K/iq4_xs/q6_K) + q8_0 repacked per row (q8r, 0029): 29 -> 35 t/s.
 - Tensor split with the in-kernel AllReduce (0034), meta-backend fusions (0035), CPU sampling prefilter (0036), MTP catch-up merge (0037).
 - Fusions: hc_post+norm (0040), sketch lm_head for the draft (0041), GDN tail (0042), MoE tail (0045), deferred AllReduce fused with
-  hc_post+norm, token in device memory so graphs replay (0046), sibling GEMVs (0070), the whole hyper-connection site in one launch (0105), launch settings measured with cold instruction caches (0081, 0089).
+  hc_post+norm, token in device memory so graphs replay (0046), sibling GEMVs (0070), the whole hyper-connection site in one launch (0105), expert kernels with x in registers and fewer instructions (0107), launch settings measured with cold instruction caches (0081, 0089).
 - Suffix-automaton drafts next to the MTP head (0068), gathers (0077), compact indexer cache (0082) and small K/V for 100k (0083-0088).
 - Prefill: grouped expert GEMM (0014, 0044, 0090), int16 AllReduce wire (0092, +5.4 %), sparse attention (0093, +4.7 %) and indexer (0094, +1.9 %)
   with register tiles instead of shared memory, SGEMMs with the weight transposed (0099, +6.0 %).
@@ -43,7 +43,7 @@ A round with one draft takes ~24 ms (2-token verify + draft). Only alternating A
 - Hot experts through cuBLAS, hyper-connection chain split between the cards, uneven split between the cards.
 - AllReduce: P2P writes (impossible), CPU relay (17.8 vs 16.3 us), GDRCopy, wider vectors / more blocks (no change).
   Copy engines only help large (prefill) tensors; decode ARs are 8 KB and latency-bound.
-- MoE GEMV rewrites in CUDA C (precomputed sums, double-buffered loads, x in registers): +-3 %, K40m spills at 64 regs.
+- MoE GEMV: double-buffered loads, prefetching, texture or shared-memory tables, persistent blocks over all experts (0107 is what worked).
 - SASS control-word patching (KeplerAs + own ELF patcher): +22-27 % on synthetic int/FFMA mixes, 0 end-to-end.
 - ptxas 10.2 (-1.2 %), sm_35+37 fat build, MoE on two streams, router+top-k fusion, uneven lm_head split, ngram-mod
   and DFlash2 drafters (acceptance too low on the abliterated target; 3-4 token verify costs 1.5-2x a 2-token pass).
