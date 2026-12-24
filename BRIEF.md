@@ -19,19 +19,19 @@ Compact context for reviewers with a small context window. Full numbers: RESULTS
 ## Numbers
 | t/s | start (2026-12-15) | now |
 |---|---|---|
-| server, MTP, short context | 28 (without MTP) | ~70 |
-| server, MTP, after a 24k prompt | - | ~65 |
-| server, MTP, after a 98k prompt | - | ~65 (0102) |
+| server, MTP, short context | 28 (without MTP) | ~74.4 (0109) |
+| server, MTP, after a 24k prompt | - | ~65 (before 0105, not measured since) |
+| server, MTP, after a 98k prompt | - | ~69 (0109) |
 | prefill, pp4096 at depth 0 / 32k, `-ub 1024` | 143 (pp512) | ~398 (0103); 357 at 41-45k |
 | context | 32k | 102400 (12.06 of 12.2 GB per card) |
 
-A round with one draft takes ~24 ms (2-token verify + draft). Only alternating A/Bs compare.
+A round with one draft takes ~23.5 ms (2-token verify + draft, 1.75 tokens on average). Only alternating A/Bs compare.
 
 ## What made the difference (patch -> effect)
 - Own Kepler GEMVs (q4_K/q5_K/iq4_xs/q6_K) + q8_0 repacked per row (q8r, 0029): 29 -> 35 t/s.
 - Tensor split with the in-kernel AllReduce (0034), meta-backend fusions (0035), CPU sampling prefilter (0036), MTP catch-up merge (0037).
 - Fusions: hc_post+norm (0040), sketch lm_head for the draft (0041), GDN tail (0042), MoE tail (0045), deferred AllReduce fused with
-  hc_post+norm, token in device memory so graphs replay (0046), sibling GEMVs (0070), the whole hyper-connection site in one launch (0105), expert kernels with x in registers and fewer instructions (0107), launch settings measured with cold instruction caches (0081, 0089).
+  hc_post+norm, token in device memory so graphs replay (0046), sibling GEMVs (0070), the whole hyper-connection site in one launch (0105), expert kernels with x in registers and fewer instructions (0107), addresses kept in registers and less waiting inside the site kernel (0108, 0109), launch settings measured with cold instruction caches (0081, 0089).
 - Suffix-automaton drafts next to the MTP head (0068), gathers (0077), compact indexer cache (0082) and small K/V for 100k (0083-0088).
 - Prefill: grouped expert GEMM (0014, 0044, 0090), int16 AllReduce wire (0092, +5.4 %), sparse attention (0093, +4.7 %) and indexer (0094, +1.9 %)
   with register tiles instead of shared memory, SGEMMs with the weight transposed (0099, +6.0 %).
@@ -49,7 +49,7 @@ A round with one draft takes ~24 ms (2-token verify + draft). Only alternating A
   and DFlash2 drafters (acceptance too low on the abliterated target; 3-4 token verify costs 1.5-2x a 2-token pass).
 - 0047 (MoE tail as the shexp down epilogue): tg +1.1 % but MTP -0.6..-1.3 %, opt-in only.
 
-## Open (PLAN.md)
+## Open (PLAN.md, "What is open")
 1. Draft head tuned on our own target: two drafts pay for code only so far (v3 and A1 heads; the second needs p(both) > ~0.67), first-token acceptance is the limit for prose.
 2. Prefill: the cuBLAS SGEMMs of the dense weights are a third of the time (RESULTS); hc_post + norm in one kernel (less to win since 0101).
 3. A round costs 0.5-1.5 ms more after a change of the draft length (RESULTS, 0098).

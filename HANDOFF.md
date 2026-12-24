@@ -1,4 +1,4 @@
-# Handoff (2026-12-23)
+# Handoff (2026-12-24)
 
 Read in this order: this file -> TOTEST.md (pending checks, nothing there is verified yet) -> PLAN.md (open work) ->
 DONE.md / RESULTS.md (closed items, all numbers and negatives). Owner rule: work through the queue without asking
@@ -30,7 +30,10 @@ between items; push after each finished item; everything (negatives too) goes in
   what survives SIGTERM for 10 s, takes every process that uses a card, and restarts llama-server.service when `/slots` gives no answer for 180 s with a
   busy card or 900 s otherwise. It does not watch servers on other ports. Source `tools/gpu-watchdog.sh`, old one `/usr/local/sbin/gpu-watchdog.sh.bak-20261223`.
 
-## Baseline (0070 on the Xeon, 2026-12-21, `bench/hwab.sh`, log `/opt/llm/tmp/hwab.log`)
+## Current numbers (0109, 2026-12-24)
+Server MTP 74.4 t/s, 23.5 ms per round (`bench/head_test.py`, 6 prompts); after a 98k prompt 68.9 t/s, that prompt 276 s; at most 12063 of 12206 MiB, 73 C.
+
+## Old baseline (0070 on the Xeon, 2026-12-21, `bench/hwab.sh`, log `/opt/llm/tmp/hwab.log`)
 server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55, p2 67.22), tg128 53.57, pp512 256.
 
 ## State (2026-12-22, after 0081)
@@ -43,11 +46,9 @@ server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55,
   (~80 MiB left). v3 with 2 drafts is still 2.4-3.4 % behind on it: closed.
 
 ## Next, in order
-0. **PLAN item 0: longer context** (owner, 2026-12-23): 100k reached with 0083-0088, flags `-c 102400 -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0`.
-1. More kernels with cold instruction caches (RESULTS, 0081): GDN done (0089), AllReduce + hc_post closed. Open: hc_post split,
-   ssm_conv_state, settings for 1 and 4 tokens. Benchmark with `bench/cold.cuh`. v3 with 2 drafts is ahead on code without thinking only (RESULTS, 0098).
-2. TOTEST "v6 claims" and "From the code review": the named checks. Colab: MTP pilot running; next task for it `research/colab-requant-task.md`.
-3. Then PLAN.md queue.
+1. PLAN.md, table "What is open": the prompt kernel for hc_post + norm first, then the shared cell list with a KLD run. Items marked "Owner" wait for the owner's word.
+2. The report for `research/2026-12-24-prompt.md` when it arrives: check every claim against the code and RESULTS first, then TOTEST.md.
+3. Compare KLD with the noise floor of the text (RESULTS, "Noise floor"): below ~0.005 a mean says nothing on our text; use the median too.
 
 ## Conventions that bit before
 - Build: `PATH=/opt/llm/cuda-11.8/bin:$PATH cmake --build build-rig --target llama-bench llama-server llama-cli

@@ -4,7 +4,24 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-23, patches up to 0109)
+## Status (2026-12-24, patches up to 0109, in production)
+- **0105-0109: server MTP 74.4 t/s**, 23.5 ms per round (6 prompts), 68.9 t/s after a 98k prompt, prompts 355 t/s at 98k. The rig is off since 2026-12-24 05:00 CET.
+
+### What is open (2026-12-24; this list goes before the older item texts below)
+| item | state |
+|---|---|
+| hc_post + norm in one kernel for prompts (TOTEST Q9-3) | not started; estimate -40..-60 ms per 1024 tokens (~2 %), no quality risk. **First** |
+| one cell list for both verify tokens (item 25, TOTEST Q9-1) | not started; changes the result, needs a KLD run |
+| GDN state in FP16 with stochastic rounding (item 25) | not started; estimate -0.25 ms per token, quality risk |
+| LaRoSA (item 25) | not started, low priority |
+| acceptance calibrator for temperature 0.6-0.8 (item 23) | not started, no effect on greedy speed |
+| more layer glue in fewer launches (stage 4) | partly done (0105, 0109); ~640 launches per round left, gain unclear |
+| MTP head (item 26) | A1 brought nothing; needs a new idea for the training. Owner |
+| Q4_K down experts in layers 32-39 | -268 MB over both cards (~+20k context, calculated), KLD +0.0016 (`research/2026-12-24-sensitivity-map.md`). Owner |
+| gate/up IQ4_XS -> Q4_K | ~-2 % ms per round, +237 MiB per card. Owner |
+| VBIOS clocks / voltage | owner only |
+
+### Older status lines
 - **0083-0088: 100k context** with K/V q8_0 (`-c 102400`), long prompts 200-208 t/s, decode 69.0-69.5 t/s (f16: 70.1), 55.4 t/s at 98k depth.
 - **0081: server MTP 70.3 t/s**, 25.0 ms per round (6 prompts), 71.0 with Q4_K experts (24 prompts).
 - 0073: server MTP 66.2 t/s (6 prompts, `bench/head_test.py`; 64.9 before).
@@ -26,7 +43,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
 - Read ceiling 260 GB/s per card (`bench/bw.cu`, ECC off) -> **~6.6 ms/token, ~150 t/s: physical bound**, unreachable.
 - Kepler bound for 4-bit weights is the integer unpack, not DRAM: below ~6 bits time scales with the number of
   weights, not bytes. q8r runs at 190-215 GB/s, q4_K/iq4_xs MoE GEMV at 100-130 GB/s (~65 % of what the op mix allows).
-- Realistic floor with the current structure: ~18 ms/token -> ~55 t/s plain, ~60-63 with MTP n-max 1. (Estimate of 2026-12-18; passed since: ~70 t/s with MTP.)
+- Realistic floor with the current structure: ~18 ms/token -> ~55 t/s plain, ~60-63 with MTP n-max 1. (Estimate of 2026-12-18; passed since: 74.4 t/s with MTP.)
   Past that only with the "approach change" stages below (~13-14 ms -> ~70 plain / ~80 MTP).
 
 ## Queue (open, in order)
