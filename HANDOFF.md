@@ -13,7 +13,7 @@ between items; push after each finished item; everything (negatives too) goes in
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
   /health): frozen binaries in `/opt/llm/serve/bin` (`/opt/llm/serve/VERSION`), env adds `KG_Q8R_EXACT=0`, port 8080,
   alias `qwen4-35b-a3b`, `-c 102400 -np 1` (drop-in, below), MTP n-max 1. Holds ~11.6-12.1 GB VRAM per card -> **`sudo systemctl stop
-  llama-server` before any benchmark**, start it again afterwards. Started 2026-12-22 23:30 for the owner to test. Frozen binaries = 0104 since 2026-12-24, running; it was stopped during the work on 2026-12-23 (owner: not needed while we work). Update = stop, copy
+  llama-server` before any benchmark**, start it again afterwards. Started 2026-12-22 23:30 for the owner to test. Frozen binaries = 0109 since 2026-12-24, running; it was stopped during the work on 2026-12-23 (owner: not needed while we work). Update = stop, copy
   `llama-server` + `lib*.so*` from build-rig/bin into /opt/llm/serve/bin, start.
 - **Image input** since 2026-12-22 (owner asked): drop-in `/etc/systemd/system/llama-server.service.d/mmproj.conf` repeats the whole
   launch line (change both) + `--mmproj /opt/llm/models/qwen4/mmproj/mmproj-F16.gguf --no-mmproj-offload --image-max-tokens 1024`.
@@ -21,8 +21,8 @@ between items; push after each finished item; everything (negatives too) goes in
   MTP keep their speed (72.7 / 75.9 t/s). build-rig has AVX + F16C on since 2026-12-23, so a
   plain copy of its libraries is fine.
 - **Context 102400 since 2026-12-23 05:50** (same drop-in) with `-ub 1024 --spec-draft-n-ubatch 128 -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0`, frozen binaries
-  0104 (backups: `bin.bak-20261224-0091`, `bin.bak-20261223-0088` with `/opt/llm/serve/mmproj.conf.bak-100k-ub512`, `bin.bak-20261223-0081` with `mmproj.conf.bak-40k`).
-  98k-token prompt 276 s (355 t/s), then 64 t/s (0104, deployed 2026-12-24, old binaries in `/opt/llm/serve/bin.bak-20261224-0091`); 12064 of 12206 MiB at most, do not raise `-c`. F16 instead of q8_0 K/V fits up to about 60k (not measured since 0088).
+  0109 (backups: `bin.bak-20261224-0104`, `bin.bak-20261224-0091`, `bin.bak-20261223-0088` with `/opt/llm/serve/mmproj.conf.bak-100k-ub512`, `bin.bak-20261223-0081` with `mmproj.conf.bak-40k`).
+  98k-token prompt 276 s (355 t/s), then 69 t/s (0109, deployed 2026-12-24, old binaries in `/opt/llm/serve/bin.bak-20261224-0104`); 12063 of 12206 MiB at most, do not raise `-c`. F16 instead of q8_0 K/V fits up to about 60k (not measured since 0088).
 - **Back to 40k:** stop, `bin` <- the backup, drop-in <- the backup, daemon-reload, start (the old binaries also run without the q8_0 flags only).
 - gpu-watchdog (82 C kill, 90 C / nvidia-smi failure power-off) and gpu-fan run as units. Since 2026-12-23 (owner's OK) the watchdog also sends SIGKILL to
   what survives SIGTERM for 10 s, takes every process that uses a card, and restarts llama-server.service when `/slots` gives no answer for 180 s with a

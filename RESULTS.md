@@ -2346,6 +2346,10 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Polling loops in CUDA C: both nvcc and ptxas drop a loop around `ld.global.cv` (the load counts as constant inside the loop). It has to be `ld.volatile.global`.
   The first runs looked 2 us faster only because nobody waited.
 
+### Deployed: 0001-0109 (`ab158.sh`, 2026-12-24)
+- Same test as for 0104: 98k prompt 276 s (355 t/s, unchanged), then 64.4 -> **68.9 t/s**, needle found, text md5 `eaff77f4` (0107 rounds differently); 6 prompts
+  70.1 -> **74.5 t/s**, 40 of 40 varied requests, last one 68.8 t/s, 12063 of 12206 MiB, at most 73 C. Live service after the start: 74.4 t/s, same texts.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
