@@ -35,7 +35,7 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 | A19 | guards for the SAM drafter: ring of rejected suffixes, cooldown, larger minimum at long context, gate against a confident MTP head (TOTEST) | **done, 0117**: the guards give +2.5 % on JSON and nothing elsewhere; more rows put off by the head: **+7..8 % on edits and copies** |
 | A20 | rebuilt graphs at every step of n_kv | **done, 0113: 74.7 -> 77.3 t/s**. Left: ~60 ms per rebuild (build, one direct run, capture), once per 1024 tokens, and once per width at the start of a request |
 | A21 | `kepler_gemv_q8r_t2_multi` (0108) keeps a `for (bool more = true; more;)` loop, the form that nvcc 11.8 compiled wrongly in 0109 | low; the current build is bit-identical, a counted loop would not depend on the next build |
-| A22 | suffix drafts of up to 7 tokens while the cursor stays locked on (copies): ~6.5 ms per further token, so ~7.4 instead of 8.3 ms per token | est. +10 % on copies only; needs `n_rs_seq` 7 (memory for the GDN replay) and verify batches of 8 tokens in the narrow kernels |
+| A22 | suffix drafts of up to 7 tokens while the cursor stays locked on (copies): ~6.5 ms per further token, so ~7.4 instead of 8.3 ms per token | **closed, negative**: 114.7 -> 88-93 t/s, the narrow kernels end at 4 tokens (ab192) |
 | - | more layer glue in fewer launches (stage 4) | partly done (0105, 0109); A8 is in 0115 |
 | - | hc_post + norm in one kernel for prompts (Q9-3) | **done, neutral** (ab159): 398.0 vs 399.1 t/s, dropped |
 

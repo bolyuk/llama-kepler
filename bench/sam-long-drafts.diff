@@ -1,0 +1,65 @@
+diff --git a/common/common.cpp b/common/common.cpp
+index f06278a8b..3073b06d8 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1758,7 +1758,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+                 [](common_speculative_type t) { return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP; });
+         const char * e = getenv("KG_MTP_SAM");
+         if (has_mtp && (!e || atoi(e) != 0)) {
+-            cparams.n_rs_seq = 3;
++            cparams.n_rs_seq = getenv("KG_SAM_MAX") ? atoi(getenv("KG_SAM_MAX")) : 3;
+         }
+     }
+     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 31d77bedb..01f217eec 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1965,6 +1965,7 @@ public:
+ //   p < 8: skip SAM -> normal 1-step MTP (<0.03 ms CPU overhead on fresh text, zero false triggers)
+ //   p in {12,13}: skip MTP -> SAM n=1 (hot NC=2 graph); p in {14,15}: SAM n=2; p >= 16 or lock-on: SAM n=3 (<= 3 for 0058 graph cache)
+ //   (12 = KG_MTP_SAM_MIN)
++static int32_t kg_sam_max() { static const int32_t n = getenv("KG_SAM_MAX") ? atoi(getenv("KG_SAM_MAX")) : 3; return n; }
+ struct kg_sam_drafter {
+     static constexpr int32_t MAX_WIN = 131072;
+     struct node {
+@@ -2157,7 +2158,9 @@ struct kg_sam_drafter {
+ 
+         static const int32_t p_min_sam = getenv("KG_MTP_SAM_MIN") ? atoi(getenv("KG_MTP_SAM_MIN")) : 12;
+         int32_t n_want = 0;
+-        if (lock_on || p >= p_min_sam + 4) {
++        if (lock_on && last_n_sam >= 3) {
++            n_want = std::max(3, max_sam);
++        } else if (lock_on || p >= p_min_sam + 4) {
+             n_want = 3;
+         } else if (p >= p_min_sam + 2) {
+             n_want = 2;
+@@ -2439,7 +2442,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             defer_max = std::max(4, atoi(getenv("KG_MTP_DEFER")));
+         }
+         if (sam_on) {
+-            this->n_max = std::max<int32_t>(this->params.n_max, 3);
++            this->n_max = std::max<int32_t>(this->params.n_max, kg_sam_max());
+         }
+         {
+             const char * e = getenv("KG_MTP_WINDOW");
+@@ -2776,8 +2779,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+ 
+             // Zero-GPU-cost SAM hybrid: skip 3.45 ms MTP head on suffix matches >= 6 (strictly <= 3 tokens for 0058 graph cache)
+-            if (sam_on && !dp.result_q && dp.prompt != nullptr && (!defer_on[seq_id] || defer_n[seq_id] + 4 <= defer_max)) {
+-                int32_t max_sam = dp.n_max > 0 ? std::min<int32_t>(3, dp.n_max) : 3;
++            if (sam_on && !dp.result_q && dp.prompt != nullptr && (!defer_on[seq_id] || defer_n[seq_id] + kg_sam_max() + 1 <= defer_max)) {
++                int32_t max_sam = dp.n_max > 0 ? std::min<int32_t>(kg_sam_max(), dp.n_max) : kg_sam_max();
+                 const int32_t rs_cap = (int32_t) llama_n_rs_seq(params.ctx_tgt);
+                 if (rs_cap > 0) {
+                     max_sam = std::min(max_sam, rs_cap);
+@@ -3631,7 +3634,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                 if (spec->draft.n_max > 0 && kg_sam_enabled()) {
+-                    n_max = std::max<int32_t>(n_max, 3);
++                    n_max = std::max<int32_t>(n_max, kg_sam_max());
+                 }
+                 break;
+             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:

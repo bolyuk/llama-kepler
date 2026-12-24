@@ -2536,6 +2536,13 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - `cublasGemmEx` refuses all 25 algorithms on both cards with status 8 (architecture mismatch), so there is no choice besides the plain SGEMM. The K40c stays 19 % slower at 2048 x 2048 (3.02 against 2.53 ms); it is faster at most other shapes and waits for the K40m anyway.
 - Exchange buffer from `cudaHostAllocWriteCombined`: the same times for 0-16 KB, in a loop (5.54 / 5.54 us at 4 KB, 7.41 / 7.44 at 8 KB) and with a launch per exchange (9.6 / 9.5, 11.2 / 11.1 us; noise 0.3 us).
 
+### Closed: suffix drafts of 5 or 7 tokens on long copies (A22: `bench/sam-long-drafts.diff`, ab192, 2026-12-24)
+- Idea: while the cursor of the suffix automaton stays locked on, verify 6 or 8 tokens at once; ~6.5 ms per further token (the price from 2 to 4 tokens) would give 7.4 instead of 8.3 ms per token.
+- Measured, rename / comments / copy: at most 3 drafted 114.7 / 105.6 / 112.1 t/s, 5: 88.0 / 83.3 / 86.1, 7: 93.2 / 87.8 / 91.4. Same texts, everything accepted.
+  An 8-token verification takes ~80 ms, not ~59: the narrow kernels (hyper-connection site, experts, router) end at 4 tokens and the rest of the path is that of a prompt batch.
+- `n_rs_seq` 5-7 costs nothing in normal rounds (77.2-77.6 against 78.0-78.2 t/s, near the noise) but +65 MiB per card.
+- Only worth another look with 8-column versions of all narrow kernels: a lot of work for copies alone.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
