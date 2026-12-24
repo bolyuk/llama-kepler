@@ -4,8 +4,8 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-24, patches up to 0114; production runs 0109, 0114 is tested and waits for the deployment)
-- **0110-0113: server MTP 77.2 t/s**, 22.7 ms per round; fix of a server abort on a repeated prompt (0111). 0114 closes a possible hang of 0112 after images.
+## Status (2026-12-24, patches up to 0115; production runs 0109, 0115 is tested and waits for the deployment)
+- **0110-0113: server MTP 77.2 t/s**, 22.7 ms per round; fix of a server abort on a repeated prompt (0111). 0114 closes a possible hang of 0112 after images. **0115: 78.0 t/s**, 22.5 ms per round.
 - **0105-0109: server MTP 74.4 t/s**, 23.5 ms per round (6 prompts), 68.9 t/s after a 98k prompt, prompts 355 t/s at 98k. The rig is on again since 2026-12-24 10:39 CET for the list below; production is stopped while tests run.
 
 ### What is open (2026-12-24, after the second research report; this list goes before the older item texts below)
@@ -19,9 +19,9 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 | A3 | cubic instead of the codebook lookup for iq4_xs (half / all weights) | **closed**: no gain in the bench |
 | A4 | `kepler_hc_site_q8r` for 3 tokens (today 2 only: `ne[1] != 2`) | **done, 0112** (3 and 4 tokens): 30.9 -> 30.4 ms per 3-token round, +1.5 % with always two drafts. n-max 2 is still behind n-max 1 (75.5 against 77.3 t/s with 0113) |
 | A5 | expert dedup for 3 tokens on top of 0107 | low now: 3-token passes in ~6 % of the rounds; only after a better head (B, `K_train` = 1) |
-| A6 | no draft at all after a very unsure token (p1 < ~0.22-0.36) | offline simulation on logged rounds first |
-| A7 | producer kernels (wo, ssm_out, shexp down) write the AllReduce partial to host memory themselves | microbench first; est. -0.25..-0.4 ms per round, bit-exact |
-| A8 | router + top-8 at the end of the site kernel (40 MoE sites) | registers first (64 on the K40m); est. -0.2 ms per round, bit-exact |
+| A6 | no draft at all after a very unsure token (p1 < ~0.22-0.36) | **closed**: simulated on 5855 logged rounds: at most +0.15 % (ab181); the target's own confidence is no usable signal before the head |
+| A7 | producer kernels (wo, ssm_out, shexp down) write the AllReduce partial to host memory themselves | **closed, negative**: -1.6 us per exchange in the bench, -0.6 % in the model (ab183) |
+| A8 | router + top-8 at the end of the site kernel (40 MoE sites) | **done, 0115: +0.9 %** (77.4 -> 78.0 t/s), with 12 more sites fused |
 | A9 | V cache smaller than K (V = q5_0, or q4_0 + FWHT); skip V cells with weight < 1e-6 | KLD + dNLL + 98k needle; est. -0.1..-0.2 ms at 95k, ~121-125k context |
 | A10 | cuBLAS algorithm sweep (`cublasGemmEx`), 2048 x 2048 is 19 % slower on the K40c | 5 min bench. The K40c waits ~400 ms per 1024 tokens for the K40m anyway, so only a gain on the K40m counts |
 | A11 | write-combined host memory for the exchange | 5 min A/B; est. at most -0.05..-0.15 ms |
@@ -35,7 +35,7 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 | A19 | guards for the SAM drafter: ring of rejected suffixes, cooldown, larger minimum at long context, gate against a confident MTP head (TOTEST) | after A18 |
 | A20 | rebuilt graphs at every step of n_kv | **done, 0113: 74.7 -> 77.3 t/s**. Left: ~60 ms per rebuild (build, one direct run, capture), once per 1024 tokens, and once per width at the start of a request |
 | A21 | `kepler_gemv_q8r_t2_multi` (0108) keeps a `for (bool more = true; more;)` loop, the form that nvcc 11.8 compiled wrongly in 0109 | low; the current build is bit-identical, a counted loop would not depend on the next build |
-| - | more layer glue in fewer launches (stage 4) | partly done (0105, 0109); A7 and A8 are the next pieces |
+| - | more layer glue in fewer launches (stage 4) | partly done (0105, 0109); A8 is in 0115 |
 | - | hc_post + norm in one kernel for prompts (Q9-3) | **done, neutral** (ab159): 398.0 vs 399.1 t/s, dropped |
 
 **B. Owner's word needed**

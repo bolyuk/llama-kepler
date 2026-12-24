@@ -2488,6 +2488,32 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - Now `llama_synchronize` on the draft context after a catch-up decode whose last ubatch has <= 8 rows. Same 60 of 60, head_test 76.98 t/s (0113: 77.15), repeated prompts fine. Free in the normal rounds.
 - Without this patch `KG_HC_SITE=2` avoids the case.
 
+### Closed: rounds without a draft after an unsure token (A6: `ab180.sh`, `ab181.sh`, `bench/draft-gate.diff`, `bench/gatesim.py`, 2026-12-24)
+- Price of a round (median, 256-token answers): head + 2 tokens 22.6 ms, head + 1 token (draft dropped) 18.5 ms, 1 token without the head 17.0 ms (its rows wait for the next draft).
+  At ~13 ms per token a verification pays from an acceptance of 0.31, head and verification together from 0.42.
+- Log of 5855 rounds (6 texts, 256 and 1200 tokens), acceptance by the probability of the drafted token: < 0.20: 0 of 20; 0.20-0.25: 0.25; 0.25-0.40: 0.30-0.33; 0.40-0.50: 0.35; 0.5-0.6: 0.54; > 0.97: 0.98.
+  So the unsure drafts are just at the break-even point, and only 1.3 % of the rounds are below 0.25. Simulated gain: at most +0.15 % (limit 0.40), under the noise of an A/B.
+- Skipping the head as well needs a signal from before the head. The probability of the target's own last token is a bad one: even at p < 0.25 the next draft is accepted in ~0.6 of the cases. Every limit loses (-0.05 % at 0.20, -1 % at 0.40).
+- Not built. A gate would only matter if the verification of a second token became dearer.
+
+### Closed: the producer writes its AllReduce partial to host memory itself (A7: `bench/hc/arepi.cu`, `bench/ar-early-staging.diff`, ab182, ab183, 2026-12-24)
+- Bench: data written by the GEMV that makes it, flags by the consumer: -1.6 us per exchange of 2 tokens. Flags by the producer too: no further gain. Rows collected into one write per block: much worse.
+- In the model, as a branch at run time in all `q8r_t2` and narrow kernels: 76.86/75.94 and 76.61/75.45 t/s (short / 600 tokens) against 77.19/76.35 for 0114: **-0.6 %**, texts identical.
+  Off by its switch it is just as slow (76.57/75.36), so the cost is the larger kernels and their extra arguments, not the exchange.
+- Left undone: separate template variants only for the real producers (wo, ssm_out, the MoE tail). At best ~0.3 %.
+
+### 0115: router and top-8 inside the site kernel, and all sites fused (A8: `bench/hc/mksiter.py`, ab184-ab187, 2026-12-24)
+- For 2 tokens the MoE router with its top-8 is now a third phase of `kepler_hc_site_q8r` (after a grid-wide wait, the first weights are loaded before it).
+  Bench: site + router in two launches 76.1-76.6 us, in one 71.8-72.0 us, outputs bit-identical. `KG_SITE_ROUTER=0` switches this part off.
+- The first version was a tie (77.20/76.67, 77.17/76.13 against 77.22/76.11, 77.25/76.11): a trace (`bench/site-trace.sh`) showed only 33 of 40 routers and 66 of ~80 sites fused.
+  At 12 sites (layers 0, 3-6, 38, 39) the graph allocator puts the output of HC_PRE on the input of hc_up, and the overlap check refused them: five launches instead of one.
+  One more wait before HC_PRE writes makes that safe; now 79 of ~82 sites are fused.
+- **78.05/76.61 and 77.88/76.47 t/s against 77.37/75.90 and 77.15/75.60: +0.9 %**, 22.5 against 22.7 ms per round. Memory -6 / -2 MiB.
+- Texts differ from 0114 (the 12 sites now sum in another order), and are the same in every run of 0115. KLD to the independent reference 0.00570 (0114: 0.00617), PPL 7.338 (7.345; reference 7.340).
+  0115 against itself 0.000000, also with `KG_SITE_ROUTER=0`: the router part is exact and there is no race.
+- Production test (ab187): pp4096 398.3 t/s, head_test 77.83 t/s, 13 repeated prompts, 98k prompt 352 t/s with the needle found and 69.6 t/s after it, 40 of 40 varied requests, images fine; at most 12054 MiB, 72 C.
+- Not done: the router phase for 3 and 4 tokens; three sites that still are not fused.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

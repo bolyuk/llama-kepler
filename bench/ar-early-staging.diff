@@ -1,0 +1,229 @@
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 99d56e811..2653ecfa0 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -2900,7 +2900,14 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+     for (size_t i = 0; i < active_n_subgraphs; i++) {
+         for (size_t j = 0; j < n_backends; j++) {
+             auto & bcj = backend_ctx->backend_configs[j];
+-            const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, active_cg.cgraphs[j][i].cgraph_main);
++            // tell the backend that the result goes into an AllReduce, so that its last kernel can send it (Kepler fork)
++            constexpr int32_t flag_ar = 1 << 20; // GGML_CUDA_TENSOR_FLAG_AR
++            ggml_cgraph * cgraph_ij = active_cg.cgraphs[j][i].cgraph_main;
++            if (cgraph_ij->n_nodes > 0) {
++                int32_t & flags = cgraph_ij->nodes[cgraph_ij->n_nodes - 1]->flags;
++                flags = backend_ctx->comm_ctx && i < active_n_subgraphs - 1 ? flags | flag_ar : flags & ~flag_ar;
++            }
++            const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, cgraph_ij);
+             if (status != GGML_STATUS_SUCCESS) {
+                 return status;
+             }
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index ad521a251..121f6c046 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -1020,6 +1020,8 @@ bool ggml_cuda_ar_allreduce(
+             pd.a.ctr        = p->dt_ctr[i];
+             pd.a.host_mine  = (float *) p->dt_buf[i].dev;
+             pd.a.host_other = (const float *) p->dt_buf[peer].dev;
++            cuda_ctx->kg_ar_ctr  = pd.a.ctr;
++            cuda_ctx->kg_ar_host = pd.a.host_mine;
+             pd.a.arr_mine   = (int *) p->dt_arrival.dev + (size_t) i*2*KG_AR_DT_SLOT_INTS;
+             pd.a.arr_other  = (const int *) p->dt_arrival.dev + (size_t) peer*2*KG_AR_DT_SLOT_INTS;
+         }
+diff --git a/ggml/src/ggml-cuda/allreduce.cuh b/ggml/src/ggml-cuda/allreduce.cuh
+index 4a9ad0b92..cefd082f4 100644
+--- a/ggml/src/ggml-cuda/allreduce.cuh
++++ b/ggml/src/ggml-cuda/allreduce.cuh
+@@ -38,7 +38,8 @@ bool ggml_cuda_ar_allreduce(
+ #define KG_AR_DT_FLAGS      4
+ #define KG_AR_DT_FLAG_INTS  16                                // 64 bytes per flag
+ #define KG_AR_DT_SLOT_INTS  (KG_AR_DT_FLAGS*KG_AR_DT_FLAG_INTS)
+-#define KG_AR_DT_CTR_INTS   8                                 // device counters: [3..6] belong to kepler_hc_site_q8r
++#define KG_AR_DT_CTR_INTS   8                                 // device counters: [3..6] belong to kepler_hc_site_q8r, [7]: kg_ar_stage_mark
++#define GGML_CUDA_TENSOR_FLAG_AR (1 << 20)                    // set by the meta backend: an AllReduce of this tensor follows
+ #define KG_AR_DT_MAX_ELEMS  (16*1024)                         // 64 KB of F32 per slot
+ 
+ // wire format for deferred AllReduce (KG_AR_FMT env: 0 = F32 + ld.cv [default], 1 = FP16 + ld.cv, 2 = BF16 + ld.cv)
+@@ -65,6 +66,17 @@ struct ggml_cuda_ar_pending {
+ // per CUDA device id
+ ggml_cuda_ar_pending & ggml_cuda_ar_pending_get(int device);
+ 
++// Early staging (KG_AR_EARLY, default on): the kernel that computes the last node of a graph also writes its result into the
++// staging slot of the AllReduce that follows, so the transfer overlaps with the end of that kernel and the next launch.
++// It leaves kg_ar_stage_mark in ctr[7]; a consumer that does not find the mark of its tensor and token stages the data itself.
++struct ggml_cuda_ar_stage {
++    const void * data = nullptr; // the last node of the graph being computed, nullptr: no early staging
++    int64_t      ne   = 0;
++    int        * ctr  = nullptr;
++    float      * host = nullptr;
++};
++ggml_cuda_ar_stage & ggml_cuda_ar_stage_get();
++
+ // launch the recorded AllReduce (plain kernel) on its stream if one is pending for device, then clear it
+ void ggml_cuda_ar_flush_pending(int device);
+ // the same for every device except device_except (-1: all). The current device is kept.
+@@ -78,6 +90,10 @@ static __device__ __forceinline__ int kg_ar_dt_token(const ggml_cuda_ar_dev_args
+     return *(const volatile int *) a.ctr + 1;
+ }
+ 
++static __device__ __forceinline__ int kg_ar_stage_mark(const float * x, const int token) {
++    return token ^ (int) ((uintptr_t) x >> 4);
++}
++
+ static __device__ __forceinline__ float4 kg_ar_ld_cv_f4(const float4 * p) {
+     float4 r;
+     asm volatile("ld.global.cv.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p));
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 9012d6ea6..2d13b5899 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1311,6 +1311,10 @@ struct ggml_backend_cuda_context {
+ 
+     int curr_stream_no = 0;
+ 
++    // staging of the last deferred AllReduce of this backend (allreduce.cuh), for early staging
++    int   * kg_ar_ctr  = nullptr;
++    float * kg_ar_host = nullptr;
++
+     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
+     std::vector<ggml_tensor *> convert_written;
+ 
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 58ac92a18..0c4c18117 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3088,7 +3088,23 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+     }
+ 
++    {
++        // Kepler: an AllReduce of the last node follows, its kernel may send the result itself (allreduce.cuh)
++        static const bool early = !getenv("KG_AR_EARLY") || atoi(getenv("KG_AR_EARLY")) != 0;
++        ggml_cuda_ar_stage & stage = ggml_cuda_ar_stage_get();
++        const ggml_tensor * last = cgraph->n_nodes > 0 ? cgraph->nodes[cgraph->n_nodes - 1] : nullptr;
++        stage.data = nullptr;
++        if (early && last != nullptr && (last->flags & GGML_CUDA_TENSOR_FLAG_AR) && (last->flags & GGML_TENSOR_FLAG_COMPUTE) &&
++                last->type == GGML_TYPE_F32 && ggml_is_contiguous(last) && ggml_nelements(last) <= KG_AR_DT_MAX_ELEMS &&
++                (uintptr_t) last->data % 16 == 0 && cuda_ctx->kg_ar_ctr != nullptr && kg_ar_dt_fmt() == 0) {
++            stage.data = last->data;
++            stage.ne   = ggml_nelements(last);
++            stage.ctr  = cuda_ctx->kg_ar_ctr;
++            stage.host = cuda_ctx->kg_ar_host;
++        }
++    }
+     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
++    ggml_cuda_ar_stage_get().data = nullptr;
+ 
+ #ifdef USE_CUDA_GRAPH
+     if (use_cuda_graph) {
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 84d0a1a25..c9bb80f26 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -48,10 +48,30 @@ struct kg_args {
+     float *       t_dst;
+     int           t_ne;
+     int64_t       t_sd;
++    // early staging of an AllReduce of the output (allreduce.cuh), nullptr: off
++    int         * st_ctr;
++    float       * st_host;
+ };
+ 
++// the slot of the AllReduce that follows this kernel, for the linear element index. Leaves the mark for its consumer
++static __device__ __forceinline__ float * kg_stage_slot(const kg_args & a, const float * out) {
++    if (a.st_ctr == nullptr) {
++        return nullptr;
++    }
++    const int token = *(const volatile int *) a.st_ctr + 1;
++    if (blockIdx.x == 0 && threadIdx.x == 0) {
++        a.st_ctr[7] = kg_ar_stage_mark(out, token);
++    }
++    return a.st_host + (size_t) (token & 1)*KG_AR_DT_MAX_ELEMS;
++}
++
+ static kg_moe_tail_req g_kg_moe_tail_req[GGML_CUDA_MAX_DEVICES];
+ 
++ggml_cuda_ar_stage & ggml_cuda_ar_stage_get() {
++    static thread_local ggml_cuda_ar_stage stage;
++    return stage;
++}
++
+ static bool kg_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+     const char * a0 = (const char *) a->data, * a1 = a0 + ggml_nbytes(a);
+     const char * b0 = (const char *) b->data, * b1 = b0 + ggml_nbytes(b);
+@@ -2657,6 +2677,7 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_narrow_t2(
+     const int hb   = ll & 1;
+     const int64_t qoff = 2*L + 32*b + 16*hb;
+ 
++    float * st = kg_stage_slot(a, a.t_dst);
+     float te[TE > 0 ? TE : 1];
+     if (TE > 0 && threadIdx.x < RPB*NC) {
+         const int64_t r0 = (int64_t) (threadIdx.x / RPB) * TE;
+@@ -2757,7 +2778,11 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_narrow_t2(
+                         sum = fmaf(__ldg(a.t_experts + r * a.nrows + row) * sc, __ldg(a.t_weights + r), sum);
+                     }
+                 }
+-                a.t_dst[c * a.t_sd + row] = fmaf(sh_v[c][r_loc], __ldg(a.t_g + c), sum);
++                sum = fmaf(sh_v[c][r_loc], __ldg(a.t_g + c), sum);
++                a.t_dst[c * a.t_sd + row] = sum;
++                if (st != nullptr) {
++                    st[c * a.t_sd + row] = sum;
++                }
+             }
+         }
+     }
+@@ -2806,6 +2831,10 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2(const k
+     const int ngroups = (nrows + RPW - 1) / RPW;
+     const int ngrid   = (GLU && GATE && a.gd_w != nullptr) ? gridDim.x - 1 : gridDim.x;
+     int buf = 0;
++    float * st = nullptr;
++    if constexpr (!GLU && !FUSED) {
++        st = kg_stage_slot(a, a.y);
++    }
+ 
+     uint4 pfq[RB];
+     half  pfd[RB];
+@@ -2929,6 +2958,9 @@ static __global__ void __launch_bounds__(NW*32, MINB) kepler_gemv_q8r_t2(const k
+                     kg_store(a, y, row0 + rr, u, cc);
+                 } else {
+                     y[row0 + rr] = u;
++                    if (st != nullptr) {
++                        st[cc*a.s_y_tok + row0 + rr] = u;
++                    }
+                 }
+             }
+         }
+@@ -2958,7 +2990,17 @@ static void kg_launch_q8r_t2_cfg(const kg_args & a, const int nsm, cudaStream_t
+ // launch configs from bench/q8r.cu (us, K40c / K40m): [2048 x 12288] NW2 RB4 109 / NW1 RB4 125, [4096 x 2048] NW2 RB4 44 /
+ // NW2 RB2 47, [8192 x 260] NW2 RB2 17 / 17, [2048 x 512] NW2 RB2 8.8 / 8.8, [256 x 8192] narrow NW4 RPW1 14.5 / 15.7
+ template <int NC>
+-static void kg_launch_q8r_nc(const kg_args & a, const int cc, const int nsm, cudaStream_t stream) {
++static void kg_launch_q8r_nc(const kg_args & a0, const int cc, const int nsm, cudaStream_t stream) {
++    kg_args a = a0;
++    if constexpr (NC >= 2) {
++        const ggml_cuda_ar_stage & sg = ggml_cuda_ar_stage_get();
++        const bool tail = a.t_dst != nullptr;
++        if (sg.data != nullptr && sg.data == (const void *) (tail ? a.t_dst : a.y) && sg.ne == (int64_t) a.nrows*NC &&
++                (tail ? a.t_sd : a.s_y_tok) == a.nrows && !a.fused_out && a.nrows % 4 == 0) {
++            a.st_ctr  = sg.ctr;
++            a.st_host = sg.host;
++        }
++    }
+     if (a.nb == 8 || a.nb == 16) {
+         if constexpr (NC >= 2) {
+             if (kg_q8r_t2_enabled()) {
+@@ -6316,8 +6358,11 @@ static __global__ void __launch_bounds__(512, MINB) kepler_hc_site_q8r(const kg_
+             const int t = blockIdx.x, slot = token & 1, i4 = t*(NE/4) + tid;
+             float4 * xr = (float4 *) (a.x + t*NE) + tid;
+             float4 xs = *xr;
+-            ((float4 *) (a.ar.host_mine + (size_t) slot*KG_AR_DT_MAX_ELEMS))[i4] = xs;
+-            __threadfence_system();
++            // the kernel before this one may have sent the rows already (kg_stage_slot)
++            if (*(const volatile int *) (a.ar.ctr + 7) != kg_ar_stage_mark(a.x, token)) {
++                ((float4 *) (a.ar.host_mine + (size_t) slot*KG_AR_DT_MAX_ELEMS))[i4] = xs;
++                __threadfence_system();
++            }
+             __syncthreads();
+             if (tid < KG_AR_DT_FLAGS) {
+                 if (tid % NC == t) {

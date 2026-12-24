@@ -2,7 +2,7 @@
 
 A reproducible **patch series**, custom CUDA kernel suite, profiler, and benchmark harness for running modern LLMs on **NVIDIA Kepler GPUs** (**Tesla K40 / K80**, `sm_35` / `sm_37`, Driver `470.x`, CUDA `11.8`) on top of [`llama.cpp`](https://github.com/ggml-org/llama.cpp).
 
-Rather than maintaining a diverging fork, `llama-kepler` is structured as an ordered series of `git format-patch` commits (`patches/0001..0114`) applied cleanly on top of a pinned upstream `llama.cpp` commit (`1c67757`). Any individual change can be inspected, toggled via environment variable, or reverted cleanly.
+Rather than maintaining a diverging fork, `llama-kepler` is structured as an ordered series of `git format-patch` commits (`patches/0001..0115`) applied cleanly on top of a pinned upstream `llama.cpp` commit (`1c67757`). Any individual change can be inspected, toggled via environment variable, or reverted cleanly.
 
 ---
 
@@ -10,9 +10,9 @@ Rather than maintaining a diverging fork, `llama-kepler` is structured as an ord
 
 Measured on **2× Tesla K40** (24 GB VRAM total, ECC off, stock `875 / 3004 MHz`, PCIe Gen3 x8, **no P2P**) running **Qwen4-35B-A3B** (33.1 GB GGUF, 56.4B total params including CPU-resident n-gram embeddings; 40 layers: 30 Gated DeltaNet + 10 sparse attention with indexer, 256 MoE experts top-8 + shared expert, 1-layer MTP draft head):
 
-| Metric | Start (`2026-12-15`, stock / initial) | Current (`patches 0001–0114`) | Gain |
+| Metric | Start (`2026-12-15`, stock / initial) | Current (`patches 0001–0115`) | Gain |
 |---|---:|---:|---:|
-| **`llama-server` decode (MTP, short ctx)** | ~28.0 t/s *(no MTP)* | **~77.2 t/s** *(22.7 ms/round, 1.75 tok/round)* | **~2.75×** |
+| **`llama-server` decode (MTP, short ctx)** | ~28.0 t/s *(no MTP)* | **~78.0 t/s** *(22.5 ms/round, 1.75 tok/round)* | **~2.75×** |
 | **`llama-server` decode after 98k prompt** | OOM | **~68.6 t/s** | — |
 | **Plain decode (`llama-bench tg128`, no MTP)** | ~27.5 t/s *(stock)* / 35.1 *(layer split)* | **~55.3+ t/s** | **~2.0×** |
 | **Prompt processing (`pp4096`, `-ub 1024`)** | 143 t/s *(pp512)* | **~398 t/s** *(~355 t/s over full 98k prompt)* | **~2.8×** |
@@ -69,7 +69,7 @@ Kepler (`sm_35` / `sm_37`) lacks `dp4a`, Tensor Cores, FP16 math, cooperative gr
 
 ```bash
 # Clones llama.cpp (if needed), checks out pinned commit 1c67757,
-# applies patches/0001..0114, and builds with CUDA 11.8 for sm_35.
+# applies patches/0001..0115, and builds with CUDA 11.8 for sm_35.
 CUDA=/opt/llm/cuda-11.8 ./build.sh /path/to/llama.cpp
 ```
 
@@ -104,6 +104,7 @@ Most optimizations are enabled by default and can be A/B-tested or disabled indi
 | `KG_ROUTER_F16` | `1` | Fused F16 MoE router + late-softmax top-8 (`0061`). |
 | `KG_HC_FUSE` | `1` | Fused `hc_post` + RMSNorm and `hc_up` + `hc_pre` kernels (`0040`). `0` also turns off the next one. |
 | `KG_HC_SITE` | `4` | Whole hyper-connection site in one launch, for 2 up to this many tokens (`0105`, `0109`, `0112`). `0` = off. |
+| `KG_SITE_ROUTER` | `1` | MoE router + top-8 as the last phase of the site kernel, 2 tokens (`0115`). `0` = own launch. |
 | `KG_KV_STEP` | `1024` | Step of `n_kv` in decode graphs (`0113`); each step rebuilds the captured graphs. `0` = 256, as upstream. |
 | `KG_MTP_SAM` | `1` | Zero-GPU Suffix Automaton drafter alongside 1-step MTP (`0068`, `0097`). `KG_MTP_SAM_MIN` sets min match length (default `12`). |
 | `KG_LOGITS_TOPM` | `64` | Per-card GPU top-M logits transfer for verify (`0054`). Set `0` to copy full rows. |
@@ -131,7 +132,7 @@ Documented with full numbers in [`BRIEF.md`](BRIEF.md) and [`RESULTS.md`](RESULT
 | Path | Purpose |
 |---|---|
 | [`build.sh`](build.sh) | Clones `llama.cpp`, checks out pinned commit, applies `patches/*.patch`, builds for `sm_35`. |
-| [`patches/`](patches/) | Ordered `git format-patch` series (`0001`–`0114`) on top of upstream `llama.cpp`. |
+| [`patches/`](patches/) | Ordered `git format-patch` series (`0001`–`0115`) on top of upstream `llama.cpp`. |
 | [`bench/`](bench/) | Standalone Kepler CUDA microbenchmarks, A/B scripts, and `kprof3.cpp` (`LD_PRELOAD` per-kernel GPU timer for rigs where `nvprof` / Nsight fail). |
 | [`tools/`](tools/) | `gpu-watchdog.sh` (thermal guard at 82 °C + `/slots` hang recovery), `spillgate.py` (lists kernels that spill more than the saved baseline), KLD/bit-flip helpers. |
 | [`BRIEF.md`](BRIEF.md) | One-page architecture, results, and negative-results summary. |

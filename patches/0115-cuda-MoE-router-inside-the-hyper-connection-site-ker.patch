@@ -1,0 +1,697 @@
+From f923237a789b1a2ce3b2cb2665ffa4fedafa3d1e Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 24 Dec 2026 18:24:47 +0000
+Subject: [PATCH] cuda : MoE router inside the hyper-connection site kernel,
+ fuse all sites
+
+Kepler, decode with 2 tokens. The router + top-8 of a MoE layer reads the
+output of the hyper-connection site before it: run it as a last phase of the
+same kernel. The first router weights are loaded while the block waits for
+the others. Same outputs as the two kernels. KG_SITE_ROUTER=0 disables it.
+
+12 of the 80 sites fell back to five launches, because the allocator had put
+the output of HC_PRE on the input of hc_up. The site kernel can deal with that:
+all blocks read the input before the first one writes.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/allreduce.cuh   |   2 +-
+ ggml/src/ggml-cuda/fusion.cu       | 156 ++++++++------
+ ggml/src/ggml-cuda/kepler-gemv.cu  | 328 +++++++++++++++++++++++------
+ ggml/src/ggml-cuda/kepler-gemv.cuh |   5 +-
+ 4 files changed, 356 insertions(+), 135 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cuh b/ggml/src/ggml-cuda/allreduce.cuh
+index 4a9ad0b92..cdc77851e 100644
+--- a/ggml/src/ggml-cuda/allreduce.cuh
++++ b/ggml/src/ggml-cuda/allreduce.cuh
+@@ -38,7 +38,7 @@ bool ggml_cuda_ar_allreduce(
+ #define KG_AR_DT_FLAGS      4
+ #define KG_AR_DT_FLAG_INTS  16                                // 64 bytes per flag
+ #define KG_AR_DT_SLOT_INTS  (KG_AR_DT_FLAGS*KG_AR_DT_FLAG_INTS)
+-#define KG_AR_DT_CTR_INTS   8                                 // device counters: [3..6] belong to kepler_hc_site_q8r
++#define KG_AR_DT_CTR_INTS   16                                // device counters: [3..9] belong to kepler_hc_site_q8r
+ #define KG_AR_DT_MAX_ELEMS  (16*1024)                         // 64 KB of F32 per slot
+ 
+ // wire format for deferred AllReduce (KG_AR_FMT env: 0 = F32 + ld.cv [default], 1 = FP16 + ld.cv, 2 = BF16 + ld.cv)
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index fbee99b2c..3f0d31320 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2514,7 +2514,9 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
+ 
+ // Kepler: hc_up MUL_MAT (q8r, K = 256) -> gated HC_PRE as one kernel: each warp computes the HC gate rows of one
+ // embedding index and reduces xn * sigmoid(gate) over the streams itself. KG_HC_FUSE=0 disables it.
+-static int ggml_cuda_match_hc_up_pre(const ggml_cgraph * cgraph, int i) { // returns the node index of HC_PRE or 0
++// returns the node index of HC_PRE or 0. in_reused: the output may lie on the input of hc_up (the allocator does that when it frees the input
++// after hc_up), for a caller that can deal with it
++static int ggml_cuda_match_hc_up_pre(const ggml_cgraph * cgraph, int i, const bool in_reused = false) {
+     static const bool enabled = [] { const char * e = getenv("KG_HC_FUSE"); return e == nullptr || atoi(e) != 0; }();
+     const ggml_tensor * mm = cgraph->nodes[i];
+     if (!enabled || mm->op != GGML_OP_MUL_MAT) {
+@@ -2540,7 +2542,7 @@ static int ggml_cuda_match_hc_up_pre(const ggml_cgraph * cgraph, int i) { // ret
+             return 0;
+         }
+     }
+-    if (ggml_cuda_tensors_overlap(pre->src[0], pre) || ggml_cuda_tensors_overlap(mm->src[1], pre)) {
++    if (ggml_cuda_tensors_overlap(pre->src[0], pre) || (!in_reused && ggml_cuda_tensors_overlap(mm->src[1], pre))) {
+         return 0;
+     }
+     return j;
+@@ -2573,8 +2575,11 @@ static int ggml_cuda_try_fuse_hc_up_pre(ggml_backend_cuda_context * cuda_ctx, gg
+     return j - i;
+ }
+ 
++static int ggml_cuda_try_fuse_kepler_router(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
++
+ // Kepler: the rest of the hyper-connection site after rms_norm*gamma (node i_mul): hc_down -> scale -> silu -> hc_up -> HC_PRE.
+-// With the pending AllReduce and hc_post they run as one kernel, for 2 to KG_HC_SITE tokens (default 4, 0 disables it). Returns the index of HC_PRE or 0.
++// With the pending AllReduce and hc_post they run as one kernel, for 2 to KG_HC_SITE tokens (default 4, 0 disables it). Returns the index of the last fused
++// node (HC_PRE, or the end of the router fusion in the MoE layers, KG_SITE_ROUTER) or 0.
+ static int ggml_cuda_try_fuse_hc_site(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i_mul, kg_hc_site & s, const ggml_cuda_ar_dev_args & ar) {
+     static const int max_tokens = getenv("KG_HC_SITE") ? atoi(getenv("KG_HC_SITE")) : 4;
+     if (s.x->ne[1] < 2 || s.x->ne[1] > max_tokens) {
+@@ -2593,7 +2598,7 @@ static int ggml_cuda_try_fuse_hc_site(ggml_backend_cuda_context * cuda_ctx, ggml
+         return 0;
+     }
+     const int i_up = next(idxs[2]);
+-    const int i_pre = i_up < cgraph->n_nodes ? ggml_cuda_match_hc_up_pre(cgraph, i_up) : 0;
++    const int i_pre = i_up < cgraph->n_nodes ? ggml_cuda_match_hc_up_pre(cgraph, i_up, true) : 0;
+     if (i_pre == 0 || cgraph->nodes[i_up]->src[1]->data != cgraph->nodes[idxs[2]]->data || cgraph->nodes[i_pre]->src[0]->data != s.xn->data) {
+         return 0;
+     }
+@@ -2604,7 +2609,22 @@ static int ggml_cuda_try_fuse_hc_site(ggml_backend_cuda_context * cuda_ctx, ggml
+     s.pre       = cgraph->nodes[i_pre];
+     s.scale_lo  = ggml_get_op_params_f32(s.lo, 0);
+     s.scale_pre = ggml_get_op_params_f32(s.pre, 0);
+-    return ggml_cuda_kepler_hc_site(*cuda_ctx, s, ar) ? i_pre : 0;
++    // the MoE layers: the router follows and reads the output, one kernel for both
++    static const bool with_router = !getenv("KG_SITE_ROUTER") || atoi(getenv("KG_SITE_ROUTER")) != 0;
++    const int  i_router = next(i_pre);
++    const bool router   = with_router && s.x->ne[1] == 2 && i_router < cgraph->n_nodes && cgraph->nodes[i_router]->op == GGML_OP_MUL_MAT &&
++        cgraph->nodes[i_router]->src[1]->data == s.pre->data && cgraph->nodes[i_router]->src[0]->ne[1] == 256;
++    if (!ggml_cuda_kepler_hc_site(*cuda_ctx, s, ar, router)) {
++        return 0;
++    }
++    if (router) {
++        const int n = ggml_cuda_try_fuse_kepler_router(cuda_ctx, cgraph, i_router);
++        if (n > 0) {
++            return i_router + n;
++        }
++        ggml_cuda_kepler_hc_site_flush(*cuda_ctx);
++    }
++    return i_pre;
+ }
+ 
+ // Kepler: [SCALE ->] SIGMOID -> SCALE -> HC_POST -> RMS_NORM -> MUL(gamma) (qwen4exp hc_combine + the next hc_mix norm)
+@@ -3113,6 +3133,71 @@ static int ggml_cuda_try_fuse_kepler_q8r_multi(ggml_backend_cuda_context * cuda_
+     return idxs[n_mats - 1] - i;
+ }
+ 
++// Kepler: fused F16 MoE router MUL_MAT [2048 x 256] + softmax + top-8 + renorm in one launch. Returns 0 if nothing was launched
++static int ggml_cuda_try_fuse_kepler_router(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
++    ggml_tensor * node = cgraph->nodes[i];
++    if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes &&
++            cgraph->nodes[i + 1]->op == GGML_OP_SOFT_MAX && cgraph->nodes[i + 1]->src[0] == node &&
++            (node->src[0]->type == GGML_TYPE_F32 || node->src[0]->type == GGML_TYPE_F16) &&
++            node->src[0]->ne[0] == 2048 && node->src[0]->ne[1] == 256 &&
++            node->src[1]->type == GGML_TYPE_F32 && node->src[1]->ne[1] >= 1 && node->src[1]->ne[1] <= 4) {
++        ggml_cuda_topk_moe_args args;
++        if (ggml_cuda_topk_moe_fusion(cgraph, i + 1, args) &&
++                args.softmax && args.norm && !args.norm_bias && !args.prob_bias && !args.delayed_softmax && args.n_groups == 0) {
++            std::vector<ggml_op> ops;
++            ops.reserve(14);
++            ops.push_back(GGML_OP_MUL_MAT);
++            ops.push_back(GGML_OP_SOFT_MAX);
++            ops.push_back(GGML_OP_RESHAPE);
++            ops.insert(ops.end(), { GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS });
++            int out_nodes[2];
++            out_nodes[0] = i + (int) ops.size() - 2;
++            ggml_tensor * ids = cgraph->nodes[out_nodes[0]];
++            ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE });
++            const ggml_tensor * scale = nullptr;
++            if (args.scale) {
++                ops.push_back(GGML_OP_SCALE);
++                scale = cgraph->nodes[i + ops.size() - 1];
++            }
++            out_nodes[1] = i + (int) ops.size() - 1;
++            ggml_tensor * weights = cgraph->nodes[out_nodes[1]];
++            if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
++                    ggml_cuda_should_use_topk_moe(cgraph->nodes[i + 1], weights, node, ids) &&
++                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, nullptr)) {
++                const float scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
++                const float * w_shexp = nullptr;
++                float * g_shexp = nullptr;
++                g_router_shexp[cuda_ctx->device] = kg_router_shexp_state();
++                if (kg_moe_tail_epi_enabled()) {
++                    const int j_end = std::min(cgraph->n_nodes, i + (int) ops.size() + 96);
++                    for (int j = i + (int) ops.size(); j < j_end; ++j) {
++                        const ggml_tensor * nj = cgraph->nodes[j];
++                        if (nj->op == GGML_OP_MUL_MAT && nj->src[1] == node->src[1] &&
++                                nj->src[0]->type == GGML_TYPE_F32 && nj->src[0]->ne[0] == 2048 && nj->src[0]->ne[1] == 1 &&
++                                (uintptr_t) nj->src[0]->data % 16 == 0) {
++                            ggml_cuda_shexp_gate_match sg_chk;
++                            if (ggml_cuda_match_shexp_gate(cgraph, j, sg_chk)) {
++                                float * gs = kg_moe_tail_g_scratch(cuda_ctx);
++                                if (gs != nullptr) {
++                                    w_shexp = (const float *) nj->src[0]->data;
++                                    g_shexp = gs;
++                                    g_router_shexp[cuda_ctx->device] = { w_shexp, node->src[1]->data, g_shexp, node->src[1]->ne[1] };
++                                }
++                                break;
++                            }
++                        }
++                    }
++                }
++                if (ggml_cuda_kepler_router_f16_topk8(*cuda_ctx, node->src[0], node->src[1], weights, ids, scale_val, w_shexp, g_shexp)) {
++                    return (int) ops.size() - 1;
++                }
++                g_router_shexp[cuda_ctx->device] = kg_router_shexp_state();
++            }
++        }
++    }
++    return 0;
++}
++
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+         return n;
+@@ -3225,65 +3310,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         }
+     }
+ 
+-    // Kepler: fused F16 MoE router MUL_MAT [2048 x 256] + softmax + top-8 + renorm in one launch
+-    if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes &&
+-            cgraph->nodes[i + 1]->op == GGML_OP_SOFT_MAX && cgraph->nodes[i + 1]->src[0] == node &&
+-            (node->src[0]->type == GGML_TYPE_F32 || node->src[0]->type == GGML_TYPE_F16) &&
+-            node->src[0]->ne[0] == 2048 && node->src[0]->ne[1] == 256 &&
+-            node->src[1]->type == GGML_TYPE_F32 && node->src[1]->ne[1] >= 1 && node->src[1]->ne[1] <= 4) {
+-        ggml_cuda_topk_moe_args args;
+-        if (ggml_cuda_topk_moe_fusion(cgraph, i + 1, args) &&
+-                args.softmax && args.norm && !args.norm_bias && !args.prob_bias && !args.delayed_softmax && args.n_groups == 0) {
+-            std::vector<ggml_op> ops;
+-            ops.reserve(14);
+-            ops.push_back(GGML_OP_MUL_MAT);
+-            ops.push_back(GGML_OP_SOFT_MAX);
+-            ops.push_back(GGML_OP_RESHAPE);
+-            ops.insert(ops.end(), { GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS });
+-            int out_nodes[2];
+-            out_nodes[0] = i + (int) ops.size() - 2;
+-            ggml_tensor * ids = cgraph->nodes[out_nodes[0]];
+-            ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE });
+-            const ggml_tensor * scale = nullptr;
+-            if (args.scale) {
+-                ops.push_back(GGML_OP_SCALE);
+-                scale = cgraph->nodes[i + ops.size() - 1];
+-            }
+-            out_nodes[1] = i + (int) ops.size() - 1;
+-            ggml_tensor * weights = cgraph->nodes[out_nodes[1]];
+-            if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
+-                    ggml_cuda_should_use_topk_moe(cgraph->nodes[i + 1], weights, node, ids) &&
+-                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, nullptr)) {
+-                const float scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
+-                const float * w_shexp = nullptr;
+-                float * g_shexp = nullptr;
+-                g_router_shexp[cuda_ctx->device] = kg_router_shexp_state();
+-                if (kg_moe_tail_epi_enabled()) {
+-                    const int j_end = std::min(cgraph->n_nodes, i + (int) ops.size() + 96);
+-                    for (int j = i + (int) ops.size(); j < j_end; ++j) {
+-                        const ggml_tensor * nj = cgraph->nodes[j];
+-                        if (nj->op == GGML_OP_MUL_MAT && nj->src[1] == node->src[1] &&
+-                                nj->src[0]->type == GGML_TYPE_F32 && nj->src[0]->ne[0] == 2048 && nj->src[0]->ne[1] == 1 &&
+-                                (uintptr_t) nj->src[0]->data % 16 == 0) {
+-                            ggml_cuda_shexp_gate_match sg_chk;
+-                            if (ggml_cuda_match_shexp_gate(cgraph, j, sg_chk)) {
+-                                float * gs = kg_moe_tail_g_scratch(cuda_ctx);
+-                                if (gs != nullptr) {
+-                                    w_shexp = (const float *) nj->src[0]->data;
+-                                    g_shexp = gs;
+-                                    g_router_shexp[cuda_ctx->device] = { w_shexp, node->src[1]->data, g_shexp, node->src[1]->ne[1] };
+-                                }
+-                                break;
+-                            }
+-                        }
+-                    }
+-                }
+-                if (ggml_cuda_kepler_router_f16_topk8(*cuda_ctx, node->src[0], node->src[1], weights, ids, scale_val, w_shexp, g_shexp)) {
+-                    return (int) ops.size() - 1;
+-                }
+-                g_router_shexp[cuda_ctx->device] = kg_router_shexp_state();
+-            }
+-        }
++    if (const int n = ggml_cuda_try_fuse_kepler_router(cuda_ctx, cgraph, i)) {
++        return n;
+     }
+ 
+     //topk-moe
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 84d0a1a25..61108b5a1 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -5986,6 +5986,71 @@ static __global__ void __launch_bounds__(NW * 32) kepler_router_f16_topk8_kernel
+     }
+ }
+ 
++// one warp: the 8 largest of 256 logits (ties: the lowest index first), their softmax among each other times scale_val
++template <int UR>
++static __device__ __forceinline__ void kg_router_top8(const float * lg, float * wout, int32_t * ids, const float scale_val) {
++    constexpr int TOPK = 8;
++    const int lane = threadIdx.x & 31;
++    float v[8];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        const float val = lg[lane + 32*i];
++        v[i] = __isnanf(val) ? -FLT_MAX : val;
++    }
++    float zsel = 0.0f, zmax = 0.0f;
++    int   isel = 0;
++#pragma unroll UR
++    for (int k = 0; k < TOPK; ++k) {
++        float bv = fmaxf(fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])), fmaxf(fmaxf(v[4], v[5]), fmaxf(v[6], v[7])));
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            bv = fmaxf(bv, __shfl_xor_sync(0xffffffff, bv, o));
++        }
++        int m = 8;
++#pragma unroll
++        for (int i = 7; i >= 0; --i) {
++            if (v[i] == bv) {
++                m = i;
++            }
++        }
++        int be = m*32 + lane;
++        const unsigned own = __ballot_sync(0xffffffff, m < 8);
++        if (own & (own - 1)) { // equal logits in several lanes
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) {
++                be = min(be, __shfl_xor_sync(0xffffffff, be, o));
++            }
++        } else {
++            be = __shfl_sync(0xffffffff, be, __ffs(own) - 1);
++        }
++        if ((be & 31) == lane) {
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                if (i == (be >> 5)) {
++                    v[i] = -INFINITY;
++                }
++            }
++        }
++        if (k == 0) {
++            zmax = bv;
++        }
++        if (lane == k) {
++            zsel = bv;
++            isel = be;
++        }
++    }
++    const float ex = (lane < TOPK) ? expf(zsel - zmax) : 0.0f;
++    float esum = ex;
++#pragma unroll
++    for (int o = 4; o > 0; o >>= 1) {
++        esum += __shfl_xor_sync(0xffffffff, esum, o);
++    }
++    if (lane < TOPK) {
++        wout[lane] = scale_val * (ex / esum);
++        ids[lane] = isel;
++    }
++}
++
+ // Same op, one block per 4 rows covering all of K: a lane keeps its 8 floats of x per token in registers and reads one
+ // 16-byte word per row, the shexp gate row has its own block instead of running behind the top-8, and a top-8 round
+ // exchanges values only (the owner comes from a ballot; ties go to the lowest index as above). bench/router2.cu
+@@ -6089,65 +6154,7 @@ static __global__ void __launch_bounds__(256, 4) kepler_router_f16_topk8_xreg_ke
+     if (warp >= NC) {
+         return;
+     }
+-    const float * lg = y_tmp + warp*E;
+-    float v[8];
+-#pragma unroll
+-    for (int i = 0; i < 8; ++i) {
+-        const float val = lg[lane + 32*i];
+-        v[i] = __isnanf(val) ? -FLT_MAX : val;
+-    }
+-    float zsel = 0.0f, zmax = 0.0f;
+-    int   isel = 0;
+-#pragma unroll UR
+-    for (int k = 0; k < TOPK; ++k) {
+-        float bv = fmaxf(fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])), fmaxf(fmaxf(v[4], v[5]), fmaxf(v[6], v[7])));
+-#pragma unroll
+-        for (int o = 16; o > 0; o >>= 1) {
+-            bv = fmaxf(bv, __shfl_xor_sync(0xffffffff, bv, o));
+-        }
+-        int m = 8;
+-#pragma unroll
+-        for (int i = 7; i >= 0; --i) {
+-            if (v[i] == bv) {
+-                m = i;
+-            }
+-        }
+-        int be = m*32 + lane;
+-        const unsigned own = __ballot_sync(0xffffffff, m < 8);
+-        if (own & (own - 1)) { // equal logits in several lanes
+-#pragma unroll
+-            for (int o = 16; o > 0; o >>= 1) {
+-                be = min(be, __shfl_xor_sync(0xffffffff, be, o));
+-            }
+-        } else {
+-            be = __shfl_sync(0xffffffff, be, __ffs(own) - 1);
+-        }
+-        if ((be & 31) == lane) {
+-#pragma unroll
+-            for (int i = 0; i < 8; ++i) {
+-                if (i == (be >> 5)) {
+-                    v[i] = -INFINITY;
+-                }
+-            }
+-        }
+-        if (k == 0) {
+-            zmax = bv;
+-        }
+-        if (lane == k) {
+-            zsel = bv;
+-            isel = be;
+-        }
+-    }
+-    const float ex = (lane < TOPK) ? expf(zsel - zmax) : 0.0f;
+-    float esum = ex;
+-#pragma unroll
+-    for (int o = 4; o > 0; o >>= 1) {
+-        esum += __shfl_xor_sync(0xffffffff, esum, o);
+-    }
+-    if (lane < TOPK) {
+-        wout[warp*TOPK + lane] = scale_val * (ex / esum);
+-        ids[warp*E + lane] = isel;
+-    }
++    kg_router_top8<UR>(y_tmp + warp*E, wout + warp*TOPK, ids + warp*E, scale_val);
+ }
+ 
+ struct kgr_dev_scratch {
+@@ -6180,6 +6187,10 @@ void ggml_cuda_kepler_router_forget(int device, const void * base, size_t size)
+     }
+ }
+ 
++// launch the deferred hyper-connection site that computes x together with the router, false: there is none
++static bool kg_hc_site_router(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const uint4 * W16, const float4 * wsh, float * y_tmp,
++        float * wout, int32_t * ids, float scale_w, float * g_shexp);
++
+ bool ggml_cuda_kepler_router_f16_topk8(ggml_backend_cuda_context & ctx, const ggml_tensor * W, const ggml_tensor * x,
+         ggml_tensor * weights, ggml_tensor * ids, const float scale_val,
+         const float * w_shexp, float * g_shexp) {
+@@ -6238,6 +6249,9 @@ bool ggml_cuda_kepler_router_f16_topk8(ggml_backend_cuda_context & ctx, const gg
+     const int64_t sx4 = (int64_t) (x->nb[1] / sizeof(float4));
+     cudaStream_t stream = ctx.stream();
+     const float4 * wsh4 = (w_shexp != nullptr && g_shexp != nullptr && (uintptr_t) w_shexp % 16 == 0) ? (const float4 *) w_shexp : nullptr;
++    if (kg_hc_site_router(ctx, x, W16, wsh4, sc.y_tmp, (float *) weights->data, (int32_t *) ids->data, scale_val, g_shexp)) {
++        return true;
++    }
+     static const bool xreg = !getenv("KG_ROUTER_XREG") || atoi(getenv("KG_ROUTER_XREG")) != 0; // 0 = x re-read per row
+     if (xreg) {
+         auto kf = kg_cold_cfg() ?
+@@ -6268,7 +6282,7 @@ bool ggml_cuda_kepler_router_f16_topk8(ggml_backend_cuda_context & ctx, const gg
+ //   1  all blocks: rows of hc_down + scale + silu, as kepler_gemv_q8r_t2<16, 2, 1, ...>
+ //   2  all blocks: hc_up + HC_PRE, as kepler_gemv_q8r_hc_pre_t2; the first rows are loaded before the wait
+ // Bit-identical to the three kernels. The whole grid must be resident at once (MINB blocks per SMX by __launch_bounds__), else
+-// the waits never end. 2 tokens fit into 63 registers (MINB 2), 3 and 4 need ~120: MINB 1, of which cc 3.7 holds two. The last block out resets the counters, so a replayed CUDA graph starts clean.
++// the waits never end. ROUTER (MoE layers, 2 tokens): router + top-8 as phase 3, bench/hc/mksiter.py. 2 tokens fit into 63 registers (MINB 2), 3 and 4 need ~120: MINB 1, of which cc 3.7 holds two. The last block out resets the counters, so a replayed CUDA graph starts clean.
+ struct kg_hc_site_args {
+     float       * x;
+     const float * residual, * inject, * gamma;
+@@ -6278,8 +6292,15 @@ struct kg_hc_site_args {
+     int64_t       s_inj, s_inj_tok, s_lo_tok, s_silu_tok, s_pre_tok;
+     int           nrows, n_silu;
+     bool          write_x, cross_block;
++    bool          pre_on_silu; // pre lies on silu: no block may write before all of them have read
+     float         gate_in, gate_out, eps, scale_lo, scale_pre;
+     ggml_cuda_ar_dev_args ar;
++    // ROUTER: as kepler_router_f16_topk8_xreg_kernel, x = pre
++    const uint4  * W16;
++    const float4 * wsh;       // shexp gate row, nullptr: none
++    float        * y_tmp, * wout, * g_shexp;
++    int32_t      * ids;
++    float          scale_w;
+ };
+ 
+ static __device__ __forceinline__ void kg_grid_wait(int * ctr, const int n) {
+@@ -6287,7 +6308,7 @@ static __device__ __forceinline__ void kg_grid_wait(int * ctr, const int n) {
+     }
+ }
+ 
+-template <int NC, int MINB>
++template <int NC, int MINB, bool ROUTER = false>
+ static __global__ void __launch_bounds__(512, MINB) kepler_hc_site_q8r(const kg_hc_site_args a) {
+     constexpr int NW = 16, RPW = 2, HC = 4, NE = 2048, VP = kg_p2<RPW*NC>::v;
+     __shared__ float  red[2][NW][VP];
+@@ -6511,6 +6532,13 @@ static __global__ void __launch_bounds__(512, MINB) kepler_hc_site_q8r(const kg_
+         sx[tid >> 6][tid & 63] = kg_ar_ld_cv_f4((const float4 *) (a.silu + (uint32_t) ((tid >> 6)*(int) a.s_silu_tok)) + (tid & 63));
+     }
+     __syncthreads();
++    if (a.pre_on_silu) {
++        if (tid == 0) {
++            atomicAdd(ctr + 4, 1);
++            kg_grid_wait(ctr + 4, gridDim.x);
++        }
++        __syncthreads();
++    }
+     float4 xv[NC][4];
+ #pragma unroll
+     for (int c = 0; c < NC; ++c) {
+@@ -6570,6 +6598,114 @@ static __global__ void __launch_bounds__(512, MINB) kepler_hc_site_q8r(const kg_
+             }
+         }
+     }
++    if constexpr (ROUTER) {
++        // phase 3: router. Half a block takes RT rows over all of K, as kepler_router_f16_topk8_xreg_kernel, so the sums are the same.
++        // Unit NU is the shexp gate row. The first weights are loaded before the wait
++        constexpr int E = 256, RT = 5, V = RT*NC, VQ = kg_p2<V>::v, SQ = 32/VQ, NU = (E + RT - 1)/RT;
++        __shared__ float rr[16][VQ];
++        __shared__ bool  is_last;
++        const int  hb2 = tid >> 8, th = tid & 255, u = bi*2 + hb2;
++        const bool gate = u == NU;
++        uint4 q5[RT];
++        if (u <= NU) {
++            const uint4 * wp = gate ? (const uint4 *) a.wsh + 2*th : a.W16 + (uint32_t) (u*RT*E + th);
++#pragma unroll
++            for (int j = 0; j < RT; ++j) {
++                q5[j] = __ldg(wp + (gate ? (j & 1) : u*RT + j < E ? j*E : 0));
++            }
++        }
++        __threadfence();
++        __syncthreads();
++        if (tid == 0) {
++            atomicAdd(ctr + 5, 1);
++            kg_grid_wait(ctr + 5, gridDim.x);
++        }
++        __syncthreads();
++        {
++            if (u <= NU) {
++                float4 x0[NC], x1[NC];
++#pragma unroll
++                for (int c = 0; c < NC; ++c) {
++                    const float4 * xp = (const float4 *) (a.pre + (uint32_t) (c*(int) a.s_pre_tok)) + 2*th;
++                    x0[c] = __ldg(xp);
++                    x1[c] = __ldg(xp + 1);
++                }
++                float acc[VQ];
++#pragma unroll
++                for (int v = 0; v < VQ; ++v) {
++                    acc[v] = 0.0f;
++                }
++                if (gate) {
++                    const float4 p = *(const float4 *) &q5[0], q = *(const float4 *) &q5[1];
++#pragma unroll
++                    for (int c = 0; c < NC; ++c) {
++                        const float s = fmaf(p.x, x0[c].x, fmaf(p.y, x0[c].y, fmaf(p.z, x0[c].z, p.w*x0[c].w)));
++                        acc[c] = fmaf(q.x, x1[c].x, fmaf(q.y, x1[c].y, fmaf(q.z, x1[c].z, fmaf(q.w, x1[c].w, s))));
++                    }
++                } else {
++#pragma unroll
++                    for (int j = 0; j < RT; ++j) {
++                        const float w0 = kgr_h2f((uint16_t) (q5[j].x & 0xFFFFu)), w1 = kgr_h2f((uint16_t) (q5[j].x >> 16));
++                        const float w2 = kgr_h2f((uint16_t) (q5[j].y & 0xFFFFu)), w3 = kgr_h2f((uint16_t) (q5[j].y >> 16));
++                        const float w4 = kgr_h2f((uint16_t) (q5[j].z & 0xFFFFu)), w5 = kgr_h2f((uint16_t) (q5[j].z >> 16));
++                        const float w6 = kgr_h2f((uint16_t) (q5[j].w & 0xFFFFu)), w7 = kgr_h2f((uint16_t) (q5[j].w >> 16));
++#pragma unroll
++                        for (int c = 0; c < NC; ++c) {
++                            const float s = fmaf(w0, x0[c].x, fmaf(w1, x0[c].y, fmaf(w2, x0[c].z, w3*x0[c].w)));
++                            acc[j*NC + c] = fmaf(w4, x1[c].x, fmaf(w5, x1[c].y, fmaf(w6, x1[c].z, fmaf(w7, x1[c].w, s))));
++                        }
++                    }
++                }
++                int len = VQ;
++#pragma unroll
++                for (int o = 16; o >= 1; o >>= 1) {
++                    if (len > 1) {
++                        const bool up = lane & o;
++                        const int  h  = len >> 1;
++#pragma unroll
++                        for (int i = 0; i < 16; ++i) {
++                            if (i < h) {
++                                const float snd = up ? acc[i] : acc[i + h], keep = up ? acc[i + h] : acc[i];
++                                acc[i] = keep + __shfl_xor_sync(0xffffffff, snd, o, 32);
++                            }
++                        }
++                        len = h;
++                    } else {
++                        acc[0] += __shfl_xor_sync(0xffffffff, acc[0], o, 32);
++                    }
++                }
++                if (lane % SQ == 0) {
++                    rr[warp][lane/SQ] = acc[0];
++                }
++            }
++            __syncthreads();
++            if (u <= NU && th < V) {
++                float v = 0.0f;
++#pragma unroll
++                for (int w = 0; w < 8; ++w) {
++                    v += rr[hb2*8 + w][th];
++                }
++                const int j = th / NC, c = th % NC;
++                if (!gate) {
++                    if (u*RT + j < E) {
++                        a.y_tmp[c*E + u*RT + j] = v;
++                    }
++                } else if (j == 0) {
++                    a.g_shexp[c] = 1.0f / (1.0f + expf(-v));
++                }
++            }
++            __threadfence();
++            __syncthreads();
++            if (tid == 0) {
++                is_last = atomicAdd(ctr + 6, 1) == (int) gridDim.x - 1;
++            }
++            __syncthreads();
++            if (is_last && warp < NC) {
++                __threadfence();
++                kg_router_top8<1>(a.y_tmp + warp*E, a.wout + warp*8, a.ids + warp*E, a.scale_w);
++            }
++        }
++    }
+     __syncthreads();
+     if (tid == 0) {
+         __threadfence();
+@@ -6578,13 +6714,69 @@ static __global__ void __launch_bounds__(512, MINB) kepler_hc_site_q8r(const kg_
+             ctr[1] = 0;
+             ctr[2] = 0;
+             ctr[3] = 0;
++            ctr[4] = 0;
++            if constexpr (ROUTER) {
++                ctr[5] = 0;
++                ctr[6] = 0;
++            }
+             a.ar.ctr[0] = token;
+             __threadfence();
+         }
+     }
+ }
+ 
+-bool ggml_cuda_kepler_hc_site(ggml_backend_cuda_context & ctx, const kg_hc_site & s, const ggml_cuda_ar_dev_args & ar) {
++static void kg_hc_site_launch(ggml_backend_cuda_context & ctx, const kg_hc_site_args & a, const int nt, const bool router) {
++    const auto & dev = ggml_cuda_info().devices[ctx.device];
++    if (nt == 2) {
++        auto kf = router ? kepler_hc_site_q8r<2, 2, true> : kepler_hc_site_q8r<2, 2>;
++        kf<<<2*dev.nsm, 512, 0, ctx.stream()>>>(a);
++    } else {
++        auto kf = nt == 3 ? kepler_hc_site_q8r<3, 1> : kepler_hc_site_q8r<4, 1>;
++        kf<<<(dev.cc == 370 ? 2 : 1)*dev.nsm, 512, 0, ctx.stream()>>>(a);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
++struct kg_hc_site_pending {
++    bool            active = false;
++    kg_hc_site_args a      = {};
++    int             nt     = 0;
++};
++static kg_hc_site_pending g_kg_hc_site_pending[GGML_CUDA_MAX_DEVICES];
++
++bool ggml_cuda_kepler_hc_site_flush(ggml_backend_cuda_context & ctx) {
++    kg_hc_site_pending & p = g_kg_hc_site_pending[ctx.device];
++    if (!p.active) {
++        return false;
++    }
++    p.active = false;
++    kg_hc_site_launch(ctx, p.a, p.nt, false);
++    return true;
++}
++
++static bool kg_hc_site_router(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const uint4 * W16, const float4 * wsh, float * y_tmp,
++        float * wout, int32_t * ids, const float scale_w, float * g_shexp) {
++    kg_hc_site_pending & p = g_kg_hc_site_pending[ctx.device];
++    if (!p.active) {
++        return false;
++    }
++    if (p.nt != 2 || 4*ggml_cuda_info().devices[ctx.device].nsm < 53 || x->ne[1] != 2 || x->data != p.a.pre || (int64_t) (x->nb[1]/sizeof(float)) != p.a.s_pre_tok || wsh == nullptr) {
++        ggml_cuda_kepler_hc_site_flush(ctx);
++        return false;
++    }
++    p.active    = false;
++    p.a.W16     = W16;
++    p.a.wsh     = wsh;
++    p.a.y_tmp   = y_tmp;
++    p.a.wout    = wout;
++    p.a.ids     = ids;
++    p.a.scale_w = scale_w;
++    p.a.g_shexp = g_shexp;
++    kg_hc_site_launch(ctx, p.a, p.nt, true);
++    return true;
++}
++
++bool ggml_cuda_kepler_hc_site(ggml_backend_cuda_context & ctx, const kg_hc_site & s, const ggml_cuda_ar_dev_args & ar, const bool defer) {
+     constexpr int64_t NE = 2048, HC = 4, F = sizeof(float);
+     const int64_t nt = s.x->ne[1];
+     if (nt < 2 || nt > 4 || kg_ar_dt_fmt() != 0) {
+@@ -6605,7 +6797,7 @@ bool ggml_cuda_kepler_hc_site(ggml_backend_cuda_context & ctx, const kg_hc_site
+     }
+     // within a phase one block's outputs must not be another block's inputs; between the phases the order is that of the graph
+     if (kg_tensors_overlap(s.xn, s.post) || kg_tensors_overlap(s.lo, s.xn) || kg_tensors_overlap(s.silu, s.xn) || kg_tensors_overlap(s.silu, s.lo) ||
+-        kg_tensors_overlap(s.pre, s.xn) || kg_tensors_overlap(s.pre, s.silu) ||
++        kg_tensors_overlap(s.pre, s.xn) ||
+         kg_tensors_overlap(s.post, s.lo) || kg_tensors_overlap(s.post, s.silu) || kg_tensors_overlap(s.post, s.pre)) { // post is written late
+         return false;
+     }
+@@ -6626,6 +6818,7 @@ bool ggml_cuda_kepler_hc_site(ggml_backend_cuda_context & ctx, const kg_hc_site
+     const auto in_place = [&](const ggml_tensor * t) { return t->data == s.residual->data; };
+     a.cross_block = kg_tensors_overlap(s.x, s.post) || kg_tensors_overlap(s.x, s.xn) || kg_tensors_overlap(s.inject, s.post) || kg_tensors_overlap(s.inject, s.xn) ||
+         (kg_tensors_overlap(s.residual, s.post) && !in_place(s.post)) || (kg_tensors_overlap(s.residual, s.xn) && !in_place(s.xn));
++    a.pre_on_silu = kg_tensors_overlap(s.pre, s.silu);
+     a.write_x    = !kg_tensors_overlap(s.x, s.post) && !kg_tensors_overlap(s.x, s.xn);
+     a.x          = (float *) s.x->data;
+     a.residual   = (const float *) s.residual->data;
+@@ -6649,13 +6842,10 @@ bool ggml_cuda_kepler_hc_site(ggml_backend_cuda_context & ctx, const kg_hc_site
+     a.scale_lo   = s.scale_lo;
+     a.scale_pre  = s.scale_pre;
+     a.ar         = ar;
+-    const auto & dev = ggml_cuda_info().devices[ctx.device];
+-    if (nt == 2) {
+-        kepler_hc_site_q8r<2, 2><<<2*dev.nsm, 512, 0, ctx.stream()>>>(a);
++    if (defer) {
++        g_kg_hc_site_pending[ctx.device] = { true, a, (int) nt };
+     } else {
+-        auto kf = nt == 3 ? kepler_hc_site_q8r<3, 1> : kepler_hc_site_q8r<4, 1>;
+-        kf<<<(dev.cc == 370 ? 2 : 1)*dev.nsm, 512, 0, ctx.stream()>>>(a);
++        kg_hc_site_launch(ctx, a, (int) nt, false);
+     }
+-    CUDA_CHECK(cudaGetLastError());
+     return true;
+ }
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cuh b/ggml/src/ggml-cuda/kepler-gemv.cuh
+index e8bc0ae91..bff470c84 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cuh
++++ b/ggml/src/ggml-cuda/kepler-gemv.cuh
+@@ -91,7 +91,10 @@ struct kg_hc_site {
+     float gate_in, gate_out, eps, scale_lo, scale_pre;
+ };
+ struct ggml_cuda_ar_dev_args;
+-bool ggml_cuda_kepler_hc_site(ggml_backend_cuda_context & ctx, const kg_hc_site & s, const ggml_cuda_ar_dev_args & ar);
++// defer: check and store only. The next ggml_cuda_kepler_router_f16_topk8 on s.pre launches both in one kernel, or ggml_cuda_kepler_hc_site_flush
++// launches the site alone. Nothing else may be launched in between
++bool ggml_cuda_kepler_hc_site(ggml_backend_cuda_context & ctx, const kg_hc_site & s, const ggml_cuda_ar_dev_args & ar, bool defer = false);
++bool ggml_cuda_kepler_hc_site_flush(ggml_backend_cuda_context & ctx); // false: nothing was pending
+ 
+ // Fused F16 MoE router [2048 x 256] + late-softmax top-8 (+ optional 257th shexp gate row, NC = 1..4) on Kepler (KG_ROUTER_F16, default on)
+ bool ggml_cuda_kepler_router_f16_topk8(ggml_backend_cuda_context & ctx, const ggml_tensor * W, const ggml_tensor * x,
+-- 
+2.39.5
+

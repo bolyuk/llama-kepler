@@ -1,0 +1,72 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index dbc1d6200..4b48f2762 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2512,7 +2512,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         return true;
+     }
+ 
++    // experiment (PLAN A6): rounds without a draft after an unsure token
++    int g_row = -1, g_rows = 0, g_nd = 0, g_na = 0; bool g_head = false; float g_p1 = 0.0f, g_pt = 1.0f; int64_t g_t = 0;
++    float g_target_p() { // probability of the token the target picked last, over the candidates that came to the host
++        auto * c = params.ctx_tgt;
++        const llama_token * ids = nullptr; const float * l = nullptr; int32_t k_exact = 0;
++        const int32_t n_top = llama_get_logits_topk_ith(c, g_row, &ids, &l, &k_exact);
++        if (l == nullptr || n_top <= 0) { return 1.0f; }
++        const uint32_t n = n_top;
++        float mx = l[0]; for (uint32_t i = 1; i < n; ++i) { mx = std::max(mx, l[i]); }
++        double sum = 0; for (uint32_t i = 0; i < n; ++i) { sum += exp((double) l[i] - mx); }
++        return (float) (1.0/sum);
++    }
++    void g_round() {
++        static const bool log = getenv("KG_GATE_LOG") != nullptr;
++        const int64_t t = ggml_time_us();
++        if (log && g_t > 0) {
++            fprintf(stderr, "MTPG %d %d %d %d %.4f %.4f %d\n", g_head ? 1 : 0, g_rows, g_nd, g_na, g_p1, g_pt, (int) (t - g_t));
++        }
++        g_t = t; g_p1 = 0.0f; g_head = false; g_nd = 0; g_na = 0;
++        g_pt = g_target_p();
++    }
++
+     bool process(const common_batch & batch_in) override {
++        g_row = -1; g_rows = (int) batch_in.size(); if (g_rows > 8) { g_t = 0; }
+         if (batch_in.size() <= 0) {
+             return true;
+         }
+@@ -2733,6 +2756,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     }
+ 
+     void draft(common_speculative_draft_params_vec & dparams) override {
++        g_round();
++        static const float gate_pt = getenv("KG_MTP_GATE_PT") ? (float) atof(getenv("KG_MTP_GATE_PT")) : 0.0f;
+         auto & ctx_dft = params.ctx_dft;
+ 
+         batch.clear();
+@@ -2772,6 +2797,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 }
+             }
+ 
++            if (g_pt < gate_pt && !dp.result_q && merge_catchup && (!defer_on[seq_id] || defer_n[seq_id] <= 12)) {
++                sam_used[seq_id] = true; // keeps the deferred rows
++                continue;
++            }
++
+             n_drafting++;
+             drafting[seq_id] = true;
+ 
+@@ -2883,6 +2913,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 // add drafted token for each sequence
+                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+ 
++                if (i == 0) { g_p1 = cur_p->data[0].p; g_head = true; }
+                 // only collect very high-confidence draft tokens
+                 if (cur_p->data[0].p < params.p_min) {
+                     drafting[seq_id] = false;
+@@ -2968,6 +2999,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     }
+ 
+     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
++        g_row = n_accepted; g_na = n_accepted; g_nd = g_rows - 1;
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+             return;
+         }
