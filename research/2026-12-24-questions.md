@@ -34,7 +34,7 @@ Rules for the answer: say for each claim whether it was measured on Kepler, on a
   what a Kepler card reaches when it reads (~4.6 GB/s here)? Request size and number of outstanding reads of `ld.global.cv`?
 
 ## 5. Context beyond 100k without losing speed
-- 6.4 MiB per 1k tokens (both cards), VRAM is full at 102400. Sparse attention reads ~2051 selected cells per layer and token (544 bytes per cell, layer and card).
+- 6.4 MiB per 1k tokens and card, VRAM is full at 102400. Sparse attention reads ~2051 selected cells per layer and token (544 bytes per cell, layer and card).
 - Measured: 2 x 2051 cells zero copy from pinned RAM take 0.39 ms per layer with both cards at once (5.6 GB/s per card).
 - Q5.1: How old are the cells that indexer-based sparse attention selects in long chats or code (share outside the newest 100k)? Known caching / tiering schemes?
 - Q5.2: Published quality of q4 or mixed K/V formats for indexer-based sparse attention (keys and values apart)?
