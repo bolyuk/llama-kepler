@@ -40,8 +40,8 @@ Checked against our code and RESULTS on 2026-12-23. "Measure" = the named check 
 | suffix window 32768 | **done**, 0097 |
 | suffix drafts off with probabilistic drafting | true; probabilistic is within noise of greedy (RESULTS), left alone |
 | `kg_ar_dt_exchange` waits without a limit; the watchdog sends SIGTERM only | **done** in the watchdog, 2026-12-23: SIGKILL after 10 s, hang detection over `/slots`. Tested with a frozen server: restarted. The wait itself is unchanged |
-| does 0067 still need the reset of the graph cache on prefill | open |
-| `KG_HC_FUSE_DEPS` back in, so texts do not depend on the memory layout there | open, low priority; it was neutral in speed |
+| does 0067 still need the reset of the graph cache on prefill | left in (2026-12-24): it is a correctness fix (garbage and wrong acceptance without it) and costs one graph capture per prompt |
+| `KG_HC_FUSE_DEPS` back in, so texts do not depend on the memory layout there | left out (2026-12-24): neutral in speed, no wrong results without it |
 | int16 wire turns NaN into 0 | **fixed**, 0104 |
 | window of the draft head after a step back of more than 4096 tokens: it only has the first 1024 and the new ones | true from reading, left alone: the head then sees the first 1024 and the new tokens. Even 2048 instead of 4096 costs only 0.4 t/s (RESULTS), the state of the missing tokens would need a new prefill |
 | gates used one 16k chunk of code | true; use code + prose + Russian and an error over chunks. Floor of a change in rounding order: 0.0012-0.0016 |
