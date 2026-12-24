@@ -1,12 +1,155 @@
 # llama-kepler
 
-llama.cpp on Tesla K40 / K80 (Kepler, driver 470, CUDA 11.8 toolkit): a **patch series** on top of a pinned
-upstream commit, plus Kepler-specific kernels and the benchmark harness. Not a fork: rebase = re-apply `patches/`.
+A reproducible **patch series**, custom CUDA kernel suite, profiler, and benchmark harness for running modern LLMs on **NVIDIA Kepler GPUs** (**Tesla K40 / K80**, `sm_35` / `sm_37`, Driver `470.x`, CUDA `11.8`) on top of [`llama.cpp`](https://github.com/ggml-org/llama.cpp).
 
-- `build.sh <src> [commit]` — clone/checkout, `git am patches/*`, configure + build (flags explained inside).
-- `patches/` — `git format-patch` output from the `kepler` branch. Revert = drop a patch and rebuild.
-- `bench/` — standalone kernels/benchmarks (`gemv_q4k.cu`, `bw.cu`), per-token op profiler (`prof.py`).
-- `tools/gpu-watchdog.sh` — logs temp/power/clocks; stops all GPU jobs at 82 °C (SIGKILL after 10 s), restarts a hung llama-server; `gpu-watchdog-test.sh` checks its logic with stubs in an own PID namespace.
-- `RESEARCH.md` — ideas from outside the repo (papers, other engines), ranked, with first steps; not measured yet.
-- `RESULTS.md` — every measurement, baseline first. A kernel change only lands if it beats the baseline and
-  passes `test-backend-ops` against the CPU backend.
+Rather than maintaining a diverging fork, `llama-kepler` is structured as an ordered series of `git format-patch` commits (`patches/0001..0109`) applied cleanly on top of a pinned upstream `llama.cpp` commit (`1c67757`). Any individual change can be inspected, toggled via environment variable, or reverted cleanly.
+
+---
+
+## Headline Results
+
+Measured on **2× Tesla K40** (24 GB VRAM total, ECC off, stock `875 / 3004 MHz`, PCIe Gen3 x8, **no P2P**) running **Qwen4-35B-A3B** (33.1 GB GGUF, 56.4B total params including CPU-resident n-gram embeddings; 40 layers: 30 Gated DeltaNet + 10 sparse attention with indexer, 256 MoE experts top-8 + shared expert, 1-layer MTP draft head):
+
+| Metric | Start (`2026-12-15`, stock / initial) | Current (`patches 0001–0109`) | Gain |
+|---|---:|---:|---:|
+| **`llama-server` decode (MTP, short ctx)** | ~28.0 t/s *(no MTP)* | **~74.4 t/s** *(23.5 ms/round, 1.75 tok/round)* | **~2.65×** |
+| **`llama-server` decode after 98k prompt** | OOM | **~68.9 t/s** | — |
+| **Plain decode (`llama-bench tg128`, no MTP)** | ~27.5 t/s *(stock)* / 35.1 *(layer split)* | **~55.3+ t/s** | **~2.0×** |
+| **Prompt processing (`pp4096`, `-ub 1024`)** | 143 t/s *(pp512)* | **~398 t/s** *(~355 t/s over full 98k prompt)* | **~2.8×** |
+| **Max context in 24 GB VRAM (`q8_0` K/V)** | 32k | **102,400 tokens** *(12.06 / 12.2 GB per card)* | **3.2×** |
+
+Every landed patch is verified on hardware with alternating A/B benchmarks, `test-backend-ops`, paired KLD / ΔNLL checks against the measured noise floor, and byte-identical greedy output checks (MD5) where lossless. See [`RESULTS.md`](RESULTS.md) for the complete measurement log.
+
+---
+
+## Target Hardware & Software Requirements
+
+Kepler (`sm_35` / `sm_37`) lacks `dp4a`, Tensor Cores, FP162 math, cooperative groups, and modern CUDA toolkits. `llama-kepler` is built specifically around those constraints:
+
+- **GPUs:** NVIDIA Kepler (`cc 3.5` / `cc 3.7` — e.g. Tesla K40m, K40c, K80). Built with `-DCMAKE_CUDA_ARCHITECTURES=35`; `sm_35` SASS executes natively on `cc 3.7` as well. **ECC off** is strongly recommended for both bandwidth and VRAM capacity.
+- **Driver & Toolkit:** NVIDIA Driver **470.x** (final Kepler branch) + **CUDA 11.8 Toolkit** (final toolkit supporting `sm_35`).
+- **Reference Test Rig:** Dual Tesla K40 (`K40m` GK110B `cc 3.5` + `K40c` GK210 `cc 3.7`), PCIe Gen3 x8 each, **no P2P** (`cudaDeviceCanAccessPeer == 0`), Intel Xeon E3-1220 v2 (4 cores, AVX/F16C, no AVX2/FMA), 16 GB DDR3.
+
+---
+
+## What Made the Difference
+
+### 1. Kepler-Specific Quantized GEMVs & Weight Layouts
+- **Custom `sm_35` quantized GEMVs** (`q4_K`, `q5_K`, `iq4_xs`, `q6_K`) avoiding slow integer unpack sequences where Kepler's `PRMT`/`LOP`/`SHR` pipes are 2–3× narrower than `FFMA`.
+- **Row-repacked `q8_0` (`q8r`, `0029`) & multi-column `q8r_t2` (`0057`):** eliminates stack spills (`STACK:0 LOCAL:0`) and keeps `x` in registers across persistent row groups; sibling GEMVs grouped in single launches (`0070`, `0108`).
+- **K-split `q6_K` `lm_head` (`0056`):** cuts 2-token verify `lm_head` on K40m from `2868 µs` to `1880 µs`.
+- **Register-resident MoE expert kernels (`0107`):** keeps input `x` in registers and unpacks 4 scales at once with zero extra VRAM.
+
+### 2. Multi-GPU Tensor Split without P2P
+- **In-kernel PCIe host-staging AllReduce (`0034`, `0060`):** low-latency 8 KB decode AllReduce over pinned host memory using `ld.global.cv` acquire semantics (no P2P required).
+- **Deferred AllReduce fusion (`0046`):** merges the AllReduce wait directly into the subsequent hyper-connection update + RMSNorm kernel.
+- **Int16 prefill AllReduce wire (`0092`, `0104`):** halves PCIe traffic on prompt batches (+5.4% prefill) with NaN-safe conversion.
+
+### 3. Kernel Fusions & Pre-Volta CUDA Graphs
+- **CUDA Graphs on Kepler (`GGML_CUDA_GRAPHS_PRE_VOLTA=1`):** per-`n_tokens` decode graph cache (`0058`, `0067`), LRU executable cap (`0076`), and device-resident token updates (`0046`) so graphs replay without host stalls.
+- **Layer-island fusions:**
+  - Entire hyper-connection site (`AR + hc_post + norm + hc_pre`) in one launch (`0040`, `0046`, `0105`, `0109`).
+  - Fused F16 MoE router + late-softmax top-8 (`0061`, skips 248 `expf`s, 100.0% top-1 match).
+  - Gated DeltaNet epilogue (`0042`), MoE tail (`0045`), and cold-I-cache launch geometry tuning (`0081`, `0089`).
+
+### 4. Speculative Decoding (MTP + SAM) & Logits Pruning
+- **2-bit bit-plane sketch for `lm_head` (`0041`, `0051`, `0062`):** screens the 248k vocabulary using `popc` bit-planes and runs exact `q6_K` rescoring on top candidates (`+4–6%` end-to-end, `100.0%` top-1 agreement).
+- **GPU top-M logits transfer & CPU prefilter (`0036`, `0052`–`0054`):** avoids copying full 248k-float logits rows over PCIe on every verify/draft step.
+- **Zero-GPU-cost Suffix Automaton (`SAM`) + 1-step MTP hybrid (`0068`, `0097`):** up to 131k-token window; yields 75–85+ t/s on verbatim code edits / repetitive patterns while staying byte-identical.
+
+### 5. 100k Context in 24 GB VRAM & Fast Prefill
+- **Compact QSA indexer cache & cell-list attention (`0082`–`0088`, `0102`):** unlocks `-c 102400` with `q8_0` K/V on dual K40s.
+- **Prefill acceleration:** grouped expert GEMM (`0014`, `0044`, `0090`), register-tiled sparse prefill attention & indexer (`0093`, `0094`), transposed-weight cuBLAS SGEMMs (`0099`, `0100`), and branchless/division-free `hc_post` (`0101`).
+
+---
+
+## Quick Start
+
+### 1. Build
+
+```bash
+# Clones llama.cpp (if needed), checks out pinned commit 1c67757,
+# applies patches/0001..0109, and builds with CUDA 11.8 for sm_35.
+CUDA=/opt/llm/cuda-11.8 ./build.sh /path/to/llama.cpp
+```
+
+> **CPU flags note:** `build.sh` disables AVX2/FMA/BMI2 (`-DGGML_NATIVE=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_BMI2=OFF`) for older Ivy Bridge / Sandy Bridge hosts. On Haswell+ hosts, enable `-DGGML_NATIVE=ON` for faster CPU embedding lookups and sampling.
+
+### 2. Run (`llama-server` on 2× Tesla K40)
+
+```bash
+GGML_CUDA_GRAPHS_PRE_VOLTA=1 \
+KG_MTP_SKETCH=1 \
+KG_Q8R_EXACT=0 \
+./build-sm35/bin/llama-server \
+  -m /path/to/Qwen4-35B-A3B.gguf \
+  -sm tensor -ts 50/50 -ngl 99 -fa 1 \
+  -ot per_layer_token_embd=CPU \
+  -c 102400 -ub 1024 \
+  -ctk q8_0 -ctv q8_0 \
+  --spec-type draft-mtp --spec-draft-n-max 1 --spec-draft-n-ubatch 128 \
+  --host 0.0.0.0 --port 8080
+```
+
+> **Short-context / 16 GB+ headroom:** omit `-c 102400` (e.g. use `-c 32768`) if you do not need 100k context or want room for higher `KG_GRAPH_MAX_INST` / multi-draft experiments.
+
+### 3. Key Runtime Environment Variables
+
+Most optimizations are enabled by default and can be A/B-tested or disabled individually:
+
+| Variable | Default | Description |
+|---|---:|---|
+| `GGML_CUDA_GRAPHS_PRE_VOLTA` | `0` | Set to `1` to enable CUDA Graphs on Kepler (`sm_35`/`sm_37`). |
+| `KG_MTP_SKETCH` | `0` | Set to `1` to enable bit-plane sketch `lm_head` on the MTP draft head (`0041`, `0051`). |
+| `KG_TARGET_SKETCH` | `1` | 2-bit bit-plane sketch + exact rescore for target `lm_head` (`0062`). Set `0` to disable. |
+| `KG_Q8R_EXACT` | `0` | Row-repacked `q8_0` fast path (`0029`, `0057`, `0070`). |
+| `KG_ROUTER_F16` | `1` | Fused F16 MoE router + late-softmax top-8 (`0061`). |
+| `KG_HC_FUSE` | `1` | Single-launch hyper-connection site fusion (`0105`, `0109`). |
+| `KG_MTP_SAM` | `1` | Zero-GPU Suffix Automaton drafter alongside 1-step MTP (`0068`, `0097`). `KG_MTP_SAM_MIN` sets min match length (default `12`). |
+| `KG_LOGITS_TOPM` | `64` | Per-card GPU top-M logits transfer for verify (`0054`). Set `0` to copy full rows. |
+| `KG_GRAPH_CACHE` | `1` | Per-`n_tokens` decode graph cache (`0058`). |
+| `KG_GRAPH_MAX_INST` | `120` | Max cached `cudaGraphExec_t` per device (`0076`; `0` = unlimited). |
+
+---
+
+## Notable Negative Results (Saved You the Time)
+
+Documented with full numbers in [`BRIEF.md`](BRIEF.md) and [`RESULTS.md`](RESULTS.md):
+
+- **Hand-patched Kepler SASS control words:** `+22–27%` on synthetic int/FFMA microbenchmarks, `0%` end-to-end.
+- **2-token MoE expert deduplication:** consecutive tokens share only 3–4 of 8 experts; dedup kernels lost `-3%` due to extra `x` traffic.
+- **Texture unit / BC4 expert dequantization:** `8–10%` slower on `q8`; BC4 rejected by driver 470 in this path.
+- **CPU-relay AllReduce / GDRCopy / wider vectors:** slower or neutral vs in-kernel host-staging polling on 8 KB decode payloads.
+- **Requantizing `q8_0` dense layers to K-quants:** slower on Kepler because integer unpacking costs ~3× the FMAs.
+- **F16 / BF16 decode AllReduce wire:** BF16 failed KLD (`0.026`); FP16 was KLD-clean but only `+0.3–0.5%` end-to-end because K40m is on the critical path.
+- **Multi-step drafters (`DFlash2`, `ngram-mod`, multi-step tuned MTP heads):** acceptance too low on the target model; 3–4 token verify on Kepler costs 1.5–2× a 2-token pass.
+
+---
+
+## Repository Layout
+
+| Path | Purpose |
+|---|---|
+| [`build.sh`](build.sh) | Clones `llama.cpp`, checks out pinned commit, applies `patches/*.patch`, builds for `sm_35`. |
+| [`patches/`](patches/) | Ordered `git format-patch` series (`0001`–`0109`) on top of upstream `llama.cpp`. |
+| [`bench/`](bench/) | Standalone Kepler CUDA microbenchmarks, A/B scripts, and `kprof3.cpp` (`LD_PRELOAD` per-kernel GPU timer for rigs where `nvprof` / Nsight fail). |
+| [`tools/`](tools/) | `gpu-watchdog.sh` (thermal guard at 82 °C + `/slots` hang recovery), `spillgate.py` (verifies `STACK:0 LOCAL:0` across PTX/SASS builds), KLD/bit-flip helpers. |
+| [`BRIEF.md`](BRIEF.md) | One-page architecture, results, and negative-results summary. |
+| [`RESULTS.md`](RESULTS.md) | Full chronological log of every benchmark, KLD check, and rejected experiment. |
+| [`PLAN.md`](PLAN.md) | Active engineering roadmap and open optimization items. |
+| [`DONE.md`](DONE.md) | Completed and closed queue items with measurements. |
+| [`TOTEST.md`](TOTEST.md) | Unverified hypotheses and first-check criteria. |
+
+---
+
+## Verification & Quality Gates
+
+- **Correctness:** every kernel change must pass `test-backend-ops` against the CPU reference and maintain zero local/stack register spills (`tools/spillgate.py`, `STACK:0 LOCAL:0`).
+- **Output parity:** lossless optimizations are verified for byte-identical greedy output (`md5sum`) and identical draft/accept counters in `llama-server`.
+- **Quantization / approximation gates:** lossy optimizations (sketch `lm_head`, F16 router, `q8_0` K/V, int16 prefill wire) are gated by paired KLD + ΔNLL measurements on multi-domain text (code, English, Russian) against the measured noise floor.
+
+---
+
+## Upstream & Licensing
+
+The patch series in `patches/` applies to [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (MIT License).
