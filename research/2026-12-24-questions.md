@@ -9,7 +9,7 @@ Rules for the answer: say for each claim whether it was measured on Kepler, on a
 
 ## 1. Expert GEMV: bound by the number of instructions (largest gap, ~4.6 ms of a round)
 - Measured: with all weights in the texture cache the kernels are only 5 % faster, so loads and latency do not matter. iq4_xs needs 14 PRMT-class + 8 PRMT + 8 FMA per 8 weights
-  (3.5 instructions per weight at best, ~4.5 in the kernel), q4_K 1.4 integer operations + 1 FMA per weight plus the scales.
+  (3.5 instructions per weight at best, ~4.2 in the kernel), q4_K 1.4 integer operations + 1 FMA per weight plus the scales.
 - Already done (0107): x in registers, raw prmt, common unpacking of the scales. Tried and slower: byte -> two weights through a texture or a table in shared memory.
 - Q1.1: Fewer operations per weight for a 16-entry non-linear codebook of signed bytes on Kepler: a lossless re-coding of the nibbles that saves the select step (two 8-entry PRMT lookups +
   one select PRMT today)? SIMD video instructions (vadd4, vmin4, vabsdiff4) and their real throughput on GK110?
@@ -27,9 +27,11 @@ Rules for the answer: say for each claim whether it was measured on Kepler, on a
   per layer with the reference input, paired replicates, median instead of mean?
 - Q3.2: How many tokens / texts are needed to see a difference of 0.001 in KLD with such a floor?
 
-## 4. FP32 multiply-add with a biased integer trick
-- 0064 decodes int8 with a float bias. Adding the bias back costs FADDs; leaving it to the end costs ~1.5e-4 relative error.
-- Q4.1: Exact or almost exact ways to cancel the bias (sum of x per block, two-sided bias, error-free transformation once per row)?
+## 4. Exchange between the cards inside a kernel
+- 4096 floats each way through pinned host memory from inside a kernel: 9.7-10 us (data, fence, 4 flags, read), 5 us for 256 floats. Every hyper-connection site waits for it.
+- Tried: the number of the exchange inside every float4 instead of flags (faster up to 1024 floats, slower at 4096), one flag per warp (-0.9 us), int8 / int16 / FP16 wire.
+- Q4.1: Best known latency for ~16 KB each way between two PCIe GPUs without peer-to-peer, both kernels running? Does a write-combined or huge-page host buffer change
+  what a Kepler card reaches when it reads (~4.6 GB/s here)? Request size and number of outstanding reads of `ld.global.cv`?
 
 ## 5. Context beyond 100k without losing speed
 - 6.4 MiB per 1k tokens (both cards), VRAM is full at 102400. Sparse attention reads ~2051 selected cells per layer and token (544 bytes per cell, layer and card).
@@ -38,7 +40,7 @@ Rules for the answer: say for each claim whether it was measured on Kepler, on a
 - Q5.2: Published quality of q4 or mixed K/V formats for indexer-based sparse attention (keys and values apart)?
 
 ## 6. Launch overhead and one persistent kernel
-- ~3.5 us per launch boundary, 666 launches per round on the K40m. One kernel per hyper-connection site saved 1 %.
+- ~3.5 us per launch boundary, ~640 launches per round on the K40m. One kernel per hyper-connection site saved 1 %.
 - Q6.1: Is there any working example of a persistent kernel for a whole transformer layer on a GPU without cooperative launch? How were register limits and
   the different grid shapes handled?
 - Q6.2: Driver 470 settings that shorten the gap between captured-graph nodes on Kepler?
