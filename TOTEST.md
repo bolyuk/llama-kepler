@@ -26,9 +26,9 @@ Checked against our code and RESULTS on 2026-12-23. "Measure" = the named check 
 | Q5-A union of the cell lists of neighbouring queries | its premise (75 % of the time is K/V decoding) does not fit our count: ~4.5-6 bytes of shared memory per FMA is the limit | **closed 2026-12-23**: 1.4 / 1.9 / 2.7, no gain (RESULTS) |
 | Q4-A hot experts: decode once + SGEMM | the experts are skewed enough (59-67 % of the pairs in full tiles of 64), but cuBLAS is not faster than our kernel there | **closed**, RESULTS |
 | Q9-4 hot experts in Q4_K (~47 MiB) | top 50 cover 76-82 % of the second half of the same text | at most ~1.5 % per round and two formats in one tensor: not planned |
-| Q9-3 hc_post + norm in one prefill kernel, -40..-60 ms | plausible, estimate only | after the two above |
+| Q9-3 hc_post + norm in one prefill kernel, -40..-60 ms | plausible, estimate only; 0101 already made hc_post cheaper | open |
 | Q9-1 one cell list for all verify tokens | changes the result, needs a KLD run | later |
-| Q9-5 integer divisions in hot kernels | check the SASS | cheap, open |
+| Q9-5 integer divisions in hot kernels | found in hc_post of prompt batches | **done**, 0101, +4.0 % |
 | Q8a GDRCopy with two relay threads | a half-size wire cut the AllReduce alone 29.4 -> 17.8 us and gave +0.3 % end to end on decode; also needs a kernel module | low priority |
 | Q7 | low return | not planned |
 | Q1, Q3, Q8b, Q8c | the report found nothing, same as we did | closed |

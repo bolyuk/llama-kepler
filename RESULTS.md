@@ -2213,6 +2213,48 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Same settings and test as before: 98k prompt 305 -> **276 s (355 t/s)**, then 57.4 -> **64.4 t/s**, needle found, text md5 `fce3d510`; 6 prompts 70.1 t/s, 40 of 40
   varied requests, 12066 of 12206 MiB, at most 73 C. Live service after the start: 70.3 t/s, same texts.
 
+### 0105: one launch per hyper-connection site in the 2-token round, +0.9 % (`ab149.sh`, `ab151.sh`, 2026-12-24)
+- A site was four launches: AllReduce + hc_post + rms_norm, hc_down (+ scale + silu), hc_up, hc_pre. `kepler_hc_site_q8r<2>` does all of it, one block per
+  SMX, the blocks wait for each other at two grid-wide points (`kg_grid_wait`, counters in `KG_AR_DT_CTR_INTS`). Only for 2-token batches. `KG_HC_SITE=0` = old.
+- Microbenches (`bench/hc/`), us per site, cold = other weights in between:
+
+| | K40m | K40c |
+|---|---|---|
+| hc_down + hc_up as two launches -> one, 2 tokens, cold (`hcfuse.cu`) | 46.9 -> 43.4 | 42.6 -> 43.2 |
+| whole site, cold (`hcsite2.cu`, both cards at once) | 67.3 -> **59.3-60.5** | same (they wait for each other) |
+| whole site, warm | 62.5 -> **57.0** | |
+
+- Outputs bit-identical. The pair alone gains nothing with 3 tokens; an L2 prefetch while waiting for the other card and 3-4 blocks per SMX on the K40c: nothing.
+- Fused version first was slower than separate launches (55 vs 43 us): every warp read the 2 KB silu vector with plain global loads = an L2 hot spot
+  (480 warps, 14 us). One uncached read per block into shared memory fixed it.
+- Exchange through host memory inside a kernel (`arsmall.cu`): 2.9 us for flags only, ~5 us up to 1024 floats, 7.4-7.9 for 2048, 10-11 for 4096. A launch boundary adds ~3.5 us.
+- Model: 6 prompts off / on / on / off 70.26 / **70.72 / 70.80** / 70.02 t/s, same texts. KLD on vs off 0.000000 (max 0.000055), same top 1 100 %. -6 MiB, 72 C at most.
+- Profile per round at 1k: K40m 22.16 -> 22.08 ms with 789 -> 666 launches, K40c 21.53 -> 20.62 ms (less waiting in the AllReduce).
+  With `GGML_CUDA_DISABLE_GRAPHS=1` the K40c flushes its pending AllReduce before the fusion, so a profile shows the old four launches there.
+
+### Negative: hyper-connection chain split between the cards (`bench/hc/hcsplit.cu`, 2026-12-24)
+- Today both cards compute the same hc_down / hc_up. Half the rows per card plus a small exchange: 46.5-47 us against 43.6 of the production
+  pair. The bytes saved are worth less than the extra exchange. Per-warp 4-byte writes to host memory made it 56 us at first; one block has to collect them. Closed.
+
+### Negative: MTP head A1 from the Colab pilot (`ab150.sh`, 2026-12-24)
+- `pilot_head_A1_delta.zip` (sha256 checked) grafted onto the production Mix-33G, build 0105. t/s for code / English / Russian prompts:
+
+| head, drafts | no thinking | thinking |
+|---|---|---|
+| stock, 1 | 81.2 / 72.4 / 71.7 | 76.8 / 72.5 / 71.7 |
+| A1, 1 | 80.8 / 72.0 / 72.3 | 76.5 / 72.3 / 72.5 |
+| A1, 2, limit 0.85 | 83.1 / 71.2 / 71.2 | 76.6 / 71.0 / 71.5 |
+| A1, 2, limit 0.75 | 83.7 / 70.2 / 70.6 | - |
+| A1, 2, always | **85.1** / 65.9 / 65.8 | - |
+- One draft: the same as the stock head (stock repeated: Russian 71.6). Two drafts help code only, +2-5 %, and cost 1-9 % elsewhere. **Not in production.**
+- A round is 24.2 ms with one and 32.5 ms with two drafts, so the second draft pays only when both are accepted with p > ~0.67. A cheaper 3-token verify would help every head.
+
+### Correction: how much the KLD numbers can tell (2026-12-24)
+- The sensitivity map on Colab finds that ANY tiny change in layer 0 gives KLD ~0.018-0.022 on its chat text: rounding is amplified through the expert selection.
+  A difference below the floor of the same text and path is not a difference between formats.
+- On our 6 x 2048 text the floor is at most 0.0056 (all production kernels and q8_0 K/V against the reference, above). So the Q4_K gate/up at 0.0185-0.0201 are real, but
+  **0.0185 with the imatrix against 0.0196-0.0201 without is not an established gain.** Every KLD comparison of formats needs a replicate with flipped low bits next to it.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

@@ -4,7 +4,7 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-23, patches up to 0104)
+## Status (2026-12-23, patches up to 0105)
 - **0083-0088: 100k context** with K/V q8_0 (`-c 102400`), long prompts 200-208 t/s, decode 69.0-69.5 t/s (f16: 70.1), 55.4 t/s at 98k depth.
 - **0081: server MTP 70.3 t/s**, 25.0 ms per round (6 prompts), 71.0 with Q4_K experts (24 prompts).
 - 0073: server MTP 66.2 t/s (6 prompts, `bench/head_test.py`; 64.9 before).
@@ -202,7 +202,8 @@ q8r and experts share the GEMV budget): they do not add up.
       shexp gate) in as few kernels as possible; 1255 kernels/token x ~2.2 us + mirrored small ops ~5 ms are the target.
       Island list (research v2, estimates to verify; total 1255 -> ~450-575 launches, -3.1..-4.0 ms d0 / -4.1..-5.0
       d8192 -> ~54-57 t/s plain):
-      1. AR bridge x80: AR + hc_post + rms_norm + hc_down_inject (+scale+silu) + hc_up + hc_pre as one kernel of 30
+      1. **[x] 2026-12-24: 0105 for the 2-token round, +0.9 %** (15 blocks, no work queue, two grid waits; RESULTS). The estimate below was too high. Original item:
+         AR bridge x80: AR + hc_post + rms_norm + hc_down_inject (+scale+silu) + hc_up + hc_pre as one kernel of 30
          CTAs x 256 threads (`__launch_bounds__(256, 2)`, target <= 112 regs/thread and <= 24 KB smem/block, `STACK:0`,
          guaranteed co-resident on both cards; monotonic `work_idx` + `phase_done[]` + device-memory `g_epoch` for
          `cudaGraphExec` safety without cooperative launch); producer of the AR input (wo / ssm_out / moe tail) writes the

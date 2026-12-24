@@ -1,0 +1,721 @@
+From fe63b28976acf851f51efdf86df0670281d0ea07 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 24 Dec 2026 00:18:53 +0000
+Subject: [PATCH] cuda : Kepler: one launch per hyper-connection site (2
+ tokens)
+
+AllReduce + hc_post + rms_norm, hc_down + silu and hc_up + HC_PRE run as one
+kernel of 2 blocks per SMX with counters in device memory between the phases.
+The blocks that do not take part in the exchange hold their first weights
+meanwhile. Bit-identical to the three kernels. KG_HC_SITE=0 restores them.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/allreduce.cu    |   4 +-
+ ggml/src/ggml-cuda/allreduce.cuh   |   1 +
+ ggml/src/ggml-cuda/fusion.cu       | 187 +++++++++-----
+ ggml/src/ggml-cuda/kepler-gemv.cu  | 378 +++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/kepler-gemv.cuh |  12 +
+ 5 files changed, 521 insertions(+), 61 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index f2adbe915..ad521a251 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -648,8 +648,8 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+         for (size_t i = 0; ok && i < n_devices; ++i) {
+             ggml_cuda_set_device(p->devices[i]);
+             ok = p->dt_buf[i].alloc((size_t) 2 * KG_AR_DT_MAX_ELEMS * sizeof(float)) == cudaSuccess &&
+-                 cudaMalloc(reinterpret_cast<void **>(&p->dt_ctr[i]), 3*sizeof(int)) == cudaSuccess &&
+-                 cudaMemset(p->dt_ctr[i], 0, 3*sizeof(int)) == cudaSuccess &&
++                 cudaMalloc(reinterpret_cast<void **>(&p->dt_ctr[i]), KG_AR_DT_CTR_INTS*sizeof(int)) == cudaSuccess &&
++                 cudaMemset(p->dt_ctr[i], 0, KG_AR_DT_CTR_INTS*sizeof(int)) == cudaSuccess &&
+                  cudaDeviceSynchronize() == cudaSuccess;
+         }
+         if (!ok) {
+diff --git a/ggml/src/ggml-cuda/allreduce.cuh b/ggml/src/ggml-cuda/allreduce.cuh
+index 1f418d6b2..4a9ad0b92 100644
+--- a/ggml/src/ggml-cuda/allreduce.cuh
++++ b/ggml/src/ggml-cuda/allreduce.cuh
+@@ -38,6 +38,7 @@ bool ggml_cuda_ar_allreduce(
+ #define KG_AR_DT_FLAGS      4
+ #define KG_AR_DT_FLAG_INTS  16                                // 64 bytes per flag
+ #define KG_AR_DT_SLOT_INTS  (KG_AR_DT_FLAGS*KG_AR_DT_FLAG_INTS)
++#define KG_AR_DT_CTR_INTS   8                                 // device counters: [3..6] belong to kepler_hc_site_q8r
+ #define KG_AR_DT_MAX_ELEMS  (16*1024)                         // 64 KB of F32 per slot
+ 
+ // wire format for deferred AllReduce (KG_AR_FMT env: 0 = F32 + ld.cv [default], 1 = FP16 + ld.cv, 2 = BF16 + ld.cv)
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index b481fa6cf..8b5ea2d4d 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2138,26 +2138,25 @@ static bool ggml_cuda_moe_tail_enabled() {
+ 
+ // Kepler q8_0 GEMV + SCALE + SILU of a leading view of the scaled result (Qwen4 hc_*_down_inject: the first rows go
+ // through silu into hc_up, the last ones are read later): one launch instead of three
+-static int ggml_cuda_try_fuse_kepler_mm_scale_silu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++static bool ggml_cuda_match_kepler_mm_scale_silu(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i, int * idxs) {
+     static const bool enabled = !getenv("GGML_CUDA_KEPLER_MM_EPILOGUE") || atoi(getenv("GGML_CUDA_KEPLER_MM_EPILOGUE")) != 0;
+     if (!enabled || !cuda_ctx->stream_context().concurrent_events.empty()) {
+-        return 0;
++        return false;
+     }
+     const ggml_op ops[3] = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY };
+-    int idxs[3];
+     int j = i;
+     for (int k = 0; k < 3; ++k, ++j) {
+         while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+             ++j;
+         }
+         if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != ops[k]) {
+-            return 0;
++            return false;
+         }
+         idxs[k] = j;
+     }
+     const int outputs[2] = { idxs[1], idxs[2] };
+     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outputs, 2)) {
+-        return 0;
++        return false;
+     }
+     ggml_tensor * mm    = cgraph->nodes[idxs[0]];
+     ggml_tensor * scale = cgraph->nodes[idxs[1]];
+@@ -2168,11 +2167,11 @@ static int ggml_cuda_try_fuse_kepler_mm_scale_silu(ggml_backend_cuda_context * c
+     const bool q5_as_q8r = src0->type == GGML_TYPE_Q5_K && ggml_cuda_kepler_q5_q8r_eligible(src0);
+     if ((src0->type != GGML_TYPE_Q8_0 && !q5_as_q8r) || src1->ne[1] > 4 || src1->ne[2] != 1 || ggml_get_src_scale(mm, 0) != nullptr ||
+             !ggml_cuda_kepler_gemv_supported(src0, src1, mm, cc)) {
+-        return 0;
++        return false;
+     }
+     if (scale->src[0] != mm || ggml_get_op_params_f32(scale, 1) != 0.0f || scale->type != GGML_TYPE_F32 ||
+             !ggml_are_same_shape(scale, mm) || !ggml_is_contiguous(scale) || ggml_cuda_tensors_overlap(scale, src1)) {
+-        return 0;
++        return false;
+     }
+     // silu reads a contiguous leading part of the scaled vector (a view at offset 0, or all of it)
+     const ggml_tensor * sin = silu->src[0];
+@@ -2181,11 +2180,22 @@ static int ggml_cuda_try_fuse_kepler_mm_scale_silu(ggml_backend_cuda_context * c
+             (sin->ne[1] > 1 && sin->nb[1] != scale->nb[1]) ||
+             silu->type != GGML_TYPE_F32 || !ggml_is_contiguous(silu) || silu->ne[0] != sin->ne[0] ||
+             ggml_cuda_tensors_overlap(silu, scale) || ggml_cuda_tensors_overlap(silu, src1)) {
++        return false;
++    }
++    return true;
++}
++
++static int ggml_cuda_try_fuse_kepler_mm_scale_silu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    int idxs[3];
++    if (!ggml_cuda_match_kepler_mm_scale_silu(cuda_ctx, cgraph, i, idxs)) {
+         return 0;
+     }
++    const ggml_tensor * mm    = cgraph->nodes[idxs[0]];
++    const ggml_tensor * scale = cgraph->nodes[idxs[1]];
++    const ggml_tensor * silu  = cgraph->nodes[idxs[2]];
+     ggml_tensor mm_out = *mm; // the GEMV writes the SCALE result directly
+     mm_out.data = scale->data;
+-    ggml_cuda_kepler_gemv(*cuda_ctx, src0, src1, &mm_out, ggml_get_op_params_f32(scale, 0), (float *) silu->data,
++    ggml_cuda_kepler_gemv(*cuda_ctx, mm->src[0], mm->src[1], &mm_out, ggml_get_op_params_f32(scale, 0), (float *) silu->data,
+         (int) silu->ne[0], (int64_t) (silu->nb[1] / sizeof(float)));
+     return idxs[2] - i;
+ }
+@@ -2502,6 +2512,101 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
+     return idxs[3] - i;
+ }
+ 
++// Kepler: hc_up MUL_MAT (q8r, K = 256) -> gated HC_PRE as one kernel: each warp computes the HC gate rows of one
++// embedding index and reduces xn * sigmoid(gate) over the streams itself. KG_HC_FUSE=0 disables it.
++static int ggml_cuda_match_hc_up_pre(const ggml_cgraph * cgraph, int i) { // returns the node index of HC_PRE or 0
++    static const bool enabled = [] { const char * e = getenv("KG_HC_FUSE"); return e == nullptr || atoi(e) != 0; }();
++    const ggml_tensor * mm = cgraph->nodes[i];
++    if (!enabled || mm->op != GGML_OP_MUL_MAT) {
++        return 0;
++    }
++    int j = i + 1;
++    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
++        ++j;
++    }
++    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_DSV4_HC_PRE) {
++        return 0;
++    }
++    const ggml_tensor * pre = cgraph->nodes[j];
++    const ggml_tensor * w = pre->src[1];
++    if (w != mm && w->view_src != mm) {
++        return 0;
++    }
++    if (ggml_get_op_params_i32(pre, 1) == 0 || !ggml_node_has_n_uses(cgraph, i, 1)) {
++        return 0;
++    }
++    for (int k = i + 1; k < j; ++k) { // a reshape of the gate in between must feed only HC_PRE
++        if (cgraph->nodes[k]->view_src == mm && ggml_node_get_use_count(cgraph, k) != 1) {
++            return 0;
++        }
++    }
++    if (ggml_cuda_tensors_overlap(pre->src[0], pre) || ggml_cuda_tensors_overlap(mm->src[1], pre)) {
++        return 0;
++    }
++    return j;
++}
++
++static int ggml_cuda_try_fuse_hc_up_pre(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    const int j = ggml_cuda_match_hc_up_pre(cgraph, i);
++    if (j == 0) {
++        return 0;
++    }
++    ggml_tensor * mm  = cgraph->nodes[i];
++    ggml_tensor * pre = cgraph->nodes[j];
++    if (!ggml_cuda_kepler_q8r_hc_pre(*cuda_ctx, mm->src[0], mm->src[1], pre->src[0], pre, ggml_get_op_params_f32(pre, 0))) {
++        return 0;
++    }
++    // KG_HC_FUSE_CHECK=1 (graphs off): rerun the unfused MUL_MAT + HC_PRE over the fused result and compare
++    static const bool check = getenv("KG_HC_FUSE_CHECK") != nullptr;
++    if (check) {
++        const int64_t n = ggml_nelements(pre);
++        std::vector<float> f(n), r(n);
++        CUDA_CHECK(cudaMemcpyAsync(f.data(), pre->data, n*4, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
++        ggml_cuda_kepler_gemv(*cuda_ctx, mm->src[0], mm->src[1], mm);
++        ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, pre);
++        CUDA_CHECK(cudaMemcpyAsync(r.data(), pre->data, n*4, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
++        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++        double e = 0, m = 0;
++        for (int64_t k = 0; k < n; ++k) { e = std::max(e, (double) fabsf(f[k] - r[k])); m = std::max(m, (double) fabsf(r[k])); }
++        fprintf(stderr, "hc_up_pre check %-16s: max err %.3e (max %.3e)%s\n", pre->name, e, m, e > 1e-4*m ? "  <-- BAD" : "");
++    }
++    return j - i;
++}
++
++// Kepler: the rest of the hyper-connection site after rms_norm*gamma (node i_mul): hc_down -> scale -> silu -> hc_up -> HC_PRE.
++// With the pending AllReduce and hc_post they run as one kernel (KG_HC_SITE=0 disables it). Returns the index of HC_PRE or 0.
++static int ggml_cuda_try_fuse_hc_site(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i_mul, kg_hc_site & s, const ggml_cuda_ar_dev_args & ar) {
++    static const bool enabled = !getenv("KG_HC_SITE") || atoi(getenv("KG_HC_SITE")) != 0;
++    if (!enabled || s.x->ne[1] != 2) {
++        return 0;
++    }
++    const auto next = [&](int j) {
++        do {
++            ++j;
++        } while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j]));
++        return j;
++    };
++    const int i_down = next(i_mul);
++    int idxs[3];
++    if (i_down >= cgraph->n_nodes || cgraph->nodes[i_down]->op != GGML_OP_MUL_MAT || cgraph->nodes[i_down]->src[1]->data != s.xn->data ||
++        !ggml_cuda_match_kepler_mm_scale_silu(cuda_ctx, cgraph, i_down, idxs)) {
++        return 0;
++    }
++    const int i_up = next(idxs[2]);
++    const int i_pre = i_up < cgraph->n_nodes ? ggml_cuda_match_hc_up_pre(cgraph, i_up) : 0;
++    if (i_pre == 0 || cgraph->nodes[i_up]->src[1]->data != cgraph->nodes[idxs[2]]->data || cgraph->nodes[i_pre]->src[0]->data != s.xn->data) {
++        return 0;
++    }
++    s.w_down    = cgraph->nodes[i_down]->src[0];
++    s.lo        = cgraph->nodes[idxs[1]];
++    s.silu      = cgraph->nodes[idxs[2]];
++    s.w_up      = cgraph->nodes[i_up]->src[0];
++    s.pre       = cgraph->nodes[i_pre];
++    s.scale_lo  = ggml_get_op_params_f32(s.lo, 0);
++    s.scale_pre = ggml_get_op_params_f32(s.pre, 0);
++    return ggml_cuda_kepler_hc_site(*cuda_ctx, s, ar) ? i_pre : 0;
++}
++
+ // Kepler: [SCALE ->] SIGMOID -> SCALE -> HC_POST -> RMS_NORM -> MUL(gamma) (qwen4exp hc_combine + the next hc_mix norm)
+ // as one kernel. KG_HC_FUSE=0 disables it.
+ // with_ar: only fuse together with the AllReduce of HC_POST's x pending for this device (allreduce.cuh); launches
+@@ -2558,6 +2663,21 @@ static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx,
+         if (!pd.active || post->src[0]->data != pd.t->data || ggml_nbytes(post->src[0]) != ggml_nbytes(pd.t)) {
+             return 0;
+         }
++        kg_hc_site site = {};
++        site.x        = post->src[0];
++        site.residual = post->src[1];
++        site.inject   = scale_in != nullptr ? scale_in->src[0] : scale_out->src[0]->src[0];
++        site.gamma    = gamma;
++        site.post     = post;
++        site.xn       = mul;
++        site.gate_in  = scale_in != nullptr ? ggml_get_op_params_f32(scale_in, 0) : 1.0f;
++        site.gate_out = ggml_get_op_params_f32(scale_out, 0);
++        memcpy(&site.eps, norm->op_params, sizeof(float));
++        const int i_pre = post->src[3] == nullptr ? ggml_cuda_try_fuse_hc_site(cuda_ctx, cgraph, i_mul, site, pd.a) : 0;
++        if (i_pre > 0) {
++            pd.active = false;
++            return i_pre - i;
++        }
+         if (!ggml_cuda_op_dsv4_hc_post_rms_norm(*cuda_ctx, post, scale_in, scale_out, norm, mul, &pd.a)) {
+             return 0;
+         }
+@@ -2610,57 +2730,6 @@ static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx,
+ }
+ 
+ 
+-// Kepler: hc_up MUL_MAT (q8r, K = 256) -> gated HC_PRE as one kernel: each warp computes the HC gate rows of one
+-// embedding index and reduces xn * sigmoid(gate) over the streams itself. KG_HC_FUSE=0 disables it.
+-static int ggml_cuda_try_fuse_hc_up_pre(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+-    static const bool enabled = [] { const char * e = getenv("KG_HC_FUSE"); return e == nullptr || atoi(e) != 0; }();
+-    ggml_tensor * mm = cgraph->nodes[i];
+-    if (!enabled || mm->op != GGML_OP_MUL_MAT) {
+-        return 0;
+-    }
+-    int j = i + 1;
+-    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+-        ++j;
+-    }
+-    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_DSV4_HC_PRE) {
+-        return 0;
+-    }
+-    ggml_tensor * pre = cgraph->nodes[j];
+-    const ggml_tensor * w = pre->src[1];
+-    if (w != mm && w->view_src != mm) {
+-        return 0;
+-    }
+-    if (ggml_get_op_params_i32(pre, 1) == 0 || !ggml_node_has_n_uses(cgraph, i, 1)) {
+-        return 0;
+-    }
+-    for (int k = i + 1; k < j; ++k) { // a reshape of the gate in between must feed only HC_PRE
+-        if (cgraph->nodes[k]->view_src == mm && ggml_node_get_use_count(cgraph, k) != 1) {
+-            return 0;
+-        }
+-    }
+-    if (ggml_cuda_tensors_overlap(pre->src[0], pre) || ggml_cuda_tensors_overlap(mm->src[1], pre)) {
+-        return 0;
+-    }
+-    if (!ggml_cuda_kepler_q8r_hc_pre(*cuda_ctx, mm->src[0], mm->src[1], pre->src[0], pre, ggml_get_op_params_f32(pre, 0))) {
+-        return 0;
+-    }
+-    // KG_HC_FUSE_CHECK=1 (graphs off): rerun the unfused MUL_MAT + HC_PRE over the fused result and compare
+-    static const bool check = getenv("KG_HC_FUSE_CHECK") != nullptr;
+-    if (check) {
+-        const int64_t n = ggml_nelements(pre);
+-        std::vector<float> f(n), r(n);
+-        CUDA_CHECK(cudaMemcpyAsync(f.data(), pre->data, n*4, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+-        ggml_cuda_kepler_gemv(*cuda_ctx, mm->src[0], mm->src[1], mm);
+-        ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, pre);
+-        CUDA_CHECK(cudaMemcpyAsync(r.data(), pre->data, n*4, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+-        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+-        double e = 0, m = 0;
+-        for (int64_t k = 0; k < n; ++k) { e = std::max(e, (double) fabsf(f[k] - r[k])); m = std::max(m, (double) fabsf(r[k])); }
+-        fprintf(stderr, "hc_up_pre check %-16s: max err %.3e (max %.3e)%s\n", pre->name, e, m, e > 1e-4*m ? "  <-- BAD" : "");
+-    }
+-    return j - i;
+-}
+-
+ // try and fuse nodes and return the number of nodes to skip
+ // Kepler: called for the first compute node of a graph while an AllReduce is pending (allreduce.cuh)
+ int ggml_cuda_try_fuse_pending_ar(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index d18431e6d..05345691b 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -9,6 +9,7 @@
+ // 8 lanes cover the 128 qs bytes of one block (16 B each), a warp walks 4 blocks per step and R rows at once
+ // (x loads shared between rows, R*16 B of weights in flight per lane).
+ #include "kepler-gemv.cuh"
++#include "allreduce.cuh"
+ 
+ #define KG_NIB2F(t, k) __int_as_float(__byte_perm((t), 0x3F000000u, 0x7044u | ((k) << 8)))
+ #define KG_U2F(v)      (__int_as_float(0x4B000000u | (v)) - 8388608.0f) // exact for v < 2^23
+@@ -6048,3 +6049,380 @@ bool ggml_cuda_kepler_router_f16_topk8(ggml_backend_cuda_context & ctx, const gg
+     CUDA_CHECK(cudaGetLastError());
+     return true;
+ }
++
++// ---------------------------------------------------------------------------------------------------------------------
++// One hyper-connection site in one launch (bench/hcsite.cu). Three phases, a counter in device memory between them:
++//   0  blocks 0..NC-1: AllReduce + hc_post + rms_norm*gamma, the math of kg_ar_hc_post_rms_norm_f32; the other blocks load
++//      their first hc_down rows meanwhile
++//   1  all blocks: rows of hc_down + scale + silu, as kepler_gemv_q8r_t2<16, 2, 1, ...>
++//   2  all blocks: hc_up + HC_PRE, as kepler_gemv_q8r_hc_pre_t2; the first rows are loaded before the wait
++// Bit-identical to the three kernels. The whole grid must be resident at once (2 blocks per SMX by __launch_bounds__), else
++// the waits never end. The last block out resets the counters, so a replayed CUDA graph starts clean.
++struct kg_hc_site_args {
++    float       * x;
++    const float * residual, * inject, * gamma;
++    float       * post, * xn;
++    const char  * Wd, * Wu;
++    float       * lo, * silu, * pre;
++    int64_t       s_inj, s_inj_tok, s_lo_tok, s_silu_tok, s_pre_tok;
++    int           nrows, n_silu;
++    bool          write_x, cross_block;
++    float         gate_in, gate_out, eps, scale_lo, scale_pre;
++    ggml_cuda_ar_dev_args ar;
++};
++
++static __device__ __forceinline__ void kg_grid_wait(int * ctr, const int n) {
++    while (*(const volatile int *) ctr < n) {
++    }
++}
++
++template <int NC>
++static __global__ void __launch_bounds__(512, 2) kepler_hc_site_q8r(const kg_hc_site_args a) {
++    constexpr int NW = 16, RPW = 2, HC = 4, NE = 2048, VP = kg_p2<RPW*NC>::v;
++    __shared__ float  red[2][NW][VP];
++    __shared__ float  nrm[NW][HC];
++    __shared__ float4 sx[NC][64];
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    int * ctr = a.ar.ctr + 3;
++    const int token = kg_ar_dt_token(a.ar);
++    {
++        const int sub = tid & 1, b = tid >> 1, ngroups = (a.nrows + RPW - 1)/RPW;
++        const int64_t rs = 256*34, qoff = 2*256 + 32*b + 16*sub;
++        uint4 pq;
++        half  pd;
++        const auto load = [&](const int row) {
++            const char * rp = a.Wd + (int64_t) min(row, a.nrows - 1)*rs;
++            pd = __ldg((const half *) rp + b);
++            pq = __ldg((const uint4 *) (rp + qoff));
++        };
++        load(blockIdx.x*RPW);
++
++        if ((int) blockIdx.x < NC) {
++            const int t = blockIdx.x, slot = token & 1, i4 = t*(NE/4) + tid;
++            float4 * xr = (float4 *) (a.x + t*NE) + tid;
++            float4 xs = *xr;
++            ((float4 *) (a.ar.host_mine + (size_t) slot*KG_AR_DT_MAX_ELEMS))[i4] = xs;
++            __threadfence_system();
++            __syncthreads();
++            if (tid < KG_AR_DT_FLAGS) {
++                if (tid % NC == t) {
++                    *(volatile int *) (a.ar.arr_mine + slot*KG_AR_DT_SLOT_INTS + tid*KG_AR_DT_FLAG_INTS) = token;
++                }
++                __threadfence_system();
++                const volatile int * f = (const volatile int *) (a.ar.arr_other + slot*KG_AR_DT_SLOT_INTS + tid*KG_AR_DT_FLAG_INTS);
++                while (*f != token) {
++                }
++            }
++            __syncthreads();
++            const float4 o = kg_ar_ld_cv_f4((const float4 *) (a.ar.host_other + (size_t) slot*KG_AR_DT_MAX_ELEMS) + i4);
++            xs = make_float4(xs.x + o.x, xs.y + o.y, xs.z + o.z, xs.w + o.w);
++            float4 v[HC];
++#pragma unroll
++            for (int s = 0; s < HC; ++s) {
++                const float  p = a.gate_out * (1.0f / (1.0f + expf(-(a.gate_in * a.inject[s*a.s_inj + t*a.s_inj_tok]))));
++                const float4 r = ((const float4 *) (a.residual + (t*HC + s)*NE))[tid];
++                const float4 q = make_float4(fmaf(xs.x, p, r.x), fmaf(xs.y, p, r.y), fmaf(xs.z, p, r.z), fmaf(xs.w, p, r.w));
++                v[s] = q;
++                float ss = fmaf(q.x, q.x, fmaf(q.y, q.y, fmaf(q.z, q.z, fmaf(q.w, q.w, 0.0f))));
++#pragma unroll
++                for (int h = 16; h > 0; h >>= 1) {
++                    ss += __shfl_xor_sync(0xffffffff, ss, h);
++                }
++                if (lane == 0) {
++                    nrm[warp][s] = ss;
++                }
++            }
++            __syncthreads();
++            if (a.cross_block) { // the outputs alias rows another token's block reads
++                if (tid == 0) {
++                    __threadfence();
++                    atomicAdd(ctr, 1);
++                    kg_grid_wait(ctr, NC);
++                }
++                __syncthreads();
++            }
++            if (a.write_x) {
++                *xr = xs;
++            }
++#pragma unroll
++            for (int s = 0; s < HC; ++s) {
++                float sum = 0.0f;
++#pragma unroll
++                for (int w = 0; w < NW; ++w) {
++                    sum += nrm[w][s];
++                }
++                const float  scale = rsqrtf(sum / NE + a.eps);
++                const float4 g = ((const float4 *) (a.gamma + s*NE))[tid], q = v[s];
++                ((float4 *) (a.post + (t*HC + s)*NE))[tid] = q;
++                ((float4 *) (a.xn   + (t*HC + s)*NE))[tid] = make_float4(q.x*scale*g.x, q.y*scale*g.y, q.z*scale*g.z, q.w*scale*g.w);
++            }
++            __threadfence();
++            __syncthreads();
++            if (tid == 0) {
++                atomicAdd(ctr + 1, 1);
++            }
++        }
++        if (tid == 0) {
++            kg_grid_wait(ctr + 1, NC);
++        }
++        __syncthreads();
++
++        // xn was written by this kernel, but nothing read it through the texture cache before
++        float4 xv[NC][4];
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            const float4 * xp = (const float4 *) (a.xn + c*HC*NE + 32*b + 16*sub);
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                xv[c][i] = __ldg(xp + i);
++            }
++        }
++        int buf = 0;
++        for (int g = blockIdx.x; g < ngroups; g += gridDim.x) {
++            const int row0 = g*RPW;
++            float acc[VP];
++#pragma unroll
++            for (int v = 0; v < VP; ++v) {
++                acc[v] = 0.0f;
++            }
++#pragma unroll
++            for (int r = 0; r < RPW; ++r) {
++                const uint4 q = pq;
++                const float d = __half2float(pd);
++                if (r + 1 < RPW) {
++                    load(row0 + r + 1);
++                } else if (g + (int) gridDim.x < ngroups) {
++                    load((g + gridDim.x)*RPW);
++                }
++                const uint32_t ws[4] = {q.x, q.y, q.z, q.w};
++                float s[NC];
++#pragma unroll
++                for (int c = 0; c < NC; ++c) {
++                    s[c] = 0.0f;
++                }
++#pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    float f0, f1, f2, f3;
++                    kg_i8x4_to_f4(ws[i], f0, f1, f2, f3);
++#pragma unroll
++                    for (int c = 0; c < NC; ++c) {
++                        s[c] = fmaf(f0, xv[c][i].x, s[c]);
++                        s[c] = fmaf(f1, xv[c][i].y, s[c]);
++                        s[c] = fmaf(f2, xv[c][i].z, s[c]);
++                        s[c] = fmaf(f3, xv[c][i].w, s[c]);
++                    }
++                }
++#pragma unroll
++                for (int c = 0; c < NC; ++c) {
++                    acc[r*NC + c] = d * s[c];
++                }
++            }
++            int len = VP;
++#pragma unroll
++            for (int o = 16; o >= 1; o >>= 1) {
++                if (len > 1) {
++                    const bool up = lane & o;
++                    const int  h  = len >> 1;
++#pragma unroll
++                    for (int i = 0; i < 16; ++i) {
++                        if (i < h) {
++                            const float send = up ? acc[i] : acc[i + h];
++                            const float keep = up ? acc[i + h] : acc[i];
++                            acc[i] = keep + __shfl_xor_sync(0xffffffff, send, o, 32);
++                        }
++                    }
++                    len = h;
++                } else {
++                    acc[0] += __shfl_xor_sync(0xffffffff, acc[0], o, 32);
++                }
++            }
++            constexpr int SP = 32 / VP;
++            if (lane % SP == 0) {
++                red[buf][warp][lane / SP] = acc[0];
++            }
++            __syncthreads();
++            if (tid < RPW*NC) {
++                const int c = tid % NC, row = row0 + tid / NC;
++                if (row < a.nrows) {
++                    float u = 0.0f;
++#pragma unroll
++                    for (int w = 0; w < NW; ++w) {
++                        u += red[buf][w][tid];
++                    }
++                    u *= a.scale_lo;
++                    a.lo[c*a.s_lo_tok + row] = u;
++                    if (row < a.n_silu) {
++                        a.silu[c*a.s_silu_tok + row] = u / (1.0f + expf(-u));
++                    }
++                }
++            }
++            buf ^= 1;
++        }
++    }
++
++    const int ll = lane & 15, sub = lane >> 4, b = ll >> 1, hb = ll & 1, step = gridDim.x*NW;
++    float pd[2];
++    uint4 pq[2];
++    const auto load = [&](const int ie) {
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const char * rp = a.Wu + (int64_t) ((2*sub + h)*NE + ie)*(8*34);
++            pd[h] = __half2float(__ldg((const half *) rp + b));
++            pq[h] = __ldg((const uint4 *) (rp + 16 + 32*b + 16*hb));
++        }
++    };
++    int ie = blockIdx.x*NW + warp;
++    load(ie); // the grid has at most NE warps
++    __threadfence();
++    __syncthreads();
++    if (tid == 0) {
++        atomicAdd(ctr + 2, 1);
++        kg_grid_wait(ctr + 2, gridDim.x);
++    }
++    __syncthreads();
++    // One read of the silu output per block, uncached. With plain loads in every warp (480 warps, the same 2 KB of L2) the
++    // phase takes 14 us longer.
++    if (tid < 64*NC) {
++        sx[tid / 64][tid % 64] = kg_ar_ld_cv_f4((const float4 *) (a.silu + (tid / 64)*a.s_silu_tok) + tid % 64);
++    }
++    __syncthreads();
++    float4 xv[NC][4];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            xv[c][i] = sx[c][8*b + 4*hb + i];
++        }
++    }
++    const bool up = lane & 8;
++    const int  st = 2*sub + (up ? 1 : 0);
++    for (; ie < NE; ie += step) {
++        const uint4 q[2] = {pq[0], pq[1]};
++        const float d[2] = {pd[0], pd[1]};
++        if (ie + step < NE) {
++            load(ie + step);
++        }
++        float s[2][NC];
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const uint32_t w[4] = {q[h].x, q[h].y, q[h].z, q[h].w};
++#pragma unroll
++            for (int c = 0; c < NC; ++c) {
++                s[h][c] = 0.0f;
++            }
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                float f0, f1, f2, f3;
++                kg_i8x4_to_f4(w[i], f0, f1, f2, f3);
++#pragma unroll
++                for (int c = 0; c < NC; ++c) {
++                    s[h][c] = fmaf(f0, xv[c][i].x, s[h][c]);
++                    s[h][c] = fmaf(f1, xv[c][i].y, s[h][c]);
++                    s[h][c] = fmaf(f2, xv[c][i].z, s[h][c]);
++                    s[h][c] = fmaf(f3, xv[c][i].w, s[h][c]);
++                }
++            }
++#pragma unroll
++            for (int c = 0; c < NC; ++c) {
++                s[h][c] *= d[h];
++            }
++        }
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            float t = (up ? s[1][c] : s[0][c]) + __shfl_xor_sync(0xffffffff, up ? s[0][c] : s[1][c], 8);
++#pragma unroll
++            for (int o = 4; o > 0; o >>= 1) {
++                t += __shfl_xor_sync(0xffffffff, t, o);
++            }
++            float v = __ldg(a.xn + (c*HC + st)*NE + ie) * (1.0f / (1.0f + expf(-t)));
++#pragma unroll
++            for (int o = 8; o < 32; o <<= 1) {
++                v += __shfl_xor_sync(0xffffffff, v, o);
++            }
++            if (lane == 0) {
++                a.pre[c*a.s_pre_tok + ie] = a.scale_pre * v;
++            }
++        }
++    }
++    __syncthreads();
++    if (tid == 0) {
++        __threadfence();
++        if (atomicAdd(ctr + 3, 1) == (int) gridDim.x - 1) { // everyone is past the waits
++            ctr[0] = 0;
++            ctr[1] = 0;
++            ctr[2] = 0;
++            ctr[3] = 0;
++            a.ar.ctr[0] = token;
++            __threadfence();
++        }
++    }
++}
++
++bool ggml_cuda_kepler_hc_site(ggml_backend_cuda_context & ctx, const kg_hc_site & s, const ggml_cuda_ar_dev_args & ar) {
++    constexpr int64_t NE = 2048, HC = 4, F = sizeof(float);
++    const int64_t nt = s.x->ne[1];
++    if (nt != 2 || kg_ar_dt_fmt() != 0) {
++        return false;
++    }
++    const auto rows = [](const ggml_tensor * t, const int64_t n0, const int64_t n1) { // F32, n0 per token, tokens in dim n1
++        return t->type == GGML_TYPE_F32 && (uintptr_t) t->data % 16 == 0 && ggml_is_contiguous(t) && ggml_nelements(t) == n0*n1;
++    };
++    if (!rows(s.x, NE, nt) || !rows(s.residual, NE*HC, nt) || !rows(s.gamma, NE*HC, 1) || !rows(s.post, NE*HC, nt) || !rows(s.xn, NE*HC, nt) ||
++        !rows(s.silu, 256, nt) || !rows(s.pre, NE, nt) || !rows(s.lo, s.w_down->ne[1], nt) ||
++        s.x->ne[0] != NE || s.residual->ne[0] != NE || s.post->ne[0] != NE || s.gamma->ne[0] != NE || s.pre->ne[0] != NE || s.pre->ne[1] != nt ||
++        s.lo->ne[1] != nt || s.lo->ne[0] < 256 || s.lo->ne[0] > 512 || s.silu->ne[1] != nt ||
++        s.inject->type != GGML_TYPE_F32 || s.inject->ne[0] != HC || s.inject->ne[1] != nt || s.inject->nb[1] % F != 0) {
++        return false;
++    }
++    if (s.w_down->ne[0] != NE*HC || s.w_up->ne[0] != 256 || s.w_up->ne[1] != NE*HC || ggml_nrows(s.w_down) != s.w_down->ne[1] || ggml_nrows(s.w_up) != s.w_up->ne[1]) {
++        return false;
++    }
++    // within a phase one block's outputs must not be another block's inputs; between the phases the order is that of the graph
++    if (kg_tensors_overlap(s.xn, s.post) || kg_tensors_overlap(s.lo, s.xn) || kg_tensors_overlap(s.silu, s.xn) || kg_tensors_overlap(s.silu, s.lo) ||
++        kg_tensors_overlap(s.pre, s.xn) || kg_tensors_overlap(s.pre, s.silu)) {
++        return false;
++    }
++    kg_hc_site_args a = {};
++    for (const bool up : { false, true }) {
++        const ggml_tensor * w = up ? s.w_up : s.w_down;
++        const char * p = nullptr;
++        if (w->type == GGML_TYPE_Q8_0) {
++            if (!ggml_cuda_kepler_q8r_prepare(ctx.device, w)) {
++                return false;
++            }
++            p = (const char *) w->data;
++        } else if (w->type != GGML_TYPE_Q5_K || !kg_q5_q8r_prepare(ctx.device, w, &p)) {
++            return false;
++        }
++        (up ? a.Wu : a.Wd) = p;
++    }
++    const auto in_place = [&](const ggml_tensor * t) { return t->data == s.residual->data; };
++    a.cross_block = kg_tensors_overlap(s.x, s.post) || kg_tensors_overlap(s.x, s.xn) || kg_tensors_overlap(s.inject, s.post) || kg_tensors_overlap(s.inject, s.xn) ||
++        (kg_tensors_overlap(s.residual, s.post) && !in_place(s.post)) || (kg_tensors_overlap(s.residual, s.xn) && !in_place(s.xn));
++    a.write_x    = !kg_tensors_overlap(s.x, s.post) && !kg_tensors_overlap(s.x, s.xn);
++    a.x          = (float *) s.x->data;
++    a.residual   = (const float *) s.residual->data;
++    a.inject     = (const float *) s.inject->data;
++    a.gamma      = (const float *) s.gamma->data;
++    a.post       = (float *) s.post->data;
++    a.xn         = (float *) s.xn->data;
++    a.lo         = (float *) s.lo->data;
++    a.silu       = (float *) s.silu->data;
++    a.pre        = (float *) s.pre->data;
++    a.s_inj      = s.inject->nb[0]/F;
++    a.s_inj_tok  = s.inject->nb[1]/F;
++    a.s_lo_tok   = s.lo->nb[1]/F;
++    a.s_silu_tok = s.silu->nb[1]/F;
++    a.s_pre_tok  = s.pre->nb[1]/F;
++    a.nrows      = (int) s.w_down->ne[1];
++    a.n_silu     = 256;
++    a.gate_in    = s.gate_in;
++    a.gate_out   = s.gate_out;
++    a.eps        = s.eps;
++    a.scale_lo   = s.scale_lo;
++    a.scale_pre  = s.scale_pre;
++    a.ar         = ar;
++    kepler_hc_site_q8r<2><<<2*ggml_cuda_info().devices[ctx.device].nsm, 512, 0, ctx.stream()>>>(a);
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cuh b/ggml/src/ggml-cuda/kepler-gemv.cuh
+index 298b7dcb8..47cad6c8d 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cuh
++++ b/ggml/src/ggml-cuda/kepler-gemv.cuh
+@@ -81,6 +81,18 @@ kg_moe_tail_req & ggml_cuda_kepler_moe_tail_req(int device);
+ bool ggml_cuda_kepler_q8r_hc_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+         const ggml_tensor * xn, ggml_tensor * dst, float scale);
+ 
++// One Qwen4 hyper-connection site in one launch: deferred AllReduce of x + hc_post + rms_norm*gamma, hc_down (+ scale + silu),
++// hc_up + gated HC_PRE. 2 tokens. false = not handled, nothing launched
++struct kg_hc_site {
++    const ggml_tensor * x, * residual, * inject, * gamma;   // hc_post inputs
++    ggml_tensor       * post, * xn;                         // hc_post and rms_norm*gamma outputs
++    const ggml_tensor * w_down, * w_up;
++    ggml_tensor       * lo, * silu, * pre;
++    float gate_in, gate_out, eps, scale_lo, scale_pre;
++};
++struct ggml_cuda_ar_dev_args;
++bool ggml_cuda_kepler_hc_site(ggml_backend_cuda_context & ctx, const kg_hc_site & s, const ggml_cuda_ar_dev_args & ar);
++
+ // Fused F16 MoE router [2048 x 256] + late-softmax top-8 (+ optional 257th shexp gate row, NC = 1..4) on Kepler (KG_ROUTER_F16, default on)
+ bool ggml_cuda_kepler_router_f16_topk8(ggml_backend_cuda_context & ctx, const ggml_tensor * W, const ggml_tensor * x,
+         ggml_tensor * weights, ggml_tensor * ids, float scale_val,
+-- 
+2.39.5
+
