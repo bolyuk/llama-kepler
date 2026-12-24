@@ -2370,6 +2370,11 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Lossless repack of the experts: the nibble masks stay (same size), only the 6-bit scales could be stored as bytes: 40-60 of 265-541 instructions at best, and the bytes for it
   are not there. Closed.
 
+### Sensitivity map of the expert groups (Colab, second session, 2026-12-24)
+- `research/2026-12-24-sensitivity-map.md`: 98k tokens of code / English / Russian, paired. No group is free, and the groups do not add up (sum 0.0557, full mix 0.0249).
+- Cheapest bits with a clear cost: **down 32-39 Q5_K -> Q4_K, -268 MB, KLD +0.0016**. gate/up 24-39 -> IQ4_XS costs less KLD but the NLL on real text gets worse.
+- Q4_K instead of IQ4_XS in gate/up 0-23 gains only ~0.0008 per 134 MB. The current mix is close to balanced. Speed not measured.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
