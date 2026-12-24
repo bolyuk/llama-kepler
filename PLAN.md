@@ -5,23 +5,42 @@ Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the 
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
 ## Status (2026-12-24, patches up to 0109, in production)
-- **0105-0109: server MTP 74.4 t/s**, 23.5 ms per round (6 prompts), 68.9 t/s after a 98k prompt, prompts 355 t/s at 98k. The rig is off since 2026-12-24 05:00 CET.
+- **0105-0109: server MTP 74.4 t/s**, 23.5 ms per round (6 prompts), 68.9 t/s after a 98k prompt, prompts 355 t/s at 98k. The rig is on again since 2026-12-24 10:39 CET for the list below; production is stopped while tests run.
 
-### What is open (2026-12-24; this list goes before the older item texts below)
+### What is open (2026-12-24, after the second research report; this list goes before the older item texts below)
+Every open row of TOTEST.md has a row here; the check and the source of an idea stand there, results in RESULTS. "est." = not measured.
+
+**A. No owner decision needed, in this order**
+| # | item | state |
+|---|---|---|
+| A1 | limit of captured graphs against two drafts (0076, 0098) | **measured (ab160): the limit of 120 thrashes at n-max 2**: 6028 captures in 6 prompts, 2063 without a limit; 73.35 -> 74.30 t/s. Next: smallest limit without thrashing that fits the VRAM at 100k, then the v3 head again |
+| A2 | mix of PRMT and I2F in q8r, iq4_xs, q4_K, q5_K | bench written (`mkmix.py`), running; est. -0.4..-0.9 ms per round |
+| A3 | cubic instead of the codebook lookup for iq4_xs (half / all weights) | same bench; changes values (rmse 0.46 of a +-127 table), needs a KLD run if faster |
+| A4 | `kepler_hc_site_q8r` for 3 tokens (today 2 only: `ne[1] != 2`) | not started; only matters with two drafts; est. -0.8..-1.0 ms per 3-token round |
+| A5 | expert dedup for 3 tokens on top of 0107 | not started; count the unique experts of 3 consecutive tokens first. For 2 tokens it is closed |
+| A6 | no draft at all after a very unsure token (p1 < ~0.22-0.36) | offline simulation on logged rounds first |
+| A7 | producer kernels (wo, ssm_out, shexp down) write the AllReduce partial to host memory themselves | microbench first; est. -0.25..-0.4 ms per round, bit-exact |
+| A8 | router + top-8 at the end of the site kernel (40 MoE sites) | registers first (64 on the K40m); est. -0.2 ms per round, bit-exact |
+| A9 | V cache smaller than K (V = q5_0, or q4_0 + FWHT); skip V cells with weight < 1e-6 | KLD + dNLL + 98k needle; est. -0.1..-0.2 ms at 95k, ~121-125k context |
+| A10 | cuBLAS algorithm sweep (`cublasGemmEx`), 2048 x 2048 is 19 % slower on the K40c | 5 min bench. The K40c waits ~400 ms per 1024 tokens for the K40m anyway, so only a gain on the K40m counts |
+| A11 | write-combined host memory for the exchange | 5 min A/B; est. at most -0.05..-0.15 ms |
+| A12 | gate/up iq4_xs from BF16 in a sign + 3-bit codebook, or FWHT-256 + Q4_1 | KLD + dNLL of one converted group first, no kernel; est. -0.35..-0.6 ms per round, no extra VRAM |
+| A13 | one cell list for both verify tokens (item 25, Q9-1) | low: high quality risk, est. -0.5 ms at 95k, ~0.1 ms short |
+| A14 | GDN state in FP16 with stochastic rounding (item 25) | low; est. -0.25 ms per token, quality risk |
+| A15 | K/V tiering for more than 128k context | only if more than 125k is wanted; log the age of the selected cells first |
+| A16 | acceptance calibrator / entropy gate, block verification for temperature > 0 (item 23) | low, nothing for greedy |
+| A17 | chunked WY delta net for prompts; LaRoSA / TEAL activation sparsity (item 25) | low |
+| - | more layer glue in fewer launches (stage 4) | partly done (0105, 0109); A7 and A8 are the next pieces |
+| - | hc_post + norm in one kernel for prompts (Q9-3) | **done, neutral** (ab159): 398.0 vs 399.1 t/s, dropped |
+
+**B. Owner's word needed**
 | item | state |
 |---|---|
-| hc_post + norm in one kernel for prompts (TOTEST Q9-3) | not started; estimate -40..-60 ms per 1024 tokens (~2 %), no quality risk. **First** |
-| one cell list for both verify tokens (item 25, TOTEST Q9-1) | not started; changes the result, needs a KLD run |
-| GDN state in FP16 with stochastic rounding (item 25) | not started; estimate -0.25 ms per token, quality risk |
-| LaRoSA (item 25) | not started, low priority |
-| acceptance calibrator for temperature 0.6-0.8 (item 23) | not started, no effect on greedy speed |
-| more layer glue in fewer launches (stage 4) | partly done (0105, 0109); ~640 launches per round left, gain unclear |
-| MTP head (item 26) | A1 brought nothing; needs a new idea for the training. Owner |
-| Q4_K down experts in layers 32-39 | -268 MB over both cards (~+20k context, calculated), KLD +0.0016 (`research/2026-12-24-sensitivity-map.md`). Owner |
-| gate/up IQ4_XS -> Q4_K | ~-2 % ms per round, +237 MiB per card. Owner |
-| experts as FWHT-256 + Q4_1 | not started; quality unknown, KLD of one converted group first (TOTEST) |
-| PCIe read request size, relaxed ordering, StreamMemOps | never tried; system settings. Owner |
-| VBIOS clocks / voltage | owner only |
+| MTP head trained on our own target for the first token only (`K_train` = 1; item 26) | Colab; est. acceptance 0.75 -> 0.78-0.82. A1 (h_39 only, several steps) brought nothing. Variant: features of 3 layers (EAGLE-3) |
+| VBIOS: core clock 875 -> 1000-1050 MHz, memory stays at 3004 | owner only; the largest single lever, est. +10-15 % |
+| PCIe | **read 2026-12-24:** MaxReadReq 512 on both cards; relaxed ordering and ExtTag already on, ASPM off; MaxPayload 256 (K40m) and 128 (K40c, limit of its root port 00:01.1). Only MaxReadReq 4096 and StreamMemOps are left; est. at most -0.05..-0.15 ms |
+| Q4_K down experts in layers 32-39 | -268 MB over both cards (~+20k context, calculated), KLD +0.0016 (`research/2026-12-24-sensitivity-map.md`) |
+| gate/up IQ4_XS -> Q4_K | ~-2 % ms per round, +237 MiB per card |
 
 ### Older status lines
 - **0083-0088: 100k context** with K/V q8_0 (`-c 102400`), long prompts 200-208 t/s, decode 69.0-69.5 t/s (f16: 70.1), 55.4 t/s at 98k depth.

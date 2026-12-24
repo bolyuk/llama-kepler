@@ -2375,6 +2375,24 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - Cheapest bits with a clear cost: **down 32-39 Q5_K -> Q4_K, -268 MB, KLD +0.0016**. gate/up 24-39 -> IQ4_XS costs less KLD but the NLL on real text gets worse.
 - Q4_K instead of IQ4_XS in gate/up 0-23 gains only ~0.0008 per 134 MB. The current mix is close to balanced. Speed not measured.
 
+### Neutral: hc_post + norm in one kernel for prompt batches (`bench/hc/mkpp.py`, `ab159.sh`, 2026-12-24)
+- Bench at 1024 tokens, K40m / K40c: hc_post 0.303 / 0.309 + norm 0.280 / 0.283 ms -> one kernel **0.442 / 0.448 ms**, bit-identical. 78 calls would save ~11 ms per
+  1024 tokens = 0.4 %; the old estimate of 40-60 ms was wrong, only one of four passes over 32 MB goes away.
+- In the model some calls cannot use it: the norm output lies on x, and another block may not have read x yet. pp4096: new 398.0, old 399.1 t/s (4 runs each): nothing. Dropped.
+
+### The limit of captured graphs costs two drafts 1.3 % (`ab160.sh`, 2026-12-24)
+- 0076 keeps at most 120 captured graphs per card. With one draft that is enough during decode. With `--spec-draft-n-max 2` and the length rule of 0098 the working set is
+  larger, so graphs are dropped and captured again all the time. Stock head, 32k context, second pass of the 6 prompts, same texts:
+
+| | graph captures per pass (K40m) | t/s | ms per round | VRAM K40m / K40c |
+|---|---|---|---|---|
+| 1 draft, limit 120 | 2176 | 74.37 | 23.5 | 11495 / 11497 |
+| 2 with the rule, limit 120 | 5881 | 73.35 | 24.8 | 11520 / 11523 |
+| **2 with the rule, no limit** | **1602** | **74.30** | **24.5** | 11847 / 11851 |
+| always 2, no limit | 1460 | 67.83 | 31.4 | 11703 / 11705 |
+
+- So part of the "a change of the length costs extra" of 0098 is explained. Without the limit two drafts reach one draft, with the stock head. +330 MiB do not fit at 100k context.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

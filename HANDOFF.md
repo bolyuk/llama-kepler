@@ -5,8 +5,7 @@ DONE.md / RESULTS.md (closed items, all numbers and negatives). Owner rule: work
 between items; push after each finished item; everything (negatives too) goes into RESULTS.md.
 
 ## Rig state
-- **Powered off 2026-12-24 ~05:00 CET** on the owner's request, plan finished. Wakes by WoL; llama-server (0109) starts by itself. Next: owner decisions (VBIOS, Q4_K down experts in
-  32-39, MTP head) and the research questions in `research/2026-12-24-questions.md`.
+- **On again since 2026-12-24 10:39 CET** (woken by WoL). llama-server is stopped while tests run: start it at the end, then power off (owner). Production binaries: 0109.
 - gpu-rig 10.0.1.174, user bolyuk0. Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0, K40c (cc 3.7, GK210) CPU 00:01.1, both **PCIe Gen3 x8** since 2026-12-23 (before: x16 and Gen2 x4). Driver 470.256.02, CUDA 11.8.
 - Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0109; build-rig has the same code. The old q8r_exact
@@ -46,8 +45,8 @@ server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55,
   (~80 MiB left). v3 with 2 drafts is still 2.4-3.4 % behind on it: closed.
 
 ## Next, in order
-1. PLAN.md, table "What is open": the prompt kernel for hc_post + norm first, then the shared cell list with a KLD run. Items marked "Owner" wait for the owner's word.
-2. The report for `research/2026-12-24-prompt.md` when it arrives: check every claim against the code and RESULTS first, then TOTEST.md.
+1. PLAN.md, "What is open", part A from the top. Part B waits for the owner's word.
+2. TOTEST.md holds the check for each item. Estimates there come from a report that did not measure: check against the code and RESULTS first.
 3. Compare KLD with the noise floor of the text (RESULTS, "Noise floor"): below ~0.005 a mean says nothing on our text; use the median too.
 
 ## Conventions that bit before
