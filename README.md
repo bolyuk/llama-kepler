@@ -2,7 +2,7 @@
 
 A reproducible **patch series**, custom CUDA kernel suite, profiler, and benchmark harness for running modern LLMs on **NVIDIA Kepler GPUs** (**Tesla K40 / K80**, `sm_35` / `sm_37`, Driver `470.x`, CUDA `11.8`) on top of [`llama.cpp`](https://github.com/ggml-org/llama.cpp).
 
-Rather than maintaining a diverging fork, `llama-kepler` is structured as an ordered series of `git format-patch` commits (`patches/0001..0122`) applied cleanly on top of a pinned upstream `llama.cpp` commit (`1c67757`). Any individual change can be inspected, toggled via environment variable, or reverted cleanly.
+Rather than maintaining a diverging fork, `llama-kepler` is structured as an ordered series of `git format-patch` commits (`patches/0001..0124`) applied cleanly on top of a pinned upstream `llama.cpp` commit (`1c67757`). Any individual change can be inspected, toggled via environment variable, or reverted cleanly.
 
 ---
 
@@ -10,12 +10,12 @@ Rather than maintaining a diverging fork, `llama-kepler` is structured as an ord
 
 Measured on **2× Tesla K40** (24 GB VRAM total, ECC off, stock `875 / 3004 MHz`, PCIe Gen3 x8, **no P2P**) running **Qwen4-35B-A3B** (33.1 GB GGUF, 56.4B total params including CPU-resident n-gram embeddings; 40 layers: 30 Gated DeltaNet + 10 sparse attention with indexer, 256 MoE experts top-8 + shared expert, 1-layer MTP draft head):
 
-| Metric | Start (`2026-12-15`, stock / initial) | Current (`patches 0001–0122`) | Gain |
+| Metric | Start (`2026-12-15`, stock / initial) | Current (`patches 0001–0124`) | Gain |
 |---|---:|---:|---:|
 | **`llama-server` decode (MTP, short ctx)** | ~28.0 t/s *(no MTP)* | **~78.0 t/s** *(22.5 ms/round, 1.75 tok/round)* | **~2.75×** |
 | **`llama-server` decode after 98k prompt** | OOM | **~68.6 t/s** | — |
 | **Plain decode (`llama-bench tg128`, no MTP)** | ~27.5 t/s *(stock)* / 35.1 *(layer split)* | **~55.3+ t/s** | **~2.0×** |
-| **Prompt processing (`pp4096`, `-ub 1024`)** | 143 t/s *(pp512)* | **~450 t/s** *(98k prompt: see RESULTS)* | **~3.1×** |
+| **Prompt processing (`pp4096`, `-ub 1024`)** | 143 t/s *(pp512)* | **~450 t/s** *(416 t/s over a full 98k prompt)* | **~3.1×** |
 | **Max context in 24 GB VRAM (`q8_0` K/V)** | 32k | **102,400 tokens** *(12.06 / 12.2 GB per card)* | **3.2×** |
 
 Every landed patch is verified on hardware with alternating A/B benchmarks, `test-backend-ops`, paired KLD / ΔNLL checks against the measured noise floor, and byte-identical greedy output checks (MD5) where lossless. See [`RESULTS.md`](RESULTS.md) for the complete measurement log.
@@ -69,7 +69,7 @@ Kepler (`sm_35` / `sm_37`) lacks `dp4a`, Tensor Cores, FP16 math, cooperative gr
 
 ```bash
 # Clones llama.cpp (if needed), checks out pinned commit 1c67757,
-# applies patches/0001..0122, and builds with CUDA 11.8 for sm_35.
+# applies patches/0001..0124, and builds with CUDA 11.8 for sm_35.
 CUDA=/opt/llm/cuda-11.8 ./build.sh /path/to/llama.cpp
 ```
 
@@ -108,7 +108,8 @@ Most optimizations are enabled by default and can be A/B-tested or disabled indi
 | `KG_MTP_DEFER` | `120` | Rows the MTP head may put off during suffix drafts (`0117`, before: 16). |
 | `KG_MTP_SAM_PAUSE` | `8` | Pause after a suffix draft with no accepted token: twice this, doubled per miss (`0117`). `0` = off. |
 | `KG_GDN_PP` | `32` | Delta net kernels for prompts from this many tokens on (`0119`). `0` = off. |
-| `KG_QSA_LISTS_PP` / `_MID` / `_DEC` | `1.9` / `4.0` / `2.9` | Cell lists instead of a dense mask from this multiple of the selected cells on: 256+ tokens / 5-255 / decode (`0118`). |
+| `KG_QSA_LISTS_PP` / `_MID` / `_DEC` | `1.9` / `4.0` / `1.9` | Cell lists instead of a dense mask from this multiple of the selected cells on: 256+ tokens / 5-255 / decode (`0118`, `0123`). |
+| `KG_QSA_DEC` | `16` | Up to this many queries x K/V heads the sparse attention uses the decode kernel (`0123`). `0` = off. |
 | `KG_ID_GEMV_MAX` | `64` | Up to this many tokens the experts run as one GEMV per token, above in the grouped kernel (`0043`, `0121`). |
 | `KG_READ_AHEAD` | `2048` | Prompt tokens whose n-gram rows the server reads from the disk ahead of the batch (`0120`). `0` = off. |
 | `KG_KV_STEP` | `1024` | Step of `n_kv` in decode graphs (`0113`); each step rebuilds the captured graphs. `0` = 256, as upstream. |
@@ -138,7 +139,7 @@ Documented with full numbers in [`BRIEF.md`](BRIEF.md) and [`RESULTS.md`](RESULT
 | Path | Purpose |
 |---|---|
 | [`build.sh`](build.sh) | Clones `llama.cpp`, checks out pinned commit, applies `patches/*.patch`, builds for `sm_35`. |
-| [`patches/`](patches/) | Ordered `git format-patch` series (`0001`–`0122`) on top of upstream `llama.cpp`. |
+| [`patches/`](patches/) | Ordered `git format-patch` series (`0001`–`0124`) on top of upstream `llama.cpp`. |
 | [`bench/`](bench/) | Standalone Kepler CUDA microbenchmarks, A/B scripts, and `kprof3.cpp` (`LD_PRELOAD` per-kernel GPU timer for rigs where `nvprof` / Nsight fail). |
 | [`tools/`](tools/) | `gpu-watchdog.sh` (thermal guard at 82 °C + `/slots` hang recovery), `spillgate.py` (lists kernels that spill more than the saved baseline), KLD/bit-flip helpers. |
 | [`BRIEF.md`](BRIEF.md) | One-page architecture, results, and negative-results summary. |

@@ -2596,6 +2596,27 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - 1024 queries x 2051 cells: **34.6 -> 23.7 ms on the K40m**, 18.9 -> 16.5 on the K40c, bit-identical. ptxas spills 11 words outside the hot path; three variants without them were not faster, and running sums in shared memory were slower (30.0).
 - **pp8192 436.5 -> 450.5 t/s**, KLD against 0121 0.000000.
 
+### 0122, full production test passed (`bench/ab205.sh`, 2026-12-25)
+- Clean build. pp4096 453.8 t/s, six prompts 77.8 t/s, 13 repeated prompts, **98k prompt 236 s = 416 t/s** (0117: 277 s, 354), needle found, 68.6 t/s after it. 40 of 40 varied requests, turns 1.08 / 1.25 / 0.64 s.
+- Edits of code: rename 114.2, comments 105.5, copy 111.0 t/s; 30 of 30 images; at most 12059 MiB and 73 C.
+
+### 0123: own kernel for the sparse attention of a decode batch (`bench/qd1/`, ab206, ab207, 2026-12-25)
+- The tile kernel took 131 + 12 us per layer on the K40m for 2 queries over 2051 cells. The kernel of the prompt batches (0122: 4 heads per warp in registers, loads one group ahead) now takes the few queries of a decode batch too:
+  the cell list is split over 8 blocks per SMX, a second kernel adds the parts.
+- 2 queries with the sum: **143 -> 87 us (K40m), 114 -> 64 us (K40c)**; relative difference to the prompt kernel 8e-7. `KG_QSA_DEC`: most queries x K/V heads, default 16, 0 = off.
+- With it the lists pay earlier in decode: against the dense mask -0.9 / +0.3 / +2.1 / +2.4 % at depth 2.7k / 3.7k / 4.7k / 5.7k, so `KG_QSA_LISTS_DEC` 2.9 -> 1.9 (from 4096 cells on).
+- Server after a prompt of 5k / 24k / 50k tokens (old, new, new, old): 74.0 -> **76.25** / 72.95 -> **74.0** / 72.35 -> **72.8 t/s**; short context the same.
+
+### 0124: top-k with cheaper digit counts, sampling from 3072 columns on (`bench/tk/`, ab208, 2026-12-25)
+- The radix selection added each of its 16 counters over the warp on its own: 80 shuffles per digit. Now the counters are packed in pairs and scattered while they are added (4 + 2 + 1), two full steps finish: 9 exchanges.
+- The sampled selection was only used for rows that do not fit in shared memory (8192 columns and more). With the cheaper counts it wins from 3072 columns on.
+- K40m, k 512, 2 rows: 2048 columns 38 -> 29 us, 3072 41 -> 31, 8192 **76 -> 37**, 24640 69 -> 59; 1024 rows x 8192: 5.0 -> 1.4 ms. Same columns on smooth, tied and constant rows; 534 of 534 op tests on both cards.
+- Server after 24k / 50k: 74.0 -> **74.9** / 72.7 -> **73.1 t/s**, same texts.
+- Slower and dropped: the counters packed while counting.
+
+### Negative: indexer keys of a decode batch loaded a group ahead (`bench/ix/`, ab209, 2026-12-25)
+- 24640 keys, 2 tokens: 56.7 us as it is, 53.6 one group ahead, 59.6 two groups. Reading the keys alone takes 30 us, so little is left. 16 instead of 32 keys per warp gives the same for free: 53.7 (K40m), 52.2 -> 47.6 (K40c); taken.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

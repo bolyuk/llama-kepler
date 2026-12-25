@@ -1,0 +1,141 @@
+From 35a05b858673ebdf2315586397bd445e97ac6057 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Fri, 25 Dec 2026 01:35:55 +0000
+Subject: [PATCH] cuda: cheaper digit counts and earlier sampling in top-k on
+ Kepler
+
+The radix selection adds 16 counters over the 32 lanes of a warp and then
+over the warps of the block. It did a full reduction for every counter, 80
+shuffles per digit. Now the counters are packed in pairs and scattered while
+they are added (4 + 2 + 1 shuffles), and two full steps finish the sum, 9
+exchanges in all.
+
+The sampled selection was only used for rows that do not fit in shared
+memory. With the cheaper counts it wins from 3072 columns on, so it is now
+tried before the one-block kernel (3072 or more columns, at least 6*k,
+k <= 640).
+
+K40m, k 512, 2 rows: 2048 columns 38 -> 29 us, 3072 41 -> 31 us, 8192
+76 -> 37 us, 24640 69 -> 59 us. The selected columns are the same.
+---
+ ggml/src/ggml-cuda/top-k.cu | 61 +++++++++++++++++++++----------------
+ 1 file changed, 35 insertions(+), 26 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index eb7dff7a4..b343c4ac8 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -248,6 +248,31 @@ static __global__ void top_k_radix_gather(
+     }
+ }
+ 
++// the 16 counters of the lanes summed over the warp: packed in pairs (16 bits each), then 4 + 2 + 1 words change lanes and two full steps
++static __device__ __forceinline__ void top_k_sum_digits(const int * cnt, int * wsum, const int lane) {
++    uint32_t c[8];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        c[i] = (uint32_t) cnt[2*i] + ((uint32_t) cnt[2*i + 1] << 16);
++    }
++#pragma unroll
++    for (int h = 4; h > 0; h >>= 1) {
++        const bool up = lane & h;
++#pragma unroll
++        for (int i = 0; i < h; ++i) {
++            const uint32_t a = c[i], b = c[i + h];
++            c[i] = (up ? b : a) + __shfl_xor_sync(0xffffffff, up ? a : b, h, 32);
++        }
++    }
++    uint32_t v = c[0];
++    v += __shfl_xor_sync(0xffffffff, v,  8, 32);
++    v += __shfl_xor_sync(0xffffffff, v, 16, 32);
++    if (lane < 8) {
++        wsum[2*lane + 0] = v & 0xFFFF;
++        wsum[2*lane + 1] = v >> 16;
++    }
++}
++
+ // Kepler: one block per row, the row's keys staged in shared memory, radix-16 select with per-thread register
+ // counters (no shared-memory atomics: on cc < 5.0 they are lock loops, and the top digits of similar floats all
+ // hit the same bins), then an ordered compaction: the result lists the selected columns in ascending order, ties
+@@ -311,21 +336,12 @@ static __device__ __forceinline__ void top_k_r16_row(const float * __restrict__
+                 }
+             }
+         }
+-#pragma unroll
+-        for (int b = 0; b < 16; ++b) {
+-            int v = cnt[b];
+-#pragma unroll
+-            for (int off = 16; off > 0; off >>= 1) {
+-                v += __shfl_xor_sync(0xffffffff, v, off, warp_size);
+-            }
+-            if (lane == 0) {
+-                wsum[warp][b] = v;
+-            }
+-        }
++        top_k_sum_digits(cnt, wsum[warp], lane);
+         __syncthreads();
+         if (warp == 0) {
+             int total = 0;
+             if (lane < 16) {
++#pragma unroll
+                 for (int w = 0; w < nwarps; ++w) {
+                     total += wsum[w][lane];
+                 }
+@@ -466,21 +482,12 @@ static __device__ __forceinline__ void top_k_select_smem(const uint32_t * keys,
+                 }
+             }
+         }
+-#pragma unroll
+-        for (int b = 0; b < 16; ++b) {
+-            int v = cnt[b];
+-#pragma unroll
+-            for (int off = 16; off > 0; off >>= 1) {
+-                v += __shfl_xor_sync(0xffffffff, v, off, warp_size);
+-            }
+-            if (lane == 0) {
+-                st.wsum[warp][b] = v;
+-            }
+-        }
++        top_k_sum_digits(cnt, st.wsum[warp], lane);
+         __syncthreads();
+         if (warp == 0) {
+             int total = 0;
+             if (lane < 16) {
++#pragma unroll
+                 for (int w = 0; w < nwarps; ++w) {
+                     total += st.wsum[w][lane];
+                 }
+@@ -507,7 +514,7 @@ static __device__ __forceinline__ void top_k_select_smem(const uint32_t * keys,
+     }
+ }
+ 
+-// Rows that do not fit in shared memory (QSA indexer above ~40k context): one block per row. A sample of at most 2048 columns gives a value
++// Rows from 3072 columns on (QSA indexer above ~12k context): one block per row. A sample of at most 2048 columns gives a value
+ // that is almost surely a little below the k-th largest, one pass over the row keeps the columns at or above it, and the exact selection
+ // runs on these ~900. Fewer than k or more than 2048 of them (many ties): the row takes the passes over global memory, so the result is
+ // always exact and the same as k_top_k_r16_oneblock. Benchmark: bench/topkdec.cu
+@@ -725,7 +732,10 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     if (getenv("KG_TOPK_DEBUG")) {
+         fprintf(stderr, "KG_TOPK: ncols %lld nrows %lld k %lld\n", (long long) ncols, (long long) nrows, (long long) k);
+     }
+-    if (kg_topk == 3 && (size_t) ncols * sizeof(uint32_t) + 4096 <= ggml_cuda_info().devices[device].smpb) {
++    // a sample first: 2 rows of 2048 / 4096 / 8192 / 24640 columns, k 512: 28 / 42 / 71 / 239 us -> - / 30 / 36 / 57 us on the K40m
++    static const bool kg_topk_sample = [] { const char * e = getenv("KG_TOPK_SAMPLE"); return e == nullptr || atoi(e) != 0; }();
++    const bool sampled = kg_topk_sample && ncols >= 3072 && ncols >= 6*k && k <= 640;
++    if (kg_topk == 3 && !sampled && (size_t) ncols * sizeof(uint32_t) + 4096 <= ggml_cuda_info().devices[device].smpb) {
+         k_top_k_r16_oneblock<512, true><<<nrows, 512, ncols * sizeof(uint32_t), stream>>>(src0_d, dst_d, ncols, k);
+         CUDA_CHECK(cudaGetLastError());
+         return;
+@@ -733,8 +743,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     static const bool kg_topk_wide = [] { const char * e = getenv("KG_TOPK_WIDE"); return e == nullptr || atoi(e) != 0; }();
+     if (kg_topk == 3 && kg_topk_wide && ncols <= 65536 && GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc) &&
+             !turing_mma_available(ggml_cuda_info().devices[device].cc)) {
+-        static const bool kg_topk_sample = [] { const char * e = getenv("KG_TOPK_SAMPLE"); return e == nullptr || atoi(e) != 0; }();
+-        if (kg_topk_sample && ncols >= 8192 && k <= 640) {
++        if (sampled) {
+             k_top_k_sampled<<<nrows, 512, 0, stream>>>(src0_d, dst_d, ncols, k);
+         } else {
+             k_top_k_r16_oneblock<512, false><<<nrows, 512, 0, stream>>>(src0_d, dst_d, ncols, k);
+-- 
+2.39.5
+

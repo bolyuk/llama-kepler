@@ -1,0 +1,384 @@
+From 2eda4474af3a9451395151b82a3faf7e282ca9e9 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Fri, 25 Dec 2026 01:18:09 +0000
+Subject: [PATCH] cuda: own kernel for the sparse attention of decode batches
+ (Kepler)
+
+The tile kernel took 131 + 12 us per layer on the K40m for 2 queries over 2051 cells. The kernel
+of the prompt batches (4 heads per warp in registers, loads one group ahead) now also serves the
+few queries of a decode batch: the cell list is split over 8 blocks per SMX and a second kernel
+adds the parts. 2 queries with the sum: 87 us on the K40m, 64 on the K40c (was 143 / 114), relative
+difference to the prompt kernel 8e-7. KG_QSA_DEC: most queries x K/V heads, default 16, 0 = off.
+
+Lists now pay from 4096 cells on in decode too (KG_QSA_LISTS_DEC 2.9 -> 1.9).
+tg at depth 4.7k / 5.7k / 8k / 16k: +2.1 / +2.4 / +1.7 / +1.4 %.
+---
+ ggml/src/ggml-cuda/fattn-tile.cuh |   4 +
+ ggml/src/ggml-cuda/kepler-qsa.cu  | 273 +++++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/kepler-qsa.cuh |   4 +
+ src/models/qwen4exp.cpp           |   6 +-
+ 4 files changed, 280 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index b0ee326cf..f3d92866e 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -1328,6 +1328,10 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
+                 ggml_cuda_kepler_qsa_pp(ctx, dst);
+                 return;
+             }
++            if (ggml_cuda_kepler_qsa_dec_supported(dst, cc)) {
++                ggml_cuda_kepler_qsa_dec(ctx, dst);
++                return;
++            }
+             const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (type_K, type_V, DKQ, DV, 8, cc) / warp_size;
+             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, 8, cc);
+             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, 1, 8, false, false, type_K, type_V, true, true>;
+diff --git a/ggml/src/ggml-cuda/kepler-qsa.cu b/ggml/src/ggml-cuda/kepler-qsa.cu
+index 9064d7b6c..f43140451 100644
+--- a/ggml/src/ggml-cuda/kepler-qsa.cu
++++ b/ggml/src/ggml-cuda/kepler-qsa.cu
+@@ -208,13 +208,243 @@ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_pp_q8_0(
+     }
+ }
+ 
+-bool ggml_cuda_kepler_qsa_pp_supported(const ggml_tensor * dst, int cc) {
+-    static const int min_blocks = getenv("KG_QSA_PP") ? atoi(getenv("KG_QSA_PP")) : 256; // 0: off
++static constexpr int KD_NB    = 64;  // most cells per block
++static constexpr int KD_SPLIT = 256; // most blocks per query
++
++// The same for the few queries of a decode batch: the cell list of a query is split over many blocks, each leaves its unnormalised
++// sums with their maximum and total, and kepler_qsa_dec_sum puts them together. 2 queries x 2051 cells with the sum: 87 us on the
++// K40m, 64 on the K40c; the tile kernel took 143 / 114. Benchmark: bench/qd1/qsadec.cu
++static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_dec_q8_0(
++        const char * GGML_CUDA_RESTRICT Q, const char * GGML_CUDA_RESTRICT K, const char * GGML_CUDA_RESTRICT V, const int * GGML_CUDA_RESTRICT rows,
++        float * GGML_CUDA_RESTRICT part, float2 * GGML_CUDA_RESTRICT meta, const float scale, const int cap, const int n_kv_head, const int n_split,
++        const int64_t nb02, const int64_t nb03, const int64_t nb11, const int64_t nb12, const int64_t nb22) {
++    constexpr int NT = 32*KQ_NH/KQ_HW;
++    constexpr int NS = KQ_KB*KQ_HW;
++
++    __shared__ float A[KQ_NH][KQ_D];
++    __shared__ float P[KQ_NH/4][KD_NB][4];
++    __shared__ int   R[KD_NB];
++
++    const int lane  = threadIdx.x & 31;
++    const int hg    = threadIdx.x >> 5;
++    const int qk    = blockIdx.x / n_split, split = blockIdx.x - qk*n_split;
++    const int token = qk / n_kv_head, kvh = qk - token*n_kv_head;
++
++    Q    += token*nb03 + kvh*KQ_NH*nb02;
++    K    += kvh*nb12;
++    V    += kvh*nb22;
++    rows += (int64_t) token*(cap + 1);
++
++    const int n  = rows[cap];
++    const int ng = (n + KQ_KB - 1)/KQ_KB;                       // groups of cells in the list
++    const int k0 = KQ_KB*(ng*split/n_split);
++    const int nk = KQ_KB*(ng*(split + 1)/n_split) - k0;         // of this block, a multiple of KQ_KB
++    const int nv = min(nk, n - k0);                             // without the padding
++
++    for (int i = threadIdx.x; i < KQ_NH*KQ_D/4; i += NT) {
++        float4 q = __ldg((const float4 *) (Q + (i/(KQ_D/4))*nb02) + i % (KQ_D/4));
++        q.x *= scale; q.y *= scale; q.z *= scale; q.w *= scale;
++        ((float4 *) A)[i] = q;
++    }
++    if (nv > 0) {
++        R[threadIdx.x] = __ldg(rows + k0 + min((int) threadIdx.x, nv - 1))*(int) nb11;
++    }
++    __syncthreads();
++
++    const int sel = ((lane >> 2) & 1) ? 0x3210 : 0x5432;
++
++    float mx[KQ_HW];
++    float sm[KQ_HW];
++#pragma unroll
++    for (int h = 0; h < KQ_HW; ++h) {
++        mx[h] = -1e30f;
++        sm[h] = 0.0f;
++    }
++    float acc[KQ_HW][8];
++    if (nv > 0) {
++        uint32_t w0[KQ_KB], w1[KQ_KB], w2[KQ_KB];
++        float d[KQ_KB];
++#pragma unroll
++        for (int k = 0; k < KQ_KB; ++k) {
++            kq_load(K + R[k], lane, w0[k], w1[k], w2[k], d[k]);
++        }
++        {
++            float q[KQ_HW][8];
++#pragma unroll
++            for (int h = 0; h < KQ_HW; ++h) {
++                const float4 * qp = (const float4 *) &A[hg*KQ_HW + h][lane*8];
++                const float4 a = qp[0];
++                const float4 b = qp[1];
++                q[h][0] = a.x; q[h][1] = a.y; q[h][2] = a.z; q[h][3] = a.w;
++                q[h][4] = b.x; q[h][5] = b.y; q[h][6] = b.z; q[h][7] = b.w;
++            }
++            for (int k1 = 0; k1 < nk; k1 += KQ_KB) {
++                float s[NS];
++                const bool same = k1 + KQ_KB < nk;
++                const char * base = same ? K : V;
++                const int * off = R + (same ? k1 + KQ_KB : 0);
++#pragma unroll
++                for (int k = 0; k < KQ_KB; ++k) {
++                    float x[8];
++                    kq_decode(x, w0[k], w1[k], w2[k], d[k], sel);
++                    kq_load(base + off[k], lane, w0[k], w1[k], w2[k], d[k]);
++#pragma unroll
++                    for (int h = 0; h < KQ_HW; ++h) {
++                        float t = q[h][0]*x[0];
++#pragma unroll
++                        for (int i = 1; i < 8; ++i) {
++                            t += q[h][i]*x[i];
++                        }
++                        s[k*KQ_HW + h] = t;
++                    }
++                }
++                kq_scatter<NS/2>(s, lane);
++#pragma unroll
++                for (int o = NS; o < 32; o <<= 1) {
++                    s[0] += __shfl_xor(s[0], o);
++                }
++                if (lane < NS) {
++                    P[hg][k1 + lane/KQ_HW][lane % KQ_HW] = s[0];
++                }
++            }
++        }
++        // softmax over the cells of the block, two per lane
++        {
++            const float4 a4 = *(const float4 *) P[hg][lane], b4 = *(const float4 *) P[hg][lane + 32];
++            float a[4] = { a4.x, a4.y, a4.z, a4.w }, b[4] = { b4.x, b4.y, b4.z, b4.w };
++            const bool la = lane < nv, lb = lane + 32 < nv;
++#pragma unroll
++            for (int h = 0; h < KQ_HW; ++h) {
++                float m = fmaxf(la ? a[h] : -1e30f, lb ? b[h] : -1e30f);
++#pragma unroll
++                for (int o = 16; o > 0; o >>= 1) {
++                    m = fmaxf(m, __shfl_xor(m, o));
++                }
++                mx[h] = m;
++                a[h] = la ? expf(a[h] - m) : 0.0f;
++                b[h] = lb ? expf(b[h] - m) : 0.0f;
++                float p = a[h] + b[h];
++#pragma unroll
++                for (int o = 16; o > 0; o >>= 1) {
++                    p += __shfl_xor(p, o);
++                }
++                sm[h] = p;
++            }
++            *(float4 *) P[hg][lane] = make_float4(a[0], a[1], a[2], a[3]);
++            if (nk > 32) {
++                *(float4 *) P[hg][lane + 32] = make_float4(b[0], b[1], b[2], b[3]);
++            }
++        }
++#pragma unroll
++        for (int h = 0; h < KQ_HW; ++h) {
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                acc[h][i] = 0.0f;
++            }
++        }
++        for (int k1 = 0; k1 < nk; k1 += KQ_KB) {
++            const int * off = R + min(k1 + KQ_KB, nk - KQ_KB); // the last group is loaded twice, a hit
++#pragma unroll
++            for (int k = 0; k < KQ_KB; ++k) {
++                float x[8];
++                kq_decode(x, w0[k], w1[k], w2[k], d[k], sel);
++                kq_load(V + off[k], lane, w0[k], w1[k], w2[k], d[k]);
++                const float4 p = *(const float4 *) P[hg][k1 + k];
++#pragma unroll
++                for (int i = 0; i < 8; ++i) {
++                    acc[0][i] += p.x*x[i];
++                    acc[1][i] += p.y*x[i];
++                    acc[2][i] += p.z*x[i];
++                    acc[3][i] += p.w*x[i];
++                }
++            }
++        }
++        // rows of 256 floats: query, head, split
++#pragma unroll
++        for (int h = 0; h < KQ_HW; ++h) {
++            float4 * o = (float4 *) (part + ((int64_t) (qk*KQ_NH + hg*KQ_HW + h)*n_split + split)*KQ_D + lane*8);
++            o[0] = make_float4(acc[h][0], acc[h][1], acc[h][2], acc[h][3]);
++            o[1] = make_float4(acc[h][4], acc[h][5], acc[h][6], acc[h][7]);
++        }
++    }
++    if (lane < KQ_HW) {
++        float m = mx[0], s = sm[0];
++#pragma unroll
++        for (int h = 1; h < KQ_HW; ++h) {
++            if (lane == h) { m = mx[h]; s = sm[h]; }
++        }
++        meta[(qk*KQ_NH + hg*KQ_HW + lane)*n_split + split] = make_float2(m, s);
++    }
++}
++
++// one block per query and head, one float4 of the output per thread
++static __global__ void __launch_bounds__(64, 8) kepler_qsa_dec_sum(const float * GGML_CUDA_RESTRICT part, const float2 * GGML_CUDA_RESTRICT meta, float * GGML_CUDA_RESTRICT dst, const int n_split) {
++    __shared__ float W[KD_SPLIT];
++    __shared__ float M[2], S[2];
++    const int t = threadIdx.x;
++    part += (int64_t) blockIdx.x*n_split*KQ_D;
++    meta += blockIdx.x*n_split;
++    float m = -1e30f;
++    for (int i = t; i < n_split; i += 64) {
++        m = fmaxf(m, meta[i].x);
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++        m = fmaxf(m, __shfl_xor(m, o));
++    }
++    if ((t & 31) == 0) {
++        M[t >> 5] = m;
++    }
++    __syncthreads();
++    m = fmaxf(M[0], M[1]);
++    float s = 0.0f;
++    for (int i = t; i < n_split; i += 64) {
++        const float2 v = meta[i];
++        const float w = v.y > 0.0f ? expf(v.x - m) : 0.0f;
++        W[i] = w;
++        s += w*v.y;
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++        s += __shfl_xor(s, o);
++    }
++    if ((t & 31) == 0) {
++        S[t >> 5] = s;
++    }
++    __syncthreads();
++    const float f = 1.0f/(S[0] + S[1]);
++    float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    int i = 0;
++    for (; i + 4 <= n_split; i += 4) {
++        float4 v[4];
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            v[k] = __ldg((const float4 *) (part + (int64_t) (i + k)*KQ_D) + t);
++        }
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const float w = W[i + k];
++            if (w > 0.0f) { // blocks without cells leave no sums
++                a.x += w*v[k].x; a.y += w*v[k].y; a.z += w*v[k].z; a.w += w*v[k].w;
++            }
++        }
++    }
++    for (; i < n_split; ++i) {
++        const float4 v = __ldg((const float4 *) (part + (int64_t) i*KQ_D) + t);
++        const float w = W[i];
++        if (w > 0.0f) {
++            a.x += w*v.x; a.y += w*v.y; a.z += w*v.z; a.w += w*v.w;
++        }
++    }
++    ((float4 *) (dst + (int64_t) blockIdx.x*KQ_D))[t] = make_float4(a.x*f, a.y*f, a.z*f, a.w*f);
++}
++
++static bool kepler_qsa_shapes_ok(const ggml_tensor * dst, int cc) {
+     const ggml_tensor * Q    = dst->src[0];
+     const ggml_tensor * K    = dst->src[1];
+     const ggml_tensor * V    = dst->src[2];
+     const ggml_tensor * rows = dst->src[5];
+-    if (min_blocks <= 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= 500 || !rows || dst->src[3] || dst->src[4]) {
++    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= 500 || !rows || dst->src[3] || dst->src[4]) {
+         return false;
+     }
+     float max_bias, softcap;
+@@ -223,13 +453,18 @@ bool ggml_cuda_kepler_qsa_pp_supported(const ggml_tensor * dst, int cc) {
+     // the lists are one per sequence (= token), all tokens read the same cache
+     return max_bias == 0.0f && softcap == 0.0f && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && Q->type == GGML_TYPE_F32 &&
+         Q->ne[0] == KQ_D && K->ne[0] == KQ_D && V->ne[0] == KQ_D && Q->ne[1] == 1 && Q->ne[2] == KQ_NH*K->ne[2] &&
+-        rows->ne[1]*rows->ne[2]*rows->ne[3] == Q->ne[3] && Q->ne[3]*K->ne[2] >= min_blocks &&
++        rows->ne[1]*rows->ne[2]*rows->ne[3] == Q->ne[3] &&
+         K->nb[1] == V->nb[1] && K->ne[1]*(int64_t) K->nb[1] <= INT32_MAX &&
+         Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 && K->nb[1] % 4 == 0 && K->nb[2] % 4 == 0 && V->nb[1] % 4 == 0 && V->nb[2] % 4 == 0 &&
+         (uintptr_t) Q->data % 16 == 0 && (uintptr_t) dst->data % 16 == 0 && (uintptr_t) K->data % 4 == 0 && (uintptr_t) V->data % 4 == 0 &&
+         ggml_is_contiguous(dst) && ggml_is_contiguous(rows);
+ }
+ 
++bool ggml_cuda_kepler_qsa_pp_supported(const ggml_tensor * dst, int cc) {
++    static const int min_blocks = getenv("KG_QSA_PP") ? atoi(getenv("KG_QSA_PP")) : 256; // 0: off
++    return min_blocks > 0 && kepler_qsa_shapes_ok(dst, cc) && dst->src[0]->ne[3]*dst->src[1]->ne[2] >= min_blocks;
++}
++
+ void ggml_cuda_kepler_qsa_pp(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * Q    = dst->src[0];
+     const ggml_tensor * K    = dst->src[1];
+@@ -243,6 +478,36 @@ void ggml_cuda_kepler_qsa_pp(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++bool ggml_cuda_kepler_qsa_dec_supported(const ggml_tensor * dst, int cc) {
++    static const int max_queries = getenv("KG_QSA_DEC") ? atoi(getenv("KG_QSA_DEC")) : 16; // queries x K/V heads, 0: off
++    return kepler_qsa_shapes_ok(dst, cc) && dst->src[0]->ne[3]*dst->src[1]->ne[2] <= max_queries &&
++        dst->src[5]->ne[0] - 1 <= (KD_SPLIT - 1)*(KD_NB - KQ_KB);
++}
++
++void ggml_cuda_kepler_qsa_dec(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * V    = dst->src[2];
++    const ggml_tensor * rows = dst->src[5];
++    float scale;
++    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
++
++    const int cap = (int) rows->ne[0] - 1;
++    const int nq  = (int) (Q->ne[3]*K->ne[2]);
++    // a block takes up to KD_NB cells, whole groups of KQ_KB; 8 blocks per SMX for 2 queries and more, 4 for one
++    const int least = (cap + KQ_KB - 1)/(KD_NB - KQ_KB) + 1;
++    const int fill  = ggml_cuda_info().devices[ctx.device].nsm*(nq == 1 ? 4 : 8)/nq;
++    const int split = std::min(KD_SPLIT, std::max(least, fill));
++
++    ggml_cuda_pool_alloc<float>  part(ctx.pool(), (size_t) nq*KQ_NH*split*KQ_D);
++    ggml_cuda_pool_alloc<float2> meta(ctx.pool(), (size_t) nq*KQ_NH*split);
++    kepler_qsa_dec_q8_0<<<nq*split, 32*KQ_NH/KQ_HW, 0, ctx.stream()>>>(
++        (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const int *) rows->data, part.get(), meta.get(), scale,
++        cap, (int) K->ne[2], split, Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], V->nb[2]);
++    kepler_qsa_dec_sum<<<nq*KQ_NH, KQ_D/4, 0, ctx.stream()>>>(part.get(), meta.get(), (float *) dst->data, split);
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ // Indexer scores of a prompt batch: score[token][key] = sum over 4 heads of w * relu(q . k) + mask.
+ // The generic tile kernel stages keys and queries in 33 KB of shared memory, so only one block fits an SMX on cc 3.5. Here a warp
+ // keeps 2 tokens x 4 heads in registers, 4 of the 128 dims per lane, and takes 4 keys at once from the read-only cache; the 32
+diff --git a/ggml/src/ggml-cuda/kepler-qsa.cuh b/ggml/src/ggml-cuda/kepler-qsa.cuh
+index f4c7a1afe..55cb7ceba 100644
+--- a/ggml/src/ggml-cuda/kepler-qsa.cuh
++++ b/ggml/src/ggml-cuda/kepler-qsa.cuh
+@@ -5,6 +5,10 @@
+ bool ggml_cuda_kepler_qsa_pp_supported(const ggml_tensor * dst, int cc);
+ void ggml_cuda_kepler_qsa_pp(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
++// the same for the few queries of a decode batch (KG_QSA_DEC: most queries x K/V heads, 0 = off)
++bool ggml_cuda_kepler_qsa_dec_supported(const ggml_tensor * dst, int cc);
++void ggml_cuda_kepler_qsa_dec(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
+ // Kepler, prompt batches: indexer scores (ggml_lightning_indexer with 4 heads x 128 dims, F16 keys)
+ bool ggml_cuda_kepler_qsa_index_supported(const ggml_tensor * dst, int cc);
+ void ggml_cuda_kepler_qsa_index(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 7a31ab590..302cf5f95 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -891,14 +891,14 @@ public:
+ 
+     // Kepler: one compact cell list per token and no mask at all (the mask over the cache is 1 MiB per 1k cells with 512 tokens).
+     // KG_QSA_LISTS=0: the mask. With only a few times more cells than the selection the dense kernel over the mask is faster. The limits
+-    // (cells / selection) are measured: prompt batches with the kernel of kepler-qsa.cu break even at 4096 cells, small batches at
+-    // 7-8k, decode at 5-6k. The cells come in steps of 1024, so the limits stay below a step
++    // (cells / selection) are measured: with the kernels of kepler-qsa.cu prompt batches and decode break even at 4096 cells, small
++    // batches with the tile kernel at 7-8k. The cells come in steps of 1024, so the limits stay below a step
+     static bool lists_enabled() {
+         static const bool on = !getenv("KG_QSA_LISTS") || atoi(getenv("KG_QSA_LISTS")) != 0;
+         return on;
+     }
+     static float limit(uint32_t n_tokens) {
+-        static const float dec = getenv("KG_QSA_LISTS_DEC") ? atof(getenv("KG_QSA_LISTS_DEC")) : 2.9f;
++        static const float dec = getenv("KG_QSA_LISTS_DEC") ? atof(getenv("KG_QSA_LISTS_DEC")) : 1.9f;
+         static const float mid = getenv("KG_QSA_LISTS_MID") ? atof(getenv("KG_QSA_LISTS_MID")) : 4.0f;
+         static const float pp  = getenv("KG_QSA_LISTS_PP")  ? atof(getenv("KG_QSA_LISTS_PP"))  : 1.9f;
+         return n_tokens <= 4 ? dec : n_tokens < 256 ? mid : pp;
+-- 
+2.39.5
+

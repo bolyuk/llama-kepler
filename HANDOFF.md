@@ -5,10 +5,10 @@ DONE.md / RESULTS.md (closed items, all numbers and negatives). Owner rule: work
 between items; push after each finished item; everything (negatives too) goes into RESULTS.md.
 
 ## Rig state
-- **On again since 2026-12-24 10:39 CET** (woken by WoL). llama-server is stopped while tests run: start it at the end, then power off (owner). Production binaries: **0109, which can abort on a repeated prompt (fixed in 0111)**. 0115 passed the full test (`ab187.sh`), 0117 too (`ab193.sh`); 0119 has only the bench, op, KLD and short server tests; the deployment waits (the owner does not need the server now).
+- **On again since 2026-12-24 10:39 CET** (woken by WoL). llama-server is stopped while tests run: start it at the end, then power off (owner). Production binaries: **0109, which can abort on a repeated prompt (fixed in 0111)**. 0115 passed the full test (`ab187.sh`), 0117 too (`ab193.sh`); 0122 too (`ab205.sh`); 0123 and 0124 have only bench, op and server tests at up to 50k; the deployment waits (the owner does not need the server now).
 - gpu-rig (address and login: not in this public repo). Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0, K40c (reports cc 3.7, like GK210) CPU 00:01.1, both **PCIe Gen3 x8** since 2026-12-23 (before: x16 and Gen2 x4). Driver 470.256.02, CUDA 11.8.
-- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0122; build-rig has the same code. The old q8r_exact
+- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0124; build-rig has the same code. The old q8r_exact
   WIP is dropped (negative), diff in `patches/wip-0071-q8r-exact.diff`.
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
@@ -30,8 +30,8 @@ between items; push after each finished item; everything (negatives too) goes in
   busy card or 900 s otherwise. It does not watch servers on other ports. The address for its alerts is no longer in `tools/gpu-watchdog.sh`:
   **set `RELAY` in the unit before that file is installed again**, without it no alert is sent (the installed copy still has it). Source `tools/gpu-watchdog.sh`, old one `/usr/local/sbin/gpu-watchdog.sh.bak-20261223`.
 
-## Current numbers (0113, 2026-12-24, not deployed yet)
-Server MTP 77.2 t/s, 22.7 ms per round; after a 98k prompt 68.6 t/s, that prompt 277 s; at most 12063 of 12206 MiB, 73 C.
+## Current numbers (0122, 2026-12-25, not deployed yet)
+Server MTP 77.8 t/s, 22.5 ms per round; a 98k prompt takes 236 s (416 t/s), then 68.6 t/s; at most 12059 of 12206 MiB, 73 C. With 0124: 76.4 t/s after 5k, 74.9 after 24k, 73.1 after 50k.
 
 ## Production numbers (0109, 2026-12-24)
 Server MTP 74.4 t/s, 23.5 ms per round (`bench/head_test.py`, 6 prompts); after a 98k prompt 68.9 t/s, that prompt 276 s; at most 12063 of 12206 MiB, 73 C.
