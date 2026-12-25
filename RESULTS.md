@@ -2567,6 +2567,35 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 ### A16 closed without code: temperature > 0 (2026-12-24)
 - Greedy against probabilistic drafting at temperature 0.7 is within the noise (ab121), and with one draft token block verification accepts exactly what token verification accepts.
 
+### 0120: n-gram rows of a prompt read ahead (`bench/ppcold.py`, ab200, 2026-12-24)
+- The table is 10.7 GiB on the mapped file, 16 random rows of 72 bytes per token. 1024 tokens of new text: 0.17-0.25 s of SSD time (`bench/fio_rows.py`, ~80k reads/s), and the GPUs waited for it.
+  Now a thread of the server queues the reads of the next 2048 prompt tokens while the current batch runs (`KG_READ_AHEAD`, 0 = off).
+- 12000 tokens each, page cache dropped before the start, s: first text 33.60 / 33.62 -> 32.89, the next three 31.48 -> 31.16 (mean), cached text 31.14-31.35 in all runs; same answers. 8192 ahead: no better.
+- So about 1 % on new source code, 2 % on the first text after a start: C++ repeats many n-grams, the four texts read 525, 184, 58 and 151 MiB.
+- `madvise` on rows that are already cached costs 10 ms per 1024 tokens (0.4 %), left as it is.
+
+### 0121: grouped expert GEMM with larger blocks and a path for narrow tiles, prompts +7..9 % (`bench/mm3/`, ab201-ab203, 2026-12-24)
+- `kepler_mmid_gemm` was the largest kernel of a prompt (799 / 615 ms per 1024 tokens). Taken apart on the K40m, ms per 256 tiles of 2048 x 256: 4.42 with one column, 4.53 with 16, 6.31 with 32, 9.65 with 64.
+  Almost half does not depend on the columns: weights through shared memory, two barriers per step. Loads cost 0.5, the dequantisation 0.5.
+- Blocks of 128 rows x 256 threads (24 KB of shared memory): 16 instead of 12 warps per SM on the K40m, x gathered once for twice the rows.
+- Tiles of up to 16 columns: weights stay in registers, only x goes through shared memory, one barrier per step.
+
+| ms per 256 tiles, gate/up iq4_xs | 1-4 columns | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|
+| K40m | 4.45 -> **2.15** | 4.49 -> 2.61 | 4.53 -> 3.88 | 6.33 -> 5.66 | 9.66 -> **8.40** |
+| K40c | 3.45 -> 1.87 | 3.45 -> 2.11 | 3.47 -> 3.45 | 4.88 -> 4.90 | 7.71 -> 7.55 |
+
+- **pp512 360 -> 393, pp4096 420 -> 450.5, pp8192 413 -> 440.5 t/s.** The per-token GEMV now stops at 64 tokens (`KG_ID_GEMV_MAX`, was 256): **pp128 224 -> 250, pp192 243 -> 298, pp256 268 -> 347 t/s**; 32 and 48 as limits are slower at 32-48 tokens.
+- Server, 16000 tokens: 388.8 -> **420.4 t/s** (the draft head gains too, it works in batches of 128); 24k prompt fine, needle found.
+- Op test 1562 of 1562 on both cards with every batch forced through it; full tiles bit-identical, narrow ones 1e-6. KLD to a reference with other batches: wikitext 0.0062 old / 0.0069 new (0119 gave 0.0067-0.0070 there), code 0.0015 / 0.0015.
+- In the profile: 799 -> 641 ms (K40m), 615 -> 550 (K40c).
+
+### 0122: cells of the sparse prompt attention loaded ahead, +3.2 % (`bench/qp3/`, ab204, 2026-12-25)
+- After 0118 the list kernel runs from 4096 cells on: 353 ms per 1024 tokens on the K40m, 192 on the K40c. Only 16 of its warps fit an SMX on cc 3.5 (125 registers), 1.7 instructions per clock against 3.1: they wait for the cache.
+- Each cell is now loaded one group of 4 cells earlier, into the registers the decoded cell leaves; the list itself goes through shared memory.
+- 1024 queries x 2051 cells: **34.6 -> 23.7 ms on the K40m**, 18.9 -> 16.5 on the K40c, bit-identical. ptxas spills 11 words outside the hot path; three variants without them were not faster, and running sums in shared memory were slower (30.0).
+- **pp8192 436.5 -> 450.5 t/s**, KLD against 0121 0.000000.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

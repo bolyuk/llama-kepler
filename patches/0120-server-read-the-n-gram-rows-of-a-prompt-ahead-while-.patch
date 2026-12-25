@@ -1,0 +1,247 @@
+From 0816d00ed964916b50f47995de4f483210cf4959 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 24 Dec 2026 22:41:56 +0000
+Subject: [PATCH] server: read the n-gram rows of a prompt ahead while the GPUs
+ work on the batch before
+
+The rows of qwen4exp's n-gram table are read from the mapped file when an ubatch is set up,
+16 random pages per token, and the GPUs wait for the disk. The server knows the whole prompt,
+so a thread now queues the reads of the next KG_READ_AHEAD tokens (default 2048, 0 = off)
+while the current batch is computed. New staging call llama_model_prefetch_tokens(), a no-op
+for models without such a table.
+
+12000 tokens of text that is not in the page cache: 33.6 -> 32.9 s for the first text after
+the start, 31.48 -> 31.16 s for the following ones; nothing changes for cached text.
+---
+ src/llama-ext.h                 |  5 +++
+ src/llama-model.cpp             |  4 +++
+ src/llama-model.h               |  4 +++
+ src/models/models.h             |  1 +
+ src/models/qwen4exp.cpp         | 58 +++++++++++++++++++++++++--------
+ tools/server/server-context.cpp | 40 +++++++++++++++++++++++
+ 6 files changed, 99 insertions(+), 13 deletions(-)
+
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index d9cd4f936..9c1101cdf 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -174,6 +174,11 @@ LLAMA_API uint32_t llama_model_get_tok_embd(const struct llama_model * model, fl
+ // returns the number of elements written or 0 on error
+ LLAMA_API uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const llama_token * tokens, uint32_t n_tokens, float * out);
+ 
++// reads ahead what the model needs from the disk for tokens that are decoded soon (n-gram embeddings on mmap), a no-op for other models
++// the first n_skip tokens are only the context of the ones after them, tokens < 0 are image positions
++// blocks until the reads are queued: call it from a thread of its own
++LLAMA_API void llama_model_prefetch_tokens(const struct llama_model * model, const llama_token * tokens, size_t n_tokens, size_t n_skip);
++
+ // realtime models: number of tokens the output lags behind the audio input, used by mtmd; 0 if not applicable
+ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 6f39df470..44e62d1b1 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -4172,6 +4172,10 @@ uint64_t llama_model_n_params(const llama_model * model) {
+     return model->n_elements();
+ }
+ 
++void llama_model_prefetch_tokens(const llama_model * model, const llama_token * tokens, size_t n_tokens, size_t n_skip) {
++    model->prefetch_tokens(tokens, n_tokens, n_skip);
++}
++
+ bool llama_model_has_encoder(const llama_model * model) {
+     switch (model->arch) {
+         case LLM_ARCH_T5:
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 17d2c03ee..6f370a689 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1077,6 +1077,10 @@ struct llama_model {
+     // graph size budget: max graph nodes per model tensor
+     virtual uint32_t graph_nodes_per_tensor() const { return 8; }
+ 
++    // read ahead the rows of a lazily read embedding table for tokens that are decoded soon; the first n_skip tokens are only context
++    // tokens < 0 are image positions; blocks until the reads are queued, any thread
++    virtual void prefetch_tokens(const llama_token * /*tokens*/, size_t /*n_tokens*/, size_t /*n_skip*/) const {}
++
+     // apply Hadamard transform to the lightning indexer keys
+     virtual bool lid_k_hdmd() const { return false; }
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index 4c05b7d78..672d61dba 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3160,6 +3160,7 @@ struct llama_model_qwen4exp : public llama_model_base {
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
++    void prefetch_tokens(const llama_token * tokens, size_t n_tokens, size_t n_skip) const override;
+ 
+     // if false, the derived model does not use the LM head and builds its own output
+     virtual bool has_lm_head() const { return true; }
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 66985e805..7a31ab590 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1649,6 +1649,50 @@ public:
+     std::vector<llama_token> prev;
+ };
+ 
++// table rows of one position: ctx[0] is its token, ctx[s] the one s positions back, EOS from the first missing one on
++static void qwen4exp_ple_rows(const llama_hparams & hparams, const int64_t * ctx, int32_t * out) {
++    const int64_t per_gram = hparams.ple_heads_per_ngram;
++
++    for (int64_t n = 2; n <= (int64_t) hparams.ple_ngram_size; ++n) {
++        uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
++        for (int64_t j = 1; j < n; ++j) {
++            mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
++        }
++        const int64_t base = (n - 2) * per_gram;
++        for (int64_t g = 0; g < per_gram; ++g) {
++            const int64_t h_i = base + g;
++            out[h_i] = (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
++        }
++    }
++}
++
++void llama_model_qwen4exp::prefetch_tokens(const llama_token * tokens, size_t n_tokens, size_t n_skip) const {
++    if (!per_layer_tok_embd || !can_prefetch.count(per_layer_tok_embd) || n_skip >= n_tokens) {
++        return;
++    }
++
++    const int64_t eos     = hparams.ple_eos_token_id;
++    const int64_t img_tok = hparams.ple_image_token_id != 0 ? (int64_t) hparams.ple_image_token_id : eos;
++    const size_t  n_gram  = hparams.ple_ngram_size;
++    const size_t  n_heads = hparams.ple_n_heads;
++
++    // same rows as in llm_graph_input_qwen4exp_ple::set_input()
++    std::vector<int32_t> rows(n_heads * (n_tokens - n_skip));
++    std::vector<int64_t> ctx(n_gram);
++    for (size_t i = n_skip; i < n_tokens; ++i) {
++        ctx[0] = tokens[i] < 0 ? img_tok : tokens[i];
++        bool cut = false;
++        for (size_t s = 1; s < n_gram; ++s) {
++            const int64_t t = cut || i < s ? eos : tokens[i - s] < 0 ? img_tok : tokens[i - s];
++            cut = cut || t == eos;
++            ctx[s] = t;
++        }
++        qwen4exp_ple_rows(hparams, ctx.data(), rows.data() + (i - n_skip)*n_heads);
++    }
++
++    llama_prefetch_rows(per_layer_tok_embd, rows.data(), rows.size());
++}
++
+ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+     const auto & hparams = model.hparams;
+ 
+@@ -1666,7 +1710,6 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+     const int64_t n_tokens = ubatch->n_tokens;
+     const int64_t n_gram   = hparams.ple_ngram_size;
+     const int64_t n_heads  = hparams.ple_n_heads;
+-    const int64_t per_gram = hparams.ple_heads_per_ngram;
+     const int64_t eos      = hparams.ple_eos_token_id;
+     const int64_t n_prev   = n_gram - 1;
+ 
+@@ -1708,18 +1751,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+             ctx[s] = cut ? eos : t;
+         }
+ 
+-        for (int64_t n = 2; n <= n_gram; ++n) {
+-            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
+-            for (int64_t j = 1; j < n; ++j) {
+-                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
+-            }
+-            const int64_t base = (n - 2) * per_gram;
+-            for (int64_t g = 0; g < per_gram; ++g) {
+-                const int64_t h_i = base + g;
+-                idx[i * n_heads + h_i] =
+-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+-            }
+-        }
++        qwen4exp_ple_rows(hparams, ctx.data(), idx.data() + i*n_heads);
+     }
+ 
+     {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 1ccc76738..dd86c02fb 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -35,6 +35,7 @@
+ #include <random>
+ #include <utility>
+ #include <fstream>
++#include <future>
+ 
+ // fix problem with std::min and std::max
+ #if defined(_WIN32)
+@@ -327,6 +328,8 @@ struct server_slot {
+     int32_t n_keep  = 0;
+     int32_t i_batch = -1;
+ 
++    int32_t n_read_ahead = 0; // prompt tokens up to here are read ahead, see read_ahead()
++
+     // effective generation limit for the current task, -1 means unlimited
+     int32_t n_predict_max = -1;
+ 
+@@ -1172,7 +1175,41 @@ private:
+ 
+     int64_t t_last_load_progress_ms = 0;
+ 
++    // KG_READ_AHEAD: prompt tokens to read ahead beyond the current batch, 0 = off
++    const int32_t n_read_ahead_max = getenv("KG_READ_AHEAD") ? atoi(getenv("KG_READ_AHEAD")) : 2048;
++
++    std::future<void> read_ahead_job;
++
++    // while the GPUs work on this batch, read the n-gram rows of the prompt tokens after it from the disk
++    // n_start: prompt position of the batch, its first ubatch is read by the decode itself
++    void read_ahead(server_slot & slot, int32_t n_start) {
++        const int32_t n_ctx_tok = 8; // more than any n-gram
++        const int32_t first = std::max(slot.n_read_ahead, n_start + (int32_t) llama_n_ubatch(ctx_tgt));
++        const int32_t last  = std::min(slot.prompt.n_tokens() + n_read_ahead_max, slot.task->n_tokens());
++        if (n_read_ahead_max <= 0 || last - first < 256) {
++            return;
++        }
++        const int32_t begin = std::max(0, first - n_ctx_tok);
++
++        llama_tokens tokens;
++        tokens.reserve(last - begin);
++        for (int32_t i = begin; i < last; ++i) {
++            tokens.push_back(slot.task->tokens[i]);
++        }
++        if (read_ahead_job.valid()) {
++            read_ahead_job.wait();
++        }
++        read_ahead_job = std::async(std::launch::async, [model = llama_get_model(ctx_tgt), tokens = std::move(tokens), n_skip = first - begin]() {
++            llama_model_prefetch_tokens(model, tokens.data(), tokens.size(), n_skip);
++        });
++        slot.n_read_ahead = last;
++    }
++
+     void destroy() {
++        if (read_ahead_job.valid()) {
++            read_ahead_job.wait(); // it reads the mapping of the model
++        }
++
+         spec.reset();
+         spec_init.reset();
+ 
+@@ -4060,6 +4097,7 @@ private:
+                         slot.stats.update_prompt_start();
+ 
+                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
++                        slot.n_read_ahead = 0;
+ 
+                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
+                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
+@@ -4558,6 +4596,8 @@ private:
+                     // the number of tokens added to the batch for the current slot
+                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+ 
++                    read_ahead(slot, slot.prompt.n_tokens() - n_tokens_cur);
++
+                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
+ 
+                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+-- 
+2.39.5
+

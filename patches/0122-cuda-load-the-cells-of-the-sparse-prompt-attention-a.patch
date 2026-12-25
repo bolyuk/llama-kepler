@@ -1,0 +1,124 @@
+From 60e14a4655e2476939c4318ab52dcf0ab6fb6551 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Thu, 24 Dec 2026 23:59:44 +0000
+Subject: [PATCH] cuda: load the cells of the sparse prompt attention ahead
+ (Kepler)
+
+On cc 3.5 only 16 warps of kepler_qsa_pp_q8_0 fit an SMX, too few to hide the latency of the
+read-only cache: 1.7 instructions per clock against 3.1 on the K40c. Each cell is now loaded one
+group of 4 cells earlier, into the registers that the decoded cell leaves, also across the change
+from keys to values and to the next batch; the cell list goes through shared memory.
+
+1024 queries x 2051 cells: 34.6 -> 23.7 ms on the K40m, 18.9 -> 16.5 on the K40c, same bits.
+pp8192 436 -> 451 t/s.
+---
+ ggml/src/ggml-cuda/kepler-qsa.cu | 40 ++++++++++++++++++++------------
+ 1 file changed, 25 insertions(+), 15 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-qsa.cu b/ggml/src/ggml-cuda/kepler-qsa.cu
+index f92fe48b2..9064d7b6c 100644
+--- a/ggml/src/ggml-cuda/kepler-qsa.cu
++++ b/ggml/src/ggml-cuda/kepler-qsa.cu
+@@ -8,7 +8,8 @@
+ // which is what limits it on Kepler. Here a warp keeps 4 heads in registers, 8 of the 256 dims per lane: every cell is loaded
+ // and decoded once per warp straight from the read-only cache, and the only shared memory traffic is Q and the probabilities.
+ // 2 warps per block (4 heads each), one block per query and K/V head. More blocks per SMX with fewer registers spill and are slower.
+-// Benchmark: bench/qsapp.cu
++// Only 16 warps fit an SMX on cc 3.5, too few to hide the latency of the cache: the loads run one group of cells ahead.
++// Benchmark: bench/qsapp.cu, bench/qsapp3.cu
+ static constexpr int KQ_D  = 256; // dims per head
+ static constexpr int KQ_NH = 8;   // Q heads per K/V head
+ static constexpr int KQ_HW = 4;   // heads per warp
+@@ -59,6 +60,7 @@ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_pp_q8_0(
+ 
+     __shared__ float A[KQ_NH][KQ_D];             // scaled Q
+     __shared__ float P[KQ_NH/4][KQ_NB][4];       // scores, then probabilities
++    __shared__ int   R[KQ_NH/4][2][KQ_NB];       // byte offsets of the cells of this batch and the next one
+ 
+     const int lane  = threadIdx.x & 31;
+     const int hg    = threadIdx.x >> 5;
+@@ -76,9 +78,10 @@ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_pp_q8_0(
+         q.x *= scale; q.y *= scale; q.z *= scale; q.w *= scale;
+         ((float4 *) A)[i] = q;
+     }
++    const int n = rows[cap];
++    R[hg][0][lane] = n > 0 ? rows[min(lane, n - 1)]*(int) nb11 : 0;
+     __syncthreads();
+ 
+-    const int n   = rows[cap];
+     const int sel = ((lane >> 2) & 1) ? 0x3210 : 0x5432;
+ 
+     float acc[KQ_HW][8];
+@@ -94,7 +97,17 @@ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_pp_q8_0(
+         }
+     }
+ 
+-    for (int k0 = 0; k0 < n; k0 += KQ_NB) {
++    // the cells are loaded one group of KQ_KB ahead, into the registers that the decoded cell leaves; after the last keys of a batch
++    // come its first values, after the last values the first keys of the next batch
++    uint32_t w0[KQ_KB], w1[KQ_KB], w2[KQ_KB];
++    float d[KQ_KB];
++#pragma unroll
++    for (int k = 0; k < KQ_KB; ++k) {
++        kq_load(K + R[hg][0][k], lane, w0[k], w1[k], w2[k], d[k]);
++    }
++    int cur = 0;
++    for (int k0 = 0; k0 < n; k0 += KQ_NB, cur ^= 1) {
++        const int next = __ldg(rows + min(k0 + KQ_NB + lane, n - 1));
+         {
+             float q[KQ_HW][8];
+ #pragma unroll
+@@ -106,16 +119,13 @@ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_pp_q8_0(
+                 q[h][4] = b.x; q[h][5] = b.y; q[h][6] = b.z; q[h][7] = b.w;
+             }
+             for (int k1 = 0; k1 < KQ_NB; k1 += KQ_KB) {
+-                uint32_t w0[KQ_KB], w1[KQ_KB], w2[KQ_KB];
+-                float d[KQ_KB], s[NS];
+-#pragma unroll
+-                for (int k = 0; k < KQ_KB; ++k) {
+-                    kq_load(K + rows[min(k0 + k1 + k, n - 1)]*nb11, lane, w0[k], w1[k], w2[k], d[k]);
+-                }
++                float s[NS];
++                const char * base = k1 + KQ_KB < KQ_NB ? K : V;
+ #pragma unroll
+                 for (int k = 0; k < KQ_KB; ++k) {
+                     float x[8];
+                     kq_decode(x, w0[k], w1[k], w2[k], d[k], sel);
++                    kq_load(base + R[hg][cur][(k1 + KQ_KB + k) & (KQ_NB - 1)], lane, w0[k], w1[k], w2[k], d[k]);
+ #pragma unroll
+                     for (int h = 0; h < KQ_HW; ++h) {
+                         float t = q[h][0]*x[0];
+@@ -165,17 +175,16 @@ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_pp_q8_0(
+             }
+             *(float4 *) P[hg][lane] = make_float4(v[0], v[1], v[2], v[3]);
+         }
++        R[hg][cur ^ 1][lane] = next*(int) nb11;
+         for (int k1 = 0; k1 < KQ_NB && k0 + k1 < n; k1 += KQ_KB) {
+-            uint32_t w0[KQ_KB], w1[KQ_KB], w2[KQ_KB];
+-            float d[KQ_KB];
+-#pragma unroll
+-            for (int k = 0; k < KQ_KB; ++k) {
+-                kq_load(V + rows[min(k0 + k1 + k, n - 1)]*nb21, lane, w0[k], w1[k], w2[k], d[k]);
+-            }
++            const bool same = k1 + KQ_KB < KQ_NB;
++            const char * base = same ? V : K;
++            const int * off = R[hg][same ? cur : cur ^ 1];
+ #pragma unroll
+             for (int k = 0; k < KQ_KB; ++k) {
+                 float x[8];
+                 kq_decode(x, w0[k], w1[k], w2[k], d[k], sel);
++                kq_load(base + off[(k1 + KQ_KB + k) & (KQ_NB - 1)], lane, w0[k], w1[k], w2[k], d[k]);
+                 const float4 p = *(const float4 *) P[hg][k1 + k];
+ #pragma unroll
+                 for (int i = 0; i < 8; ++i) {
+@@ -215,6 +224,7 @@ bool ggml_cuda_kepler_qsa_pp_supported(const ggml_tensor * dst, int cc) {
+     return max_bias == 0.0f && softcap == 0.0f && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && Q->type == GGML_TYPE_F32 &&
+         Q->ne[0] == KQ_D && K->ne[0] == KQ_D && V->ne[0] == KQ_D && Q->ne[1] == 1 && Q->ne[2] == KQ_NH*K->ne[2] &&
+         rows->ne[1]*rows->ne[2]*rows->ne[3] == Q->ne[3] && Q->ne[3]*K->ne[2] >= min_blocks &&
++        K->nb[1] == V->nb[1] && K->ne[1]*(int64_t) K->nb[1] <= INT32_MAX &&
+         Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 && K->nb[1] % 4 == 0 && K->nb[2] % 4 == 0 && V->nb[1] % 4 == 0 && V->nb[2] % 4 == 0 &&
+         (uintptr_t) Q->data % 16 == 0 && (uintptr_t) dst->data % 16 == 0 && (uintptr_t) K->data % 4 == 0 && (uintptr_t) V->data % 4 == 0 &&
+         ggml_is_contiguous(dst) && ggml_is_contiguous(rows);
+-- 
+2.39.5
+
