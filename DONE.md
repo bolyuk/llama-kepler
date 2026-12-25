@@ -147,6 +147,7 @@ Closed items moved out of PLAN.md (open work stays there). Numbers and negatives
 - 2026-12-24: **0118** cell lists for prompts from 4096 cells on (pp8192 +6.3 %), **0119** delta net kernels for prompts (+4.5 %). A16 closed without code.
 - 2026-12-25: **0120** n-gram rows read ahead (+1 % on new text), **0121** grouped expert GEMM (prompts +7..9 %, 128-256 tokens +11..29 %), **0122** sparse prompt attention loads ahead (+3 % from 4096 cells on).
 - 2026-12-25: **0123** decode kernel for the sparse attention (+3 % after 5k tokens, +1.4 % after 24k), **0124** cheaper top-k (+1.2 % after 24k).
+- 2026-12-25: **0125** expert tiles with 3 columns per thread, grouped by shape (server prompts +1.1 %), **0126** draft head without attention and experts on prompt tokens (+0.4 %; draft ubatch 256 another +1 %).
 - 2026-12-24: **0107** expert kernels with x in registers and a shorter decode: 24.8 -> 24.0 ms per round, 70.9 -> 72.6 t/s. **0106** sync for draft decodes that nobody reads.
 - 2026-12-24: **0105** one launch per hyper-connection site (AllReduce + hc_post + norm + hc_down + hc_up + hc_pre), 2-token batches: 70.1 -> 70.8 t/s, identical texts.
   Negative the same night: hc chain split between the cards, MTP head A1 (RESULTS).

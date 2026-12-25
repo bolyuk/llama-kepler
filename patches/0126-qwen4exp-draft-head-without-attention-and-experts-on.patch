@@ -1,0 +1,61 @@
+From 0def5c29d3c121401b446e9bab24c0f24e9c4b4a Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Fri, 25 Dec 2026 03:02:39 +0000
+Subject: [PATCH 126/126] qwen4exp: draft head without attention and experts on
+ prompt tokens
+
+The head has one block. Of a prompt token only its K/V and its indexer key
+are read later, the rest of the block was computed and thrown away. With
+no output in the batch the attention and the FFN now stay out of the graph,
+with some outputs only their rows go on after the attention. KG_MTP_CROP:
+from this many tokens on, default 5, 0 = off.
+
+Server, 16k prompt: 439.4 -> 441.3 t/s, 445.6 with a draft ubatch of 256.
+Same answers.
+---
+ src/models/qwen4exp.cpp | 22 ++++++++++++++++++++--
+ 1 file changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 302cf5f95..16121f590 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -664,6 +664,24 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
+     ggml_tensor * cur    = attn_mix.cur;
+     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
++
++    // The head has one block, so of a token without output only the K/V and the indexer key are read later, and build_layer_attn
++    // adds their writes to the graph itself. KG_MTP_CROP: from this many tokens on, 0 = off. A draft round (up to 4 tokens)
++    // keeps the full graph, the CUDA backend has captured it
++    static const int64_t n_crop = [] {
++        const char * e = getenv("KG_MTP_CROP");
++        return e ? (int64_t) atoll(e) : (int64_t) 5;
++    }();
++    const bool crop = n_crop > 0 && n_tokens >= n_crop && n_outputs < n_tokens && crop_before_nextn(inp_out_ids);
++    if (crop) {
++        if (n_outputs == 0) {
++            cur = attn_mix.cur; // any tensor of this shape: the attention stays out of the graph
++        }
++        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++        attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
++        res_hc = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens), inp_out_ids);
++        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_outputs);
++    }
+     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+ 
+     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
+@@ -672,8 +690,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+ 
+     // the next draft step reads this residual as its h
+-    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
+-    ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
++    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
++    ggml_tensor * flat_out = inp_out_ids && !crop ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
+     res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
+     cb(res->t_h_nextn, "h_nextn", il);
+     ggml_build_forward_expand(gf, res->t_h_nextn);
+-- 
+2.39.5
+

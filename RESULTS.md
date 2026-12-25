@@ -2617,6 +2617,27 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 ### Negative: indexer keys of a decode batch loaded a group ahead (`bench/ix/`, ab209, 2026-12-25)
 - 24640 keys, 2 tokens: 56.7 us as it is, 53.6 one group ahead, 59.6 two groups. Reading the keys alone takes 30 us, so little is left. 16 instead of 32 keys per warp gives the same for free: 53.7 (K40m), 52.2 -> 47.6 (K40c); taken.
 
+### 0125: expert tiles with 3 columns per thread, tiles grouped by shape, about +1 % on prompts (`bench/mm6/`, ab209-ab213, 2026-12-25)
+- Tiles of 33-48 columns left 2 of 8 warps of `kepler_mmid_gemm` idle, tiles of 17-24 ran as 32. With 3 columns per thread, each group of 3 in 4 places of shared memory, no warp is idle: ms per 256 tiles, gate/up iq4_xs, K40m 8.34 -> 7.35 and 5.65 -> 5.15;
+  K40c 7.12 -> 6.62 and 4.83 -> 4.52. Each shape needs its own loop, a branch per step cost the full tiles 3-4 %.
+- **First A/B: nothing** (pp4096 451.0 / 454.0, pp8192 449.9 / 451.9 new / old, ab211). The bench had only tiles of one width. With a mix the gain is gone: neighbouring blocks run different loops and push each other out of the instruction cache.
+- A counting sort of the tile list by shape (one small launch) brings it back, also a little for the old kernel. 1024 tokens, sigma 1.0, ms by expert, old -> grouped, new:
+
+| | gate/up iq4_xs | gate/up q4_K | down q4_K | down q5_K |
+|---|---|---|---|---|
+| K40m | 6.52 -> **6.08** | 6.32 -> 5.99 | 7.01 -> 6.82 | 7.31 -> 7.00 |
+| K40c | 5.73 -> **5.31** | 5.51 -> 5.25 | 5.77 -> 5.53 | 5.94 -> 5.65 |
+
+- llama-bench +0.2..0.5 % (random tokens, close to the noise); **server, 16k prompt of source code: 434.5 -> 439.4 t/s**, 24k prompt 430 -> 436. KLD 0.000000, op test 1562 of 1562 on both cards, same texts.
+- Also in this patch: 16 keys per warp in the decode indexer (ab209).
+- **Lesson:** a bench of a kernel with several code paths needs the mix of the paths, not one after the other.
+
+### 0126: draft head without attention and experts on prompt tokens, +0.4 % (ab213, 2026-12-25)
+- The head has one block, so of a prompt token only its K/V and its indexer key are read later. The rest was computed and thrown away; now it is not in the graph (`KG_MTP_CROP`, from 5 tokens on, 0 = off).
+- Server, 16k prompt, mean of two passes: 439.4 -> 441.3 t/s. Expected were +4..5 %, because the head costs ~5.5 %: most of that is not the attention and the experts. Not profiled where it goes (left: uploads of the inputs, `eh_proj` over 4 streams, the hyper-connection mix, 8 small batches per 1024 tokens).
+- The batch size matters more: with `--spec-draft-n-ubatch 256` **445.6 t/s**, +19..28 MiB per card (12080 of 12206 MiB). Together with 0125 +2.6 % against 0124. The production command line still has 128.
+- Decode, turns and code edits the same (77.7-78.2, 0.62-1.05 s, 115 / 106 / 112 t/s), same texts.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

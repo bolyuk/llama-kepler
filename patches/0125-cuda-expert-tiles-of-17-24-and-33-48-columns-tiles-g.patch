@@ -1,0 +1,287 @@
+From 814ccaf6f1323be3b2bb8caa86e0a9ec5cc981d5 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Fri, 25 Dec 2026 03:02:39 +0000
+Subject: [PATCH 125/126] cuda: expert tiles of 17-24 and 33-48 columns, tiles
+ grouped by shape (Kepler)
+
+Tiles of 33 to 48 columns left 2 of 8 warps idle and tiles of 17 to 24
+columns ran as 32. They now use 3 columns per thread: 8 to 13 % less time
+per tile. In the order of the experts that gain was lost, neighbouring
+blocks ran different loops and shared one instruction cache, so a counting
+sort now groups the tiles by shape, widest first.
+
+A mix of 1024 tokens, K40m: gate/up iq4_xs 6.52 -> 6.08 ms, down q5_K
+7.31 -> 7.00. Server, 16k prompt: 434.5 -> 439.4 t/s, same bits.
+
+Also 16 instead of 32 keys per warp in the indexer of decode batches:
+56.7 -> 53.7 us at 24640 keys on the K40m, 52.2 -> 47.6 on the K40c.
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 169 ++++++++++++++++++------------
+ ggml/src/ggml-cuda/kepler-qsa.cu  |   2 +-
+ 2 files changed, 105 insertions(+), 66 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index aac6d62ac..b44f75434 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -5594,12 +5594,12 @@ void ggml_cuda_kepler_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tenso
+     }
+ }
+ 
+-// R rows (row .. row+3, with R = 8 also row+32 .. row+35) x 4 columns per thread: the lanes of a warp read different banks
+-template <int R>
+-static __device__ __forceinline__ void km_step(const float As[KM_KC][KM_BM], const float Bs[KM_KC][KM_BN], const int row, const int col, float acc[8][4]) {
++// R rows (row .. row+3, with R = 8 also row+32 .. row+35) x NC columns per thread: the lanes of a warp read different banks
++template <int R, int NC>
++static __device__ __forceinline__ void km_step(const float As[KM_KC][KM_BM], const float Bs[KM_KC][KM_BN], const int row, const int col, float acc[R][NC]) {
+ #pragma unroll
+     for (int k = 0; k < KM_KC; ++k) {
+-        float av[8];
++        float av[R];
+         const float4 a0 = *(const float4 *) &As[k][row];
+         av[0] = a0.x; av[1] = a0.y; av[2] = a0.z; av[3] = a0.w;
+         if constexpr (R == 8) {
+@@ -5611,7 +5611,7 @@ static __device__ __forceinline__ void km_step(const float As[KM_KC][KM_BM], con
+ #pragma unroll
+         for (int i = 0; i < R; ++i) {
+ #pragma unroll
+-            for (int c = 0; c < 4; ++c) {
++            for (int c = 0; c < NC; ++c) {
+                 acc[i][c] = fmaf(av[i], bv[c], acc[i][c]);
+             }
+         }
+@@ -5693,65 +5693,35 @@ static __device__ __forceinline__ void km_narrow(
+     }
+ }
+ 
+-// block: 256 threads, 128 rows x up to 64 columns (one tile of one expert), 4 columns per thread. With more than 32 columns
+-// warps w and w + 4 own columns 16w .. 16w+15 and 8 rows per thread. With 17 to 32 columns the warps without columns take half
+-// of the rows, below that see km_narrow
+-template <ggml_type type>
+-static __global__ void __launch_bounds__(256, 2) kepler_mmid_gemm(
+-        const char * __restrict__ W, const float * __restrict__ y, float * __restrict__ dst,
++// Tiles of more than 16 columns: R rows x NC columns per thread. R = 8: warps w and w + 4 own the same columns, 64 rows each;
++// R = 4: warps w, w + 2, w + 4, w + 6 share them, 32 rows each. NC = 3 (33 to 48 and 17 to 24 columns): each group of 3 columns takes 4 places
++// of Bs, so no warp is idle. Every shape has its own loop: a branch per step cost the full tiles 3 to 4 %
++template <ggml_type type, int R, int NC>
++static __device__ __forceinline__ void km_wide(
++        const char * __restrict__ wrow, const float * __restrict__ y, float * __restrict__ dst,
+         const int32_t * __restrict__ ids_src, const int32_t * __restrict__ ids_dst,
+-        const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
+-        const int K, const int nrows, const int64_t row_stride, const int64_t s_expert,
++        float As[KM_KC][KM_BM], float Bs[KM_KC][KM_BN], const int t, const int row0, const int ncols, const int nkc, const int nrows,
+         const int64_t s11, const int64_t s1, const int64_t s2, const int n_used, const int ntok) {
+-    __shared__ float As[KM_KC][KM_BM];
+-    __shared__ float Bs[KM_KC][KM_BN];
+-
+-    const ggml_cuda_mm_id_tile_spec ts = tile_spec[blockIdx.y];
+-    const int ncols = ts.col_high - ts.col_low;
+-    if (ncols <= 0 || ts.expert < 0) {
+-        return;
+-    }
+-    const int t    = threadIdx.x;
+     const int warp = t >> 5, lane = t & 31;
+-    const int row0 = blockIdx.x * KM_BM;
+-
+-    // dequantization: thread t takes row t % 128, half t / 128 of each 32-weight sub-block
+     const int arow = t & (KM_BM - 1), ahalf = t / KM_BM;
+-    const char * wrow = W + ts.expert*s_expert + (int64_t) min(row0 + arow, nrows - 1)*row_stride;
+-    const int nkc = K / KM_KC;
+-    if (ncols <= 16) {
+-#define KM_NARROW(NC4) km_narrow<type, NC4>(wrow, y, dst, ids_src + ts.col_low, ids_dst + ts.col_low, As, Bs, t, row0, ncols, nkc, nrows, s11, s1, s2, n_used, ntok)
+-        if (ncols <= 4) {
+-            KM_NARROW(1);
+-        } else if (ncols <= 8) {
+-            KM_NARROW(2);
+-        } else if (ncols <= 12) {
+-            KM_NARROW(3);
+-        } else {
+-            KM_NARROW(4);
+-        }
+-#undef KM_NARROW
+-        return;
+-    }
+-    // x gather: thread t < 128 takes column t % 64, 16 consecutive k (half t / 64 of the step)
++    // x gather: thread t < 128 takes place t % 64 of Bs, 16 consecutive k (half t / 64 of the step)
+     const int  bcol = t & (KM_BN - 1), bhalf = (t / KM_BN) & 1;
++    const int  xcol = NC*(bcol >> 2) + (bcol & 3);
+     const bool bown = t < 2*KM_BN;
+     const float * ycol = nullptr;
+-    if (bown && bcol < ncols) {
+-        ycol = y + (int64_t) ids_src[ts.col_low + bcol]*s11 + 16*bhalf;
++    if (bown && (bcol & 3) < NC && xcol < ncols) {
++        ycol = y + (int64_t) ids_src[xcol]*s11 + 16*bhalf;
+     }
+-    // R rows per thread, from row on; warp-uniform
+-    const int R    = ncols > 32 ? 8 : 4;
+-    const int cw   = R == 8 ? warp & 3 : warp & 1;
+-    const int row  = 4*(lane & 7) + (R == 8 ? 64*(warp >> 2) : 32*(warp >> 1));
+-    const int col0 = 16*cw + 4*(lane >> 3);
+-    const bool active = 16*cw < ncols;
++    const int cw  = R == 8 ? warp & 3 : warp & 1;
++    const int row = 4*(lane & 7) + (R == 8 ? 64*(warp >> 2) : 32*(warp >> 1));
++    const int grp = 4*cw + (lane >> 3); // group of NC columns
++    const bool active = 4*NC*cw < ncols;
+ 
+-    float acc[8][4];
++    float acc[R][NC];
+ #pragma unroll
+-    for (int i = 0; i < 8; ++i) {
++    for (int i = 0; i < R; ++i) {
+ #pragma unroll
+-        for (int c = 0; c < 4; ++c) {
++        for (int c = 0; c < NC; ++c) {
+             acc[i][c] = 0.0f;
+         }
+     }
+@@ -5793,37 +5763,103 @@ static __global__ void __launch_bounds__(256, 2) kepler_mmid_gemm(
+         }
+         __syncthreads();
+ 
+-        if (R == 8) {
+-            if (active) {
+-                km_step<8>(As, Bs, row, col0, acc);
+-            }
+-        } else {
+-            km_step<4>(As, Bs, row, col0, acc);
++        if (active) {
++            km_step<R, NC>(As, Bs, row, 4*grp, acc);
+         }
+     }
+ 
+ #pragma unroll
+-    for (int c = 0; c < 4; ++c) {
+-        const int col = col0 + c;
++    for (int c = 0; c < NC; ++c) {
++        const int col = NC*grp + c;
+         if (col >= ncols) {
+             continue;
+         }
+-        const int de    = ids_dst[ts.col_low + col];
++        const int de    = ids_dst[col];
+         const int token = de / n_used, slot = de % n_used;
+         if (token >= ntok) {
+             continue;
+         }
+         float * out = dst + slot*s1 + token*s2 + row0;
+ #pragma unroll
+-        for (int i = 0; i < 8; ++i) {
++        for (int i = 0; i < R; ++i) {
+             const int r = row + (i & 3) + (i >> 2)*32;
+-            if (i < R && row0 + r < nrows) {
++            if (row0 + r < nrows) {
+                 out[r] = acc[i][c];
+             }
+         }
+     }
+ }
+ 
++// Loop that a tile of this many columns runs in, widest first; KM_SHAPES = empty tile
++#define KM_SHAPES 8
++static __device__ __forceinline__ int km_shape(const int ncols) {
++    return ncols > 48 ? 0 : ncols > 32 ? 1 : ncols > 24 ? 2 : ncols > 16 ? 3 : ncols > 0 ? 4 + (16 - ncols)/4 : KM_SHAPES;
++}
++
++// Groups the tiles by shape. In the order of the experts neighbouring blocks run different loops and push each other out of the
++// instruction cache, which ate the whole gain of the 3-column shapes. The tiles write to different places, so their order is free
++static __global__ void kepler_mmid_sort_tiles(
++        const ggml_cuda_mm_id_tile_spec * __restrict__ in, ggml_cuda_mm_id_tile_spec * __restrict__ out, const int n) {
++    __shared__ int count[KM_SHAPES + 1];
++    __shared__ int next[KM_SHAPES + 1];
++    const int t = threadIdx.x;
++    if (t <= KM_SHAPES) {
++        count[t] = 0;
++    }
++    __syncthreads();
++    for (int i = t; i < n; i += blockDim.x) {
++        const ggml_cuda_mm_id_tile_spec ts = in[i];
++        atomicAdd(&count[ts.expert < 0 ? KM_SHAPES : km_shape(ts.col_high - ts.col_low)], 1);
++    }
++    __syncthreads();
++    if (t <= KM_SHAPES) {
++        int sum = 0;
++        for (int i = 0; i < t; ++i) {
++            sum += count[i];
++        }
++        next[t] = sum;
++    }
++    __syncthreads();
++    for (int i = t; i < n; i += blockDim.x) {
++        const ggml_cuda_mm_id_tile_spec ts = in[i];
++        out[atomicAdd(&next[ts.expert < 0 ? KM_SHAPES : km_shape(ts.col_high - ts.col_low)], 1)] = ts;
++    }
++}
++
++// block: 256 threads, 128 rows x up to 64 columns (one tile of one expert)
++template <ggml_type type>
++static __global__ void __launch_bounds__(256, 2) kepler_mmid_gemm(
++        const char * __restrict__ W, const float * __restrict__ y, float * __restrict__ dst,
++        const int32_t * __restrict__ ids_src, const int32_t * __restrict__ ids_dst,
++        const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
++        const int K, const int nrows, const int64_t row_stride, const int64_t s_expert,
++        const int64_t s11, const int64_t s1, const int64_t s2, const int n_used, const int ntok) {
++    __shared__ float As[KM_KC][KM_BM];
++    __shared__ float Bs[KM_KC][KM_BN];
++
++    const ggml_cuda_mm_id_tile_spec ts = tile_spec[blockIdx.y];
++    const int ncols = ts.col_high - ts.col_low;
++    if (ncols <= 0 || ts.expert < 0) {
++        return;
++    }
++    const int t    = threadIdx.x;
++    const int row0 = blockIdx.x * KM_BM;
++    // dequantization: thread t takes row t % 128, half t / 128 of each 32-weight sub-block
++    const char * wrow = W + ts.expert*s_expert + (int64_t) min(row0 + (t & (KM_BM - 1)), nrows - 1)*row_stride;
++#define KM_TILE(fn, ...) fn<type, __VA_ARGS__>(wrow, y, dst, ids_src + ts.col_low, ids_dst + ts.col_low, As, Bs, t, row0, ncols, K / KM_KC, nrows, s11, s1, s2, n_used, ntok)
++    switch (km_shape(ncols)) {
++        case 0: KM_TILE(km_wide, 8, 4); break; // 49 to 64 columns
++        case 1: KM_TILE(km_wide, 8, 3); break; // 33 to 48
++        case 2: KM_TILE(km_wide, 4, 4); break; // 25 to 32
++        case 3: KM_TILE(km_wide, 4, 3); break; // 17 to 24
++        case 4: KM_TILE(km_narrow, 4); break;
++        case 5: KM_TILE(km_narrow, 3); break;
++        case 6: KM_TILE(km_narrow, 2); break;
++        case 7: KM_TILE(km_narrow, 1); break; // 1 to 4
++    }
++#undef KM_TILE
++}
++
+ bool ggml_cuda_kepler_mmid_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
+     static const bool enabled = [] {
+         const char * e = getenv("GGML_CUDA_KEPLER_MMID");
+@@ -5868,15 +5904,18 @@ void ggml_cuda_kepler_mmid(ggml_backend_cuda_context & ctx, const ggml_tensor *
+ 
+     ggml_cuda_pool_alloc<int32_t> ids_src(ctx.pool(), ne_get_rows);
+     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows);
++    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(), max_tiles);
+     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), max_tiles);
+ 
+     const int si1  = (int) (ids->nb[1] / sizeof(int32_t));
+     const int sis1 = (int) (src1->nb[2] / src1->nb[1]);
+-    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src.get(), ids_dst.get(), tile_spec.get(),
++    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src.get(), ids_dst.get(), tiles.get(),
+         n_experts, ntok, n_used, (int) src1->ne[1], KM_BN, si1, sis1, /*write_inverse =*/ false,
+         dst->data, (int) dst->ne[0], (int64_t) (dst->nb[1] / sizeof(float)), (int64_t) (dst->nb[2] / sizeof(float)),
+         GGML_TYPE_F32, stream);
+     CUDA_CHECK(cudaGetLastError());
++    kepler_mmid_sort_tiles<<<1, 256, 0, stream>>>(tiles.get(), tile_spec.get(), (int) max_tiles);
++    CUDA_CHECK(cudaGetLastError());
+ 
+     const int nrows = (int) src0->ne[1];
+     const dim3 grid((nrows + KM_BM - 1) / KM_BM, (unsigned) max_tiles);
+diff --git a/ggml/src/ggml-cuda/kepler-qsa.cu b/ggml/src/ggml-cuda/kepler-qsa.cu
+index f43140451..ac4f84adc 100644
+--- a/ggml/src/ggml-cuda/kepler-qsa.cu
++++ b/ggml/src/ggml-cuda/kepler-qsa.cu
+@@ -670,7 +670,7 @@ void ggml_cuda_kepler_qsa_index(ggml_backend_cuda_context & ctx, ggml_tensor * d
+     const int n_token = q->ne[2];
+     const int n_key   = k->ne[2];
+     if (n_token <= 4) {
+-        const int warp_keys = n_key < 8192 ? 16 : 32;
++        const int warp_keys = 16;
+         const int n_block   = (n_key + KI_W*warp_keys - 1)/(KI_W*warp_keys);
+         auto * kernel = n_token == 1 ? kepler_qsa_index_dec_f16<1> : n_token == 2 ? kepler_qsa_index_dec_f16<2> : kepler_qsa_index_dec_f16<4>;
+         kernel<<<n_block, 32*KI_W, 0, ctx.stream()>>>(
+-- 
+2.39.5
+
