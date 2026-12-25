@@ -2703,6 +2703,29 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **What 64 candidates cost** (`ab226.sh`, server, runs 16 64 128 64 16 128, same texts with all three): 77.89 / 78.16 with 16, **77.45 / 77.32 with 64 (-0.8 %, +0.2 ms per round)**, 76.41 / 76.28 with 128 (-2.1 %).
 - **Full production test passed** (`ab226.sh`, clean build): pp4096 471.6, 77.24 t/s, 13 repeated prompts, 98k prompt 217 s = 452 t/s, needle found, 73.2 t/s after it, aborted prompts fine (2 of 3 aborted, texts equal), 40 of 40, turns 1.11 / 1.26 / 0.64 s, edits 114.7 / 106.5 / 112.3, images 30 of 30, 12114 of 12206 MiB, 72 C, no errors in the log.
 
+### 0131: short chat turns, 0.63 -> 0.28 s for 15 new tokens (A28, `bench/ab227.sh`-`ab231.sh`, 2026-12-25)
+- Timeline of a turn (`turntrace.cpp`, `LD_PRELOAD`; `turnfix.py`), 15 new tokens on 3.1k cached ones, 0130, ms: **checkpoints 3 x 80**, a batch of 1 token 72, a batch of 10 tokens 220, the last 4 tokens 65, draft head ~10. The first decode round of a request costs ~27 ms more (graph build and capture).
+- **Checkpoints:** 70 MiB of GDN states were read tensor by tensor and card by card into pageable memory, 0.9 GB/s. Now both cards at the same time, each through two pinned halves of 2 MiB: **80 -> 22 ms**, the restore uses the same path. Greedy texts after restored checkpoints are equal with both ways (`ckpt.py`, `KG_STATE_STAGED=0`).
+- **The token between the last answer and the last user message** had a batch and a checkpoint of its own. Up to 8 such tokens (`KG_CKPT_JOIN`) now go into the batch of the message, and the checkpoint is taken in front of them.
+- **Batches of 9-40 tokens:** above 8 tokens the dense weights went to SGEMM, which first unpacks all of them, ~100 ms per batch. The column GEMV now runs up to 40 tokens (`KG_Q8R_COLS`), `llama-bench`, ms per batch:
+
+| tokens | 9 | 10 | 12 | 16 | 20 | 24 | 32 | 40 | 48 | 64 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| limit 8 (before) | 160 | 163 | 167 | 175 | 185 | 195 | 212 | 256 | 281 | 335 |
+| limit 64 | 82 | 87 | 93 | 115 | 137 | 160 | 202 | 248 | 305 | 428 |
+
+- Server, prompt time of a turn, 0130 -> 0131:
+
+| new tokens | 15 | 34 | 78 | 172 | 253 | 436 |
+|---|---|---|---|---|---|---|
+| 0130, s | 0.63 | 0.67 | 0.89 | 1.09 | 1.30 | 1.59 |
+| 0131, s | **0.28** | 0.39-0.47 | 0.62 | 0.81 | 1.02 | 1.31 |
+
+- **Found on the way:** two turns of the same length captured the second one as CUDA graphs, +80 MiB per card (12137 MiB in the full test, 69 below the limit). Batches of more than 4 tokens are no longer captured (`KG_GRAPH_MAX_TOKENS`): 12092 MiB.
+- **A trap:** pinning the host buffer per card (upstream `ggml_cuda_copy_tensor_n`) crashes when two cards copy into the same buffer at once: one unpins pages that the other still uses. That path now runs with one device only.
+- What is left at 65-256 tokens (420 ms at 65, 700 at 256): every weight of the model is read once per batch, whatever its size.
+- **Full production test passed** (`ab231.sh`): pp4096 466 +- 9, 77.27 t/s, 13 repeated prompts, 98k prompt 216 s = 455 t/s, needle found, 68.8 t/s after it (another text than before: 73.2), restored checkpoints and aborted prompts fine, 40 of 40, turns 0.69 / 1.04 / 0.31 s (0130: 1.11 / 1.26 / 0.64), edits 114.7 / 106.9 / 112.0, images 30 of 30, 12092 of 12206 MiB, 75 C, no errors in the log.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

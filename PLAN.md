@@ -4,9 +4,9 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-25, patches up to 0130; production runs 0109, 0130 passed the full test and waits for the deployment)
+## Status (2026-12-25, patches up to 0131; production runs 0109, 0131 passed the full test and waits for the deployment)
 - **0110-0113: server MTP 77.2 t/s**, 22.7 ms per round; fix of a server abort on a repeated prompt (0111). 0114 closes a possible hang of 0112 after images. **0115: 78.0 t/s**, 22.5 ms per round. 0117: edits and copies of code 105-112 t/s (before: 98-104).
-- **0130 passed the full production test** with `--spec-draft-n-ubatch 256`: 77.3 t/s, 98k prompt 217 s (452 t/s), 73.2 t/s after it; the deployment is the owner's decision.
+- **0131 passed the full production test**; short chat turns take half the time (15 new tokens 0.63 -> 0.28 s). 0130 did, too, with `--spec-draft-n-ubatch 256`: 77.3 t/s, 98k prompt 217 s (452 t/s), 73.2 t/s after it; the deployment is the owner's decision.
 - **Order of the open work (2026-12-25, after the repo review):** A23, A24, A25 done (0130) -> deployment (owner) -> A26 -> A27 and A28 (measure only) -> A29 -> the rest. A26-A33 come from reading, none is measured. 0129 is done: +3 % on prompts.
 - A1-A8, A10, A11, A18-A20 and A22 are done or closed. Left in part A: A5 (needs a better head), A9 and A12-A14 (change the quality: owner's word), A15 (only for more than 128k), the sparsity half of A17 (quality), A21 (no gain, robustness).
 - **0105-0109: server MTP 74.4 t/s**, 23.5 ms per round (6 prompts), 68.9 t/s after a 98k prompt, prompts 355 t/s at 98k. The rig is on again since 2026-12-24 10:39 CET for the list below; production is stopped while tests run.
@@ -41,7 +41,7 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 | A22 | suffix drafts of up to 7 tokens while the cursor stays locked on (copies): ~6.5 ms per further token, so ~7.4 instead of 8.3 ms per token | **closed, negative**: 114.7 -> 88-93 t/s, the narrow kernels end at 4 tokens (ab192) |
 | A26 | exact lm_head for requests with `top_k <= 0` or logprobs | TOTEST R2 |
 | A27 | profile of a 3-token round against a 2-token round, after 0115 | TOTEST R6; break-even ~28 ms (calculated), now 29.4-30.4. Decides `K_train` in part B and whether A5 comes back |
-| A28 | fixed part of a short chat turn (~0.5 s) | TOTEST R8; profile first, matters for the voice assistant |
+| A28 | fixed part of a short chat turn (~0.5 s) | **done, 0131: 0.63 -> 0.28 s** for 15 new tokens |
 | A29 | task benchmark: code, reasoning, Russian, tool calls, several passages at 32k / 98k | TOTEST R5; gate for A15 and for everything that changes the quality |
 | A30 | DFlash2 again with the upstream fixes, acceptance only, off the rig | TOTEST R7; stop below ~67 % at 2 drafts |
 | A31 | single upstream commits: `--cache-disk`, `--kv-offload-dir` as a reference, two bug fixes | TOTEST U1-U5 |
@@ -55,7 +55,7 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 |---|---|
 | MTP head trained on our own target for the first token only (`K_train` = 1; item 26) | Colab; est. acceptance 0.75 -> 0.78-0.82. A1 (h_39 only, several steps) brought nothing. Variant: features of 3 layers (EAGLE-3). A27 first |
 | VBIOS: core clock 875 -> 1000-1050 MHz, memory stays at 3004 | owner only; the largest single lever, est. +10-15 % |
-| Deployment of 0130 | see RESULTS for the full test; it has the fix of A23, no `KG_TSK_T` needed in the unit |
+| Deployment of 0131 | see RESULTS for the full test; it has the fix of A23, no `KG_TSK_T` needed in the unit |
 | CI in Jenkins without a GPU: `git am`, compile, spillgate, documented defaults against the code | TOTEST R9; change of the homelab |
 | PCIe | **read 2026-12-24:** MaxReadReq 512 on both cards; relaxed ordering and ExtTag already on, ASPM off; MaxPayload 256 (K40m) and 128 (K40c, limit of its root port 00:01.1). Only MaxReadReq 4096 and StreamMemOps are left; est. at most -0.05..-0.15 ms |
 | Q4_K down experts in layers 32-39 | -268 MB over both cards (~+20k context, calculated), KLD +0.0016 (`research/2026-12-24-sensitivity-map.md`) |

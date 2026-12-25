@@ -1,4 +1,4 @@
-# Pending / to test (checked against RESULTS on 2026-12-25, state 0130)
+# Pending / to test (checked against RESULTS on 2026-12-25, state 0131)
 
 Ideas that are not verified on the rig. A confirmed item moves to PLAN.md or DONE.md, numbers go to RESULTS.md. The order of work is in PLAN.md, "What is open";
 this file says what the check is. New claims come in with the report for `research/2026-12-24-prompt.md`.
@@ -8,7 +8,7 @@ this file says what the check is. New claims come in with the report for `resear
 
 **Phase 0: fixes, deployment and lossless speed**
 0. R1, R3, R4: **done** (0130).
-1. **Deploy 0130** (owner's word needed, not given yet). Production is still 0109, which can abort on a repeated prompt (fixed in 0111) and starts at every boot.
+1. **Deploy 0131** (owner's word needed, not given yet). Production is still 0109, which can abort on a repeated prompt (fixed in 0111) and starts at every boot.
 2. **0129** hyper-connections split by tokens: **done**, +3 % on prompts (RESULTS).
 3. Prefill `AllReduce(routed)` / `shexp` overlap: closed on paper (RESULTS), the shared expert needs the bus as well.
 4. `KG_KV_STEP=4096` for `n_kv >= 4096`: **done** in 0130, +0.5 %.
@@ -79,7 +79,7 @@ this file says what the check is. New claims come in with the report for `resear
 | **R5** | quality is known only as KLD / perplexity and one needle at 98k (one depth, one code word); no task benchmark was ever run | small fixed set: code, reasoning, Russian, tool calls, questions that need several passages at 32k and 98k; paired against BF16 or Q8 (reference on Colab), temp 0. Report the paired difference, not the score alone |
 | **R6** | the price of the 3rd token was last taken apart on 2026-12-22 (+6.8 ms), before 0105-0115. Now a 3-token round is 29.4-30.4 ms against 22.5-23.0, so ~7 ms; the 2nd token costs ~4 | kprof3 of a 2- and a 3-token round on the same build. Calculated: at 0.75 / 0.58 acceptance a 3-token round breaks even at ~28 ms; 27 ms = ~80 t/s, 25.5 ms = ~85. First candidate: the router phase of 0115, which is for 2 tokens only |
 | **R7** | **DFlash2 was rejected on a broken path**: tested on 2026-12-16, 45 % acceptance blamed on the abliterated target. Upstream then fixed the target features (6d44fea7e, #33695: the attention input instead of the layer input, the GGUF must be converted again) and the draft vocabulary (e24105dc9, #34791); 1d113fe07 (#35642) gathers the features on the device | acceptance only, no port, stock upstream off the rig (Colab): new GGUF, our target, the 24 prompts, 2 drafts. **Stop below ~67 % accepted / drafted** (calculated: 2.33 tokens per 30 ms round to equal MTP, the draft itself not counted). The old `ggml-backend-meta.cpp` assert under `-sm tensor` matters only after that |
-| **R8** | short turns have a large fixed part: 22 / 85 / 125 new tokens take 0.61 / 1.02 / 1.13 s of prompt time (RESULTS, 0116); prompts of 32-128 tokens run at only 151-250 t/s. For a voice assistant this counts more than +5 % decode | timeline of one turn: checkpoint restore (70 MiB), graph builds and captures, ubatches of 5-255 tokens on slow paths, trailing 4 tokens. Then decide |
+| **R8** | short turns had a large fixed part | **done, 0131**: checkpoints 80 -> 22 ms, no batch for a single token, dense GEMV up to 40 tokens; 15 new tokens 0.63 -> 0.28 s (RESULTS) |
 | **R9** | no CI. Without a GPU these can run: `git am` of the series, compile, `tools/spillgate.py`, and "documented default = code default" (would have caught R1; 104 env switches in the code, 20 in the README) | Jenkins job on push (owner's word: change of the homelab). `tools/spill-baseline.txt` is from 2026-12-23, renew it first |
 | **R10** | the full production test is a chain of `ab*.sh` with paths under `/opt/llm/tmp`; it prints numbers without limits, and parts exist only on the rig | one script in `bench/` with pass / fail limits: t/s, KLD, needles, repeated prompts, VRAM peak, temperature |
 | **R11** | small: the README quick start binds `0.0.0.0` without `--api-key` and lacks `-np 1` and `-ctkd/-ctvd q8_0`; `build.sh` does `checkout -B kepler` and so overwrites a local branch of that name | fix the text; let `build.sh` stop when the branch has commits of its own |

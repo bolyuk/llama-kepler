@@ -1,0 +1,396 @@
+From 61bdf2eee9740d29bb702ee94bdeed28a60b832b Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Fri, 25 Dec 2026 17:35:54 +0000
+Subject: [PATCH] short chat turns: faster checkpoints, no batch for a single
+ token, dense GEMV up to 40 tokens
+
+A chat turn of 15 new tokens took 0.63 s. 0.24 s of it were three checkpoints of 70 MiB, read tensor by
+tensor into pageable memory (0.9 GB/s): states are now read and written by both cards at the same time
+through two pinned halves of 2 MiB each. The one token between the last answer and the last user message
+no longer gets a batch and a checkpoint of its own (KG_CKPT_JOIN). Batches of 9 to 40 tokens keep the
+dense weights on the column GEMV (KG_Q8R_COLS): the GEMM unpacks all of them first, ~100 ms per batch.
+Graphs of more than 4 tokens are no longer captured (KG_GRAPH_MAX_TOKENS): two turns of the same length
+captured the second one, +80 MiB per card for nothing.
+---
+ ggml/src/ggml-backend-meta.cpp    | 144 +++++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/batch-copy.cu  | 101 ++++++++++++++++++++-
+ ggml/src/ggml-cuda/ggml-cuda.cu   |   8 ++
+ ggml/src/ggml-cuda/kepler-gemv.cu |   5 +-
+ tools/server/server-context.cpp   |  11 ++-
+ 5 files changed, 261 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 54ea5db05..3adae84e1 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -16,6 +16,7 @@
+ #include <memory>
+ #include <set>
+ #include <string>
++#include <thread>
+ #include <tuple>
+ #include <utility>
+ #include <vector>
+@@ -1972,6 +1973,145 @@ static void ggml_backend_meta_buffer_reset(ggml_backend_buffer_t buffer) {
+     }
+ }
+ 
++// Reads and writes of many tensors at once (states of a sequence): every device moves its own parts, both at the same time.
++struct ggml_backend_meta_parts {
++    std::vector<ggml_tensor *> tensors;
++    std::vector<void *>        data;
++    std::vector<size_t>        offsets;
++    std::vector<size_t>        sizes;
++};
++
++// split the range of a tensor into contiguous parts per device; false if it takes too many of them or is no plain split
++static bool ggml_backend_meta_collect_parts(const ggml_tensor * tensor, char * data, size_t offset, size_t size, bool all_mirrors,
++        std::vector<ggml_backend_meta_parts> & parts) {
++    constexpr int64_t max_rows = 64;
++    const size_t n_bufs = parts.size();
++    const ggml_backend_meta_split_state ss = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
++
++    const auto add = [&](size_t j, size_t off, char * ptr, size_t n) {
++        if (n == 0) {
++            return;
++        }
++        parts[j].tensors.push_back(ggml_backend_meta_buffer_simple_tensor(tensor, j));
++        parts[j].data.push_back(ptr);
++        parts[j].offsets.push_back(off);
++        parts[j].sizes.push_back(n);
++    };
++
++    if (ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
++        for (size_t j = 0; j < (all_mirrors ? n_bufs : 1); j++) {
++            add(j, offset, data, size);
++        }
++        return true;
++    }
++    if (ss.axis != GGML_BACKEND_SPLIT_AXIS_0 && ss.axis != GGML_BACKEND_SPLIT_AXIS_1 && ss.axis != GGML_BACKEND_SPLIT_AXIS_2) {
++        return false;
++    }
++    if (!ggml_is_contiguous(tensor)) {
++        return false;
++    }
++    const size_t row_full = tensor->nb[ss.axis + 1];
++    if (offset % row_full != 0 || size % row_full != 0) {
++        return false;
++    }
++    const int64_t row0   = offset / row_full;
++    const int64_t n_rows = size   / row_full;
++    if (n_rows > max_rows) {
++        return false;
++    }
++
++    if (ss.n_segments != 1 || ss.nr[0] != 1) {
++        // same order as in ggml_backend_meta_buffer_get_tensor
++        if (ss.axis == GGML_BACKEND_SPLIT_AXIS_2 || (ss.axis == GGML_BACKEND_SPLIT_AXIS_0 && tensor->ne[2] != 1) || tensor->ne[3] != 1) {
++            return false;
++        }
++        const int64_t blck = ss.axis == GGML_BACKEND_SPLIT_AXIS_0 ? ggml_blck_size(tensor->type) : 1;
++        size_t offset_data = 0;
++        std::vector<size_t> simple_offsets(n_bufs, 0);
++        for (size_t s = 0; s < ss.n_segments; s++) {
++            for (size_t r = 0; r < ss.nr[s]; r++) {
++                for (size_t j = 0; j < n_bufs; j++) {
++                    const ggml_tensor * simple = ggml_backend_meta_buffer_simple_tensor(tensor, j);
++                    const size_t n = ss.ne[s*n_bufs + j]/blck * tensor->nb[ss.axis];
++                    for (int64_t i = 0; i < n_rows; i++) {
++                        add(j, simple_offsets[j] + (row0 + i)*simple->nb[ss.axis + 1], data + offset_data + i*row_full, n);
++                    }
++                    offset_data       += n;
++                    simple_offsets[j] += n;
++                }
++            }
++        }
++        GGML_ASSERT(offset_data == row_full);
++        return true;
++    }
++
++    size_t offset_j = 0;
++    for (size_t j = 0; j < n_bufs; j++) {
++        const size_t n = ggml_backend_meta_buffer_simple_tensor(tensor, j)->nb[ss.axis + 1];
++        for (int64_t i = 0; i < n_rows; i++) {
++            add(j, (row0 + i)*n, data + offset_j + i*row_full, n);
++        }
++        offset_j += n;
++    }
++    GGML_ASSERT(offset_j == row_full);
++    return true;
++}
++
++template <typename F>
++static void ggml_backend_meta_run_parts(std::vector<ggml_backend_meta_parts> & parts, const F & run) {
++    std::vector<std::thread> threads;
++    for (size_t j = 1; j < parts.size(); j++) {
++        if (!parts[j].tensors.empty()) {
++            threads.emplace_back([&run, &parts, j] { run(parts[j]); });
++        }
++    }
++    if (!parts[0].tensors.empty()) {
++        run(parts[0]);
++    }
++    for (auto & t : threads) {
++        t.join();
++    }
++}
++
++static void ggml_backend_meta_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const ggml_tensor * const * tensors, void * const * data,
++        const size_t * offsets, const size_t * sizes, size_t n_tensors) {
++    std::vector<ggml_backend_meta_parts> parts(ggml_backend_meta_buffer_n_bufs(buffer));
++    const bool weights = buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS; // may be stored in another layout
++    for (size_t i = 0; i < n_tensors; i++) {
++        if (sizes[i] != 0 && (weights ||
++                !ggml_backend_meta_collect_parts(tensors[i], (char *) data[i], offsets[i], sizes[i], /*all_mirrors =*/ false, parts))) {
++            ggml_backend_tensor_get(tensors[i], data[i], offsets[i], sizes[i]);
++        }
++    }
++    ggml_backend_meta_run_parts(parts, [](ggml_backend_meta_parts & p) {
++        std::vector<const ggml_tensor *> src(p.tensors.begin(), p.tensors.end());
++        std::vector<size_t> at(p.data.size()); // from address 0: the pointers are absolute
++        for (size_t i = 0; i < at.size(); i++) {
++            at[i] = (size_t) (uintptr_t) p.data[i];
++        }
++        ggml_backend_tensor_get_n(src.data(), nullptr, p.offsets.data(), p.sizes.data(), at.data(), src.size());
++    });
++}
++
++static void ggml_backend_meta_buffer_set_tensor_n(ggml_backend_buffer_t buffer, ggml_tensor * const * tensors, const void * const * data,
++        const size_t * offsets, const size_t * sizes, size_t n_tensors) {
++    std::vector<ggml_backend_meta_parts> parts(ggml_backend_meta_buffer_n_bufs(buffer));
++    const bool weights = buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS; // may be stored in another layout
++    for (size_t i = 0; i < n_tensors; i++) {
++        if (sizes[i] != 0 && (weights ||
++                !ggml_backend_meta_collect_parts(tensors[i], (char *) const_cast<void *>(data[i]), offsets[i], sizes[i], /*all_mirrors =*/ true, parts))) {
++            ggml_backend_tensor_set(tensors[i], data[i], offsets[i], sizes[i]);
++        }
++    }
++    ggml_backend_meta_run_parts(parts, [](ggml_backend_meta_parts & p) {
++        std::vector<size_t> at(p.data.size());
++        for (size_t i = 0; i < at.size(); i++) {
++            at[i] = (size_t) (uintptr_t) p.data[i];
++        }
++        ggml_backend_tensor_set_n(p.tensors.data(), nullptr, p.offsets.data(), p.sizes.data(), at.data(), p.tensors.size());
++    });
++}
++
+ static const ggml_backend_buffer_i ggml_backend_meta_buffer_iface = {
+     /* .free_buffer     = */ ggml_backend_meta_buffer_free_buffer,
+     /* .get_base        = */ ggml_backend_meta_buffer_get_base,
+@@ -1984,8 +2124,8 @@ static const ggml_backend_buffer_i ggml_backend_meta_buffer_iface = {
+     /* .cpy_tensor      = */ nullptr,
+     /* .clear           = */ ggml_backend_meta_buffer_clear,
+     /* .reset           = */ ggml_backend_meta_buffer_reset,
+-    /* .set_tensor_n    = */ NULL,
+-    /* .get_tensor_n    = */ NULL,
++    /* .set_tensor_n    = */ ggml_backend_meta_buffer_set_tensor_n,
++    /* .get_tensor_n    = */ ggml_backend_meta_buffer_get_tensor_n,
+     /* .cpy_tensor_n    = */ NULL,
+ };
+ 
+diff --git a/ggml/src/ggml-cuda/batch-copy.cu b/ggml/src/ggml-cuda/batch-copy.cu
+index 920b2b15d..a3e49faea 100644
+--- a/ggml/src/ggml-cuda/batch-copy.cu
++++ b/ggml/src/ggml-cuda/batch-copy.cu
+@@ -3,6 +3,7 @@
+ #include "ggml-cpp.h"
+ 
+ #include <climits>
++#include <mutex>
+ 
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ struct ggml_cuda_batch_copy_descriptor {
+@@ -206,14 +207,110 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
+ #endif
+ }
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++// Larger states go through two small pinned halves per device: the copy engine fills one half while the CPU empties the other. A pageable
++// copy runs at ~1 GB/s here, and pinning the whole host range costs more than it saves for a buffer that is used once.
++struct ggml_cuda_staging {
++    static constexpr size_t half = 2*1024*1024;
++    std::mutex     mutex;
++    char *         host   = nullptr;
++    cudaEvent_t    done[2] = {};
++    bool           failed = false;
++
++    bool init() {
++        if (host == nullptr && !failed) {
++            failed = cudaMallocHost((void **) &host, 2*half) != cudaSuccess ||
++                cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming) != cudaSuccess ||
++                cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming) != cudaSuccess;
++            if (failed) {
++                (void) cudaGetLastError();
++                GGML_LOG_WARN("%s: no pinned staging memory, copying directly\n", __func__);
++            }
++        }
++        return !failed;
++    }
++};
++
++// With several devices this replaces ggml_cuda_copy_tensor_n: their parts of one buffer interleave and are moved at the same time, and one
++// device must not unpin pages that the copy of another one is using.
++static bool ggml_cuda_copy_tensor_n_staged(int device, bool to_host, const ggml_tensor * const * tensors, const void * const * data,
++        const size_t * offsets, const size_t * sizes, size_t n_tensors) {
++    static const bool enabled = getenv("KG_STATE_STAGED") == nullptr || atoi(getenv("KG_STATE_STAGED")) != 0;
++    size_t total = 0;
++    for (size_t i = 0; i < n_tensors; ++i) {
++        total += sizes[i];
++    }
++    if (!enabled || total < 1024*1024) {
++        return false;
++    }
++    static ggml_cuda_staging stagings[GGML_CUDA_MAX_DEVICES];
++    ggml_cuda_staging & st = stagings[device];
++    std::lock_guard<std::mutex> lock(st.mutex);
++    if (!st.init()) {
++        return false;
++    }
++
++    struct part { char * host; size_t offset; size_t size; };
++    std::vector<part> parts[2]; // reads: what the CPU still has to take out of each half
++    cudaStream_t stream = cudaStreamPerThread;
++    int    h    = 0;
++    size_t fill = 0;
++
++    // the CPU may use half k again; the read parts in it go to their places first
++    const auto reclaim = [&](const int k) {
++        CUDA_CHECK(cudaEventSynchronize(st.done[k])); // returns at once if it was never recorded
++        for (const part & p : parts[k]) {
++            memcpy(p.host, st.host + k*st.half + p.offset, p.size);
++        }
++        parts[k].clear();
++    };
++
++    reclaim(0);
++    for (size_t i = 0; i < n_tensors; ++i) {
++        char * dev  = (char *) tensors[i]->data + offsets[i];
++        char * host = (char *) const_cast<void *>(data[i]);
++        for (size_t pos = 0; pos < sizes[i]; ) {
++            const size_t n   = std::min(sizes[i] - pos, st.half - fill);
++            char *       mid = st.host + h*st.half + fill;
++            if (to_host) {
++                CUDA_CHECK(cudaMemcpyAsync(mid, dev + pos, n, cudaMemcpyDeviceToHost, stream));
++                parts[h].push_back({host + pos, fill, n});
++            } else {
++                memcpy(mid, host + pos, n);
++                CUDA_CHECK(cudaMemcpyAsync(dev + pos, mid, n, cudaMemcpyHostToDevice, stream));
++            }
++            pos  += n;
++            fill += n;
++            if (fill == st.half) {
++                CUDA_CHECK(cudaEventRecord(st.done[h], stream));
++                h   ^= 1;
++                fill = 0;
++                reclaim(h);
++            }
++        }
++    }
++    CUDA_CHECK(cudaEventRecord(st.done[h], stream));
++    reclaim(h ^ 1);
++    reclaim(h);
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    return true;
++}
++#else
++static bool ggml_cuda_copy_tensor_n_staged(int, bool, const ggml_tensor * const *, const void * const *, const size_t *, const size_t *, size_t) {
++    return false;
++}
++#endif
++
+ bool ggml_cuda_get_tensor_n(int device,
+         const ggml_tensor * const * tensors, void * const * data, const size_t * offsets,
+         const size_t * sizes, size_t n_tensors) {
+-    return ggml_cuda_copy_tensor_n(device, cudaMemcpyDeviceToHost, tensors, data, offsets, sizes, n_tensors);
++    return ggml_cuda_copy_tensor_n_staged(device, true, tensors, data, offsets, sizes, n_tensors) ||
++        (ggml_backend_cuda_get_device_count() == 1 && ggml_cuda_copy_tensor_n(device, cudaMemcpyDeviceToHost, tensors, data, offsets, sizes, n_tensors));
+ }
+ 
+ bool ggml_cuda_set_tensor_n(int device,
+         ggml_tensor * const * tensors, const void * const * data, const size_t * offsets,
+         const size_t * sizes, size_t n_tensors) {
+-    return ggml_cuda_copy_tensor_n(device, cudaMemcpyHostToDevice, tensors, data, offsets, sizes, n_tensors);
++    return ggml_cuda_copy_tensor_n_staged(device, false, tensors, data, offsets, sizes, n_tensors) ||
++        (ggml_backend_cuda_get_device_count() == 1 && ggml_cuda_copy_tensor_n(device, cudaMemcpyHostToDevice, tensors, data, offsets, sizes, n_tensors));
+ }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 5f9e402ab..28a2bd87e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2525,6 +2525,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+             }
+         }
+ 
++        // wider batches than decode uses are not captured: two chat turns of the same length would capture the second one, which costs
++        // time and device memory for a replay that hardly ever comes
++        static const int64_t max_tokens = getenv("KG_GRAPH_MAX_TOKENS") ? atoi(getenv("KG_GRAPH_MAX_TOKENS")) : 4;
++        if (max_tokens > 0 && ((node->op == GGML_OP_DSV4_HC_PRE && node->ne[1] > max_tokens) ||
++                               (node->op == GGML_OP_MUL_MAT_ID  && node->ne[2] > max_tokens))) {
++            use_cuda_graph = false;
++        }
++
+         if (!use_cuda_graph) {
+             break;
+         }
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 253e19a31..04b6d7f22 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -3306,7 +3306,10 @@ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor
+     // the MTP eh_proj [4096 x 2048] gets hc = 4 columns per token: 12 with 3 tokens, 16 with 4. Without this the draft pass
+     // dequantised the whole matrix for a GEMM in every round that follows a fully accepted one
+     static const bool eh_wide = !getenv("KG_EH_WIDE") || atoi(getenv("KG_EH_WIDE")) != 0;
+-    const int64_t q8r_cols = eh_wide && src0->ne[0] == 4096 ? 16 : 8;
++    // up to KG_Q8R_COLS tokens: a GEMM first unpacks every dense weight, ~100 ms per batch whatever its size. Qwen4 35B-A3B on two cards,
++    // limit 8 / 64, ms per batch: 10 tokens 163 / 87, 16 175 / 115, 24 195 / 160, 32 212 / 202, 40 256 / 248, 48 281 / 305
++    static const int64_t q8r_max = getenv("KG_Q8R_COLS") ? atoi(getenv("KG_Q8R_COLS")) : 40;
++    const int64_t q8r_cols = std::max<int64_t>(q8r_max, eh_wide && src0->ne[0] == 4096 ? 16 : 8);
+     if (src0->type == GGML_TYPE_Q8_0 && ggml_cuda_kepler_q8r_is(src0)) { // any row length, up to q8r_cols columns
+         return dst->op == GGML_OP_MUL_MAT && src1->ne[1] >= 1 && src1->ne[1] <= q8r_cols && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+             src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && (uintptr_t) src1->data % 16 == 0 &&
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 254d0a7de..b0e72f193 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4521,6 +4521,7 @@ private:
+ 
+                     const auto & spans = slot.task->params.message_spans;
+                     const auto last_user_pos = spans.last_user_message_pos();
++                    static const int64_t n_before_user_max = getenv("KG_CKPT_JOIN") ? atoi(getenv("KG_CKPT_JOIN")) : 8;
+ 
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+ 
+@@ -4566,7 +4567,11 @@ private:
+                             const auto pos = slot.prompt.n_tokens();
+                             const auto & checkpoints = slot.prompt.checkpoints;
+ 
+-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
++                            // the few tokens between the last answer and the last user message do not get a batch of their own: the
++                            // checkpoint is taken in front of them
++                            const bool few_before = pos == last_user_pos && (int64_t) (batch.size() - n_tokens_prev) <= n_before_user_max;
++
++                            if (!few_before && (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step)) {
+                                 break;
+                             }
+                         }
+@@ -4603,7 +4608,7 @@ private:
+                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+ 
+                     const bool is_user_start = spans.is_user_start(n_tokens_start);
+-                    const bool is_last_user_message = n_tokens_start == last_user_pos;
++                    const bool is_last_user_message = n_tokens_start <= last_user_pos && last_user_pos <= n_tokens_start + n_before_user_max;
+ 
+                     // entire prompt has been processed
+                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
+@@ -4626,7 +4631,7 @@ private:
+                     } else {
+                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
+                         // message or we are near the end of the prompt
+-                        if (!is_user_start && !near_prompt_end) {
++                        if (!is_user_start && !is_last_user_message && !near_prompt_end) {
+                             do_checkpoint = false;
+                         }
+                     }
+-- 
+2.39.5
+
