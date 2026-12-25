@@ -2656,6 +2656,13 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - pp4096 451.6 t/s, six prompts 78.1 t/s, 13 repeated prompts, **98k prompt 232 s = 423 t/s, then 70.8 t/s** (0122: 236 s, 68.6), needle found, 40 of 40 varied requests, turns 1.05 / 1.20 / 0.62 s.
 - Edits of code 115.6 / 106.6 / 112.3 t/s, 30 of 30 images, at most 12088 of 12206 MiB, 73 C, no CUDA errors.
 
+### 0128: the last block of the target only stores its caches where the draft head reads nothing, +2..3 % on long prompts (ab217, 2026-12-25)
+- With the head every prompt token went through the attention and the experts of block 39, because the head reads the hidden rows. It reads them only for the first 1024 and the last 4096 tokens.
+- The drafter now tells the target before each batch when no row of it will be read (`llama_set_embeddings_nextn_skip`); block 39 then writes K, V and the indexer keys and nothing else, and the server does not wait for the cards after the batch.
+- Server, old and new: 5k prompt the same (all of it is read), 24k 440 -> **449**, 32k 445.0 -> **454.7**, 50k 436 -> **448 t/s**. Same texts, decode the same, same memory.
+- Without the head (llama-bench) the last block is cut in every ubatch without output: pp8192 451.4 / 452.0 -> 452.2 / 455.9, within the noise.
+- `KG_MTP_SKIP_ROWS=0`: off.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

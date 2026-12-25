@@ -4,7 +4,7 @@ Single-model project: anything that only helps this model is in scope (custom fo
 Targets: 50 t/s first (owner, 2026-12-16; reached with MTP), then as far as the hardware goes. Numbers and negatives:
 RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md. Work through the queue without asking between items (owner); push after each finished item.
 
-## Status (2026-12-24, patches up to 0127; production runs 0109, 0127 passed the full test and waits for the deployment)
+## Status (2026-12-24, patches up to 0128; production runs 0109, 0127 passed the full test and waits for the deployment)
 - **0110-0113: server MTP 77.2 t/s**, 22.7 ms per round; fix of a server abort on a repeated prompt (0111). 0114 closes a possible hang of 0112 after images. **0115: 78.0 t/s**, 22.5 ms per round. 0117: edits and copies of code 105-112 t/s (before: 98-104).
 - 0127 passed the full production test with `--spec-draft-n-ubatch 256`; the deployment is the owner's decision.
 - A1-A8, A10, A11, A18-A20 and A22 are done or closed. Left in part A: A5 (needs a better head), A9 and A12-A14 (change the quality: owner's word), A15 (only for more than 128k), the sparsity half of A17 (quality), A21 (no gain, robustness).

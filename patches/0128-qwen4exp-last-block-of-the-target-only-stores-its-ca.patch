@@ -1,0 +1,321 @@
+From 8f44f61e169d7a74a29f62aa123f0bac753fb97b Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Fri, 25 Dec 2026 12:48:29 +0000
+Subject: [PATCH] qwen4exp: last block of the target only stores its caches
+ where nothing is read
+
+With the draft head every prompt token went through the attention and the
+experts of the last block, because the head reads the hidden rows. But it
+reads only the start of a long prompt and the window before its end. Before
+each batch the drafter now tells the target when no row of it will be read
+(llama_set_embeddings_nextn_skip), and the last block then writes K, V and
+the indexer keys only. The cards are also not waited for after such a batch.
+A prompt without the head skips it in every ubatch without output.
+
+Server: 32k prompt 445 -> 455 t/s, 50k 436 -> 448, same texts.
+KG_MTP_SKIP_ROWS=0 turns the skip off, KG_MTP_CROP=0 the short graph.
+---
+ common/speculative.cpp          | 48 +++++++++++++++++++++++++++++++++
+ common/speculative.h            |  3 +++
+ include/llama.h                 |  4 +++
+ src/llama-context.cpp           | 11 +++++++-
+ src/llama-context.h             |  1 +
+ src/llama-cparams.h             |  1 +
+ src/llama-graph.cpp             |  2 +-
+ src/llama-graph.h               |  5 ++--
+ src/models/qwen4exp.cpp         | 22 ++++++++-------
+ tools/server/server-context.cpp |  1 +
+ 10 files changed, 85 insertions(+), 13 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 31d77bedb..2d452d0c4 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -211,6 +211,9 @@ struct common_speculative_impl {
+ 
+     virtual void prompt_end(llama_seq_id /*seq_id*/, llama_pos /*pos_end*/) {}
+ 
++    // the target is about to decode this batch
++    virtual void prepare(const common_batch & /*batch*/) {}
++
+     // decode what process() has put off, so that the draft context can be saved
+     virtual bool flush() { return true; }
+ 
+@@ -2271,6 +2274,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     llama_pos              window      = 4096;
+     llama_pos              window_keep = 1024;
+     std::vector<llama_pos> window_beg; // [n_seq] first position for the head
++    bool                   rows_skipped = false; // the target extracted no rows for the current batch, see prepare()
+ 
+     void add_deferred(llama_seq_id seq_id, llama_pos pos_end) {
+         // the deferred rows must continue the draft KV; if the caller trimmed or reset the memory in between
+@@ -2511,6 +2515,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     void prompt_end(llama_seq_id seq_id, llama_pos pos_end) override {
+         // aligned like the blocks of the sparse attention (4 tokens from the start of the sequence)
+         window_beg[seq_id] = window > 0 && !is_mem_shared && !chain_heads ? (pos_end - window) & ~3 : -1;
++        set_rows_skipped(false); // a failed decode leaves it set
+     }
+ 
+     // tokens between the kept start and the window are not given to the head. When the window starts past the end of its cache,
+@@ -2531,6 +2536,34 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         return true;
+     }
+ 
++    // In the middle of a long prompt, between the kept start and the window, the head reads no hidden row, then the target can leave
++    // the last block out. The head reads row k together with token k + 1, the text token behind it has the next position.
++    // KG_MTP_SKIP_ROWS=0: off
++    void prepare(const common_batch & batch_in) override {
++        static const bool on = !getenv("KG_MTP_SKIP_ROWS") || atoi(getenv("KG_MTP_SKIP_ROWS")) != 0;
++        rows_skipped = on && window > 0 && !is_mem_shared && !chain_heads && batch_in.size() >= 64;
++        std::vector<llama_pos> head_pos(rows_skipped ? n_seq : 0, -2);
++        for (int32_t k = 0; rows_skipped && k < (int32_t) batch_in.size(); ++k) {
++            const auto & t = batch_in.tokens[k];
++            const llama_seq_id s = t.seq_id;
++            if (t.id == LLAMA_TOKEN_NULL || !t.seq_ids_extra.empty() || t.output) {
++                rows_skipped = false;
++                break;
++            }
++            if (head_pos[s] == -2) {
++                head_pos[s] = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), s);
++            }
++            // the first test as in in_window(): a head whose cache already reaches the window takes every token
++            rows_skipped = window_beg[s] > head_pos[s] + 1 && t.pos[0] >= window_keep && t.pos[0] + 1 < window_beg[s];
++        }
++        set_rows_skipped(rows_skipped);
++    }
++
++    void set_rows_skipped(bool value) {
++        rows_skipped = value;
++        llama_set_embeddings_nextn_skip(params.ctx_tgt, value);
++    }
++
+     bool process(const common_batch & batch_in) override {
+         if (batch_in.size() <= 0) {
+             return true;
+@@ -2540,6 +2573,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             return true;
+         }
+ 
++        if (rows_skipped) {
++            set_rows_skipped(false); // for this batch only: an image chunk comes without prepare()
++            return !merge_catchup || flush_deferred();
++        }
++
+         const int32_t n_tokens = batch_in.size();
+ 
+         // remember the first and last batch index for each sequence
+@@ -4160,6 +4198,16 @@ bool common_speculative_process(common_speculative * spec, const common_batch &
+     return result;
+ }
+ 
++void common_speculative_prepare(common_speculative * spec, const common_batch & batch) {
++    if (spec == nullptr) {
++        return;
++    }
++
++    for (auto & impl : spec->impls) {
++        impl->prepare(batch);
++    }
++}
++
+ void common_speculative_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_end) {
+     if (spec == nullptr) {
+         return;
+diff --git a/common/speculative.h b/common/speculative.h
+index 237e4c1a7..d71f38779 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -89,6 +89,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+ // process the batch and update the internal state of the speculative context
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+ 
++// call before the target decodes the batch: tells the target if no hidden row of it will be read
++void common_speculative_prepare(common_speculative * spec, const common_batch & batch);
++
+ // a prompt that ends at position pos_end follows: the MTP head only sees its start and its end (KG_MTP_WINDOW)
+ void common_speculative_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_end);
+ 
+diff --git a/include/llama.h b/include/llama.h
+index 8fcc5b206..5d57e03d9 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1189,6 +1189,10 @@ extern "C" {
+     // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
+     LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
+ 
++    // While set, a decode extracts no nextn embeddings, for batches whose rows nobody reads (the middle of a long prompt).
++    // Unlike llama_set_embeddings_nextn() this keeps the reserved graph and the device buffer.
++    LLAMA_API void llama_set_embeddings_nextn_skip(struct llama_context * ctx, bool value);
++
+     // Select which appended NextN block the DECODER_MTP graph runs (offset past
+     // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
+     // chain multiple trained NextN heads. Default 0 (first head).
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 56fc4eec4..339928990 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -213,6 +213,7 @@ llama_context::llama_context(
+     cparams.embeddings              = params.embeddings;
+     cparams.embeddings_nextn        = false;
+     cparams.embeddings_nextn_masked = false;
++    cparams.embeddings_nextn_skip   = false;
+     cparams.offload_kqv             = params.offload_kqv;
+     cparams.no_perf                 = params.no_perf;
+ 
+@@ -1775,6 +1776,10 @@ bool llama_context::h_nextn_dev_alloc() {
+     return true;
+ }
+ 
++void llama_context::set_embeddings_nextn_skip(bool value) {
++    cparams.embeddings_nextn_skip = value;
++}
++
+ bool llama_context::set_embeddings_nextn_dev(bool value) {
+     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+ 
+@@ -2691,7 +2696,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+         auto * t_logits  = res->get_logits();
+         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
+-        auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
++        auto * t_h_nextn = cparams.embeddings_nextn && !cparams.embeddings_nextn_skip ? res->get_h_nextn()  : nullptr;
+ 
+         if (t_embd && res->get_embd_pooled()) {
+             t_embd = res->get_embd_pooled();
+@@ -5061,6 +5066,10 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
+     ctx->set_embeddings_nextn(value, masked);
+ }
+ 
++void llama_set_embeddings_nextn_skip(llama_context * ctx, bool value) {
++    ctx->set_embeddings_nextn_skip(value);
++}
++
+ bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
+     return ctx->set_embeddings_nextn_dev(value);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index afa450c63..a54c888ae 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -125,6 +125,7 @@ struct llama_context {
+ 
+     void set_embeddings (bool value);
+     void set_embeddings_nextn(bool value, bool masked);
++    void set_embeddings_nextn_skip(bool value);
+     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+     void set_embeddings_layer_inp_dev(bool value);
+ 
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 096c3d887..00cb977a0 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -36,6 +36,7 @@ struct llama_cparams {
+     bool embeddings;
+     bool embeddings_nextn;        // also extract the hidden state before the final output norm
+     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
++    bool embeddings_nextn_skip;   // no extraction for now, see llama_set_embeddings_nextn_skip()
+     bool causal_attn;
+     bool offload_kqv;
+     bool flash_attn;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 1db3be83e..3fa918a5c 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4753,7 +4753,7 @@ void llm_graph_context::build_layer_inp_dev() const {
+ 
+ void llm_graph_context::build_h_nextn_dev() const {
+     ggml_tensor * src = res->t_h_nextn;
+-    if (h_nextn_dev == nullptr || src == nullptr) {
++    if (h_nextn_dev == nullptr || src == nullptr || cparams.embeddings_nextn_skip) {
+         return;
+     }
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index ce376878e..050170faa 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1001,6 +1001,7 @@ struct llm_graph_params {
+             cparams.embeddings              == other.cparams.embeddings              &&
+             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
+             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
++            cparams.embeddings_nextn_skip   == other.cparams.embeddings_nextn_skip   &&
+             cparams.causal_attn             == other.cparams.causal_attn             &&
+             layer_inp_dev == other.layer_inp_dev &&
+             layer_inp_src == other.layer_inp_src &&
+@@ -1205,12 +1206,12 @@ struct llm_graph_context {
+ 
+     // true when the last layer must be narrowed to the output rows before the nextn hidden state is captured
+     bool crop_before_nextn(const ggml_tensor * inp_out_ids) const {
+-        return inp_out_ids != nullptr && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
++        return inp_out_ids != nullptr && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked || cparams.embeddings_nextn_skip);
+     }
+ 
+     // true when the nextn hidden state must be narrowed to the output rows after it is captured
+     bool crop_after_nextn(const ggml_tensor * inp_out_ids) const {
+-        return inp_out_ids != nullptr && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
++        return inp_out_ids != nullptr && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked && !cparams.embeddings_nextn_skip;
+     }
+ 
+     //
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 00f637fc8..5c4925abc 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -360,6 +360,14 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
+     return ggml_scale(ctx, acc, 1.0f / (float) hc);
+ }
+ 
++// The last block of the trunk and the only one of the draft head: of a token without output only what the caches keep is read
++// later. Batches of at least this many tokens with no output at all store that and skip the rest. Smaller ones keep the full
++// graph, the CUDA backend has captured it. KG_MTP_CROP=0: off
++static bool qwen4exp_store_only(int64_t n_tokens, int64_t n_outputs) {
++    static const int64_t n_min = getenv("KG_MTP_CROP") ? atoll(getenv("KG_MTP_CROP")) : 5;
++    return n_min > 0 && n_tokens >= n_min && n_outputs == 0;
++}
++
+ // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
+ // build_hc_mix returns the mixed [n_embd, T] stream and the [hc, T] scatter weights.
+ llama_model_qwen4exp::graph::hc_mix
+@@ -537,7 +545,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+         if (hparams.is_recr(il)) {
+             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
+         } else {
+-            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
++            const bool store_only = il == n_layer - 1 && crop_before_nextn(inp_out_ids) && qwen4exp_store_only(n_tokens, n_outputs);
++            ggml_tensor * attn = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il, store_only);
++            cur = attn ? attn : cur; // without the attention no row of cur is used below
+         }
+ 
+         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+@@ -637,14 +647,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     // the draft memory has no recurrent layer, but its input still has to be allocated
+     ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
+ 
+-    // The head has one block, so of a token without output only the K/V and the indexer key are read later: with no output at
+-    // all the graph stores them and nothing else. KG_MTP_CROP: from this many tokens on, 0 = off. A draft round (up to 4 tokens)
+-    // keeps the full graph, the CUDA backend has captured it
+-    static const int64_t n_crop = [] {
+-        const char * e = getenv("KG_MTP_CROP");
+-        return e ? (int64_t) atoll(e) : (int64_t) 5;
+-    }();
+-    const bool crop = n_crop > 0 && n_tokens >= n_crop && n_outputs < n_tokens && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
++    // see qwen4exp_store_only(). with some outputs only their rows go on after the attention
++    const bool crop = n_tokens > n_outputs && qwen4exp_store_only(n_tokens, 0) && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
+     const bool store_only = crop && n_outputs == 0;
+ 
+     llm_graph_input_kpool * inp_kpool = nullptr;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index dd86c02fb..254d0a7de 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4756,6 +4756,7 @@ private:
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         int ret = 0;
++        common_speculative_prepare(spec.get(), batch.view);
+         queue_tasks.yield_to_queue([&]() {
+             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+             if (ret == 0 && has_output) {
+-- 
+2.39.5
+
