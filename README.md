@@ -12,11 +12,12 @@ Measured on **2× Tesla K40** (24 GB VRAM total, ECC off, stock `875 / 3004 MHz`
 
 | Metric | Start (`2026-12-15`, stock / initial) | Current (`patches 0001–0127`) | Gain |
 |---|---:|---:|---:|
-| **`llama-server` decode (MTP, short ctx)** | ~28.0 t/s *(no MTP)* | **~78.0 t/s** *(22.5 ms/round, 1.75 tok/round)* | **~2.75×** |
-| **`llama-server` decode after 98k prompt** | OOM | **~70.8 t/s** | — |
+| **`llama-server` decode (MTP, short ctx)** | ~28.0 t/s *(no MTP)* | **~78.1 t/s** *(22.5 ms/round, 1.75 tok/round)* | **~2.79×** |
+| **`llama-server` code edits / copies (MTP + SAM)** | — | **106–115.6 t/s** | — |
+| **`llama-server` decode after 98k prompt** | OOM | **~70.8 t/s** *(75.0 t/s after 24k)* | — |
 | **Plain decode (`llama-bench tg128`, no MTP)** | ~27.5 t/s *(stock)* / 35.1 *(layer split)* | **~55.3+ t/s** | **~2.0×** |
-| **Prompt processing (`pp4096`, `-ub 1024`)** | 143 t/s *(pp512)* | **~450 t/s** *(423 t/s over a full 98k prompt)* | **~3.1×** |
-| **Max context in 24 GB VRAM (`q8_0` K/V)** | 32k | **102,400 tokens** *(12.06 / 12.2 GB per card)* | **3.2×** |
+| **Prompt processing (`pp4096`, `-ub 1024`)** | 143 t/s *(pp512)* | **~451 t/s** *(423 t/s over a full 98k prompt)* | **~3.15×** |
+| **Max context in 24 GB VRAM (`q8_0` K/V)** | 32k | **102,400 tokens** *(12.09 / 12.2 GB per card)* | **3.2×** |
 
 Every landed patch is verified on hardware with alternating A/B benchmarks, `test-backend-ops`, paired KLD / ΔNLL checks against the measured noise floor, and byte-identical greedy output checks (MD5) where lossless. See [`RESULTS.md`](RESULTS.md) for the complete measurement log.
 
@@ -48,18 +49,19 @@ Kepler (`sm_35` / `sm_37`) lacks `dp4a`, Tensor Cores, FP16 math, cooperative gr
 ### 3. Kernel Fusions & Pre-Volta CUDA Graphs
 - **CUDA Graphs on Kepler (`GGML_CUDA_GRAPHS_PRE_VOLTA=1`):** per-`n_tokens` decode graph cache (`0058`, `0067`), LRU executable cap (`0076`), and device-resident token updates (`0046`) so graphs replay without host stalls.
 - **Layer-island fusions:**
-  - Entire hyper-connection site (`AR + hc_post + norm + hc_pre`) in one launch (`0040`, `0046`, `0105`, `0109`).
+  - Entire hyper-connection site (`AR + hc_post + norm + hc_pre`) + MoE router/top-8 in one launch (`0040`, `0046`, `0105`, `0109`, `0112`, `0115`; 79 of ~82 sites fused).
   - Fused F16 MoE router + late-softmax top-8 (`0061`, skips 248 `expf`s, 100.0% top-1 match).
+  - Larger `n_kv` graph step (`KG_KV_STEP=1024`, `0113`, `+3.4%` decode by cutting 75% of mid-generation graph rebuilds).
   - Gated DeltaNet epilogue (`0042`), MoE tail (`0045`), and cold-I-cache launch geometry tuning (`0081`, `0089`).
 
 ### 4. Speculative Decoding (MTP + SAM) & Logits Pruning
 - **2-bit bit-plane sketch for `lm_head` (`0041`, `0051`, `0062`):** screens the 248k vocabulary using `popc` bit-planes and runs exact `q6_K` rescoring on top candidates (`+4–6%` end-to-end, `100.0%` top-1 agreement).
 - **GPU top-M logits transfer & CPU prefilter (`0036`, `0052`–`0054`):** avoids copying full 248k-float logits rows over PCIe on every verify/draft step.
-- **Zero-GPU-cost Suffix Automaton (`SAM`) + 1-step MTP hybrid (`0068`, `0097`):** up to 131k-token window; yields 75–85+ t/s on verbatim code edits / repetitive patterns while staying byte-identical.
+- **Zero-GPU-cost Suffix Automaton (`SAM`) + 1-step MTP hybrid (`0068`, `0097`, `0117`):** up to 131k-token window, deferred head catch-up (`KG_MTP_DEFER=120`) and miss backoff (`KG_MTP_SAM_PAUSE=8`); reaches **106–115.6 t/s** on verbatim code edits / copies while staying lossless.
 
 ### 5. 100k Context in 24 GB VRAM & Fast Prefill
-- **Compact QSA indexer cache & cell-list attention (`0082`–`0088`, `0102`):** unlocks `-c 102400` with `q8_0` K/V on dual K40s.
-- **Prefill acceleration:** grouped expert GEMM (`0014`, `0044`, `0090`), register-tiled sparse prefill attention & indexer (`0093`, `0094`), transposed-weight cuBLAS SGEMMs (`0099`, `0100`), and branchless/division-free `hc_post` (`0101`).
+- **Compact QSA indexer cache, cell-list attention & dedicated decode/top-k kernels (`0082`–`0088`, `0102`, `0118`, `0123`, `0124`):** unlocks `-c 102400` with `q8_0` K/V on dual K40s and sustains **75.0 t/s at 24k** / **70.8 t/s at 98k**.
+- **Prefill acceleration (`143 → 451 t/s`):** grouped expert GEMM with shape-sorted tiles (`0014`, `0044`, `0090`, `0121`, `0125`), register-resident prompt Gated DeltaNet (`0119`, 3× kernel speedup), register-tiled & prefetched sparse prefill attention and indexer (`0093`, `0094`, `0122`), transposed-weight cuBLAS SGEMMs (`0099`, `0100`), async SSD n-gram read-ahead (`0120`), and KV-only draft-head prefill (`0126`, `0127`).
 
 ---
 
@@ -86,7 +88,7 @@ KG_MTP_SKETCH=1 \
   -ot per_layer_token_embd=CPU \
   -c 102400 -ub 1024 \
   -ctk q8_0 -ctv q8_0 \
-  --spec-type draft-mtp --spec-draft-n-max 1 --spec-draft-n-ubatch 128 \
+  --spec-type draft-mtp --spec-draft-n-max 1 --spec-draft-n-ubatch 256 \
   --host 0.0.0.0 --port 8080
 ```
 
