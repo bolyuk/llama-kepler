@@ -1,0 +1,50 @@
+From 07c2250a513d64d5487e647c9881e70889891ab4 Mon Sep 17 00:00:00 2001
+From: Prayush Manish Dave <45817685+prayush21@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:46:16 -0500
+Subject: [PATCH 134/135] server : reject out-of-range id_slot in slot actions
+ (#34510) (#34531)
+
+* server : reject out-of-range id_slot in slot actions (#34510)
+
+Assisted-by: Claude Opus 5.5
+
+* server : fold invalid slot id check into test_slot_erase
+
+Assisted-by: Claude Opus 5.5
+---
+ tools/server/server-context.cpp           | 3 ---
+ tools/server/tests/unit/test_slot_save.py | 4 ++++
+ 2 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 6b154fd97..fa7f08d02 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1851,9 +1851,6 @@ private:
+     }
+ 
+     server_slot * get_slot_by_id(int id_slot) {
+-        // note: allow id_slot to be out of bounds (wrap around)
+-        id_slot = id_slot % slots.size();
+-
+         for (server_slot & slot : slots) {
+             if (slot.id == id_slot) {
+                 return &slot;
+diff --git a/tools/server/tests/unit/test_slot_save.py b/tools/server/tests/unit/test_slot_save.py
+index 70d06c2a9..6c98e1cb0 100644
+--- a/tools/server/tests/unit/test_slot_save.py
++++ b/tools/server/tests/unit/test_slot_save.py
+@@ -195,6 +195,10 @@ def test_slot_erase():
+     assert match_regex("(Whiskers|Flana)+", res.body["content"])
+     assert res.body["timings"]["prompt_n"] == 21  # all tokens are processed
+ 
++    # out-of-range id is rejected, not wrapped
++    res = server.make_request("POST", f"/slots/{server.n_slots}?action=erase")
++    assert res.status_code == 400
++
+     # erase slot 1
+     res = server.make_request("POST", "/slots/1?action=erase")
+     assert res.status_code == 200
+-- 
+2.39.5
+

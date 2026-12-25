@@ -2763,9 +2763,30 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 
 ### Closed: suffix tree over earlier answers (TOTEST Phase 1: `bench/xtree.py`, ab239, 2026-12-25)
 - Idea: keep the outputs of past requests in one global suffix tree and draft from it, next to the automaton of the current request (0068, 0117).
-- Simulated on 30 real answers (104k tokens): five topics, six separate chats each about the same kind of project, the case that should suit it best. Prices from the 0117 round log.
+- Simulated on 30 real answers (103k tokens): five topics, six separate chats each about the same kind of project, the case that should suit it best. Prices from the 0117 round log.
 - Tokens from suffix rounds 3.8 -> 4.5 % at the minimum match of today (12), speed 78.30 -> 78.39 t/s: **+0.1 %**. Best topic (Ktor) +0.6 %, Python and Russian chat 0. Larger minimum matches: less.
 - Drafts from earlier answers are right less often than those from the own request (72 against 81 %). Code that repeats across chats is short and close to what the head predicts anyway. Not built.
+
+### 0133-0136: single upstream commits, disk prompt cache (A31: `bench/diskcache.py`, ab240, 2026-12-25)
+- 0133 (upstream #32159, one-column `MUL_MAT_ID` store past the expert rows) and 0134 (#34531, out-of-range `id_slot`): small fixes, applied as they are. No speed change.
+- **0135 (upstream #32303, `--cache-disk`) + 0136 (ours): switching between long chats without reading the prompt again, also after a restart.** One slot, `--cache-ram 512 --cache-disk DIR --cache-disk-max-size 20480`, chat A 86k tokens, chat B 28k:
+
+| step | time to the first token | tokens read |
+|---|---|---|
+| A, first question | 183.5 s | 86038 |
+| B, first question | 61.5 s | 28530 |
+| **back to A** | **2.7 s** | 122 |
+| back to B | 3.3 s | 107 |
+| **server restarted, A again** | **5.1 s** | 127 |
+| B again | 4.3 s | 107 |
+
+  All 7 answers right. Speed after a restore as before; at most 11996 MiB; server RSS 2.3 GiB.
+- 0136 was needed for our series: the compact indexer cache (0082) would have written its token count into the compatibility id (harmless only while the context is empty); the draft context has rows that wait for the head (0117), flushed now before the save at shutdown; and upstream skips a state above the `--cache-ram` limit altogether, now it only passes through the RAM, so a small limit is enough.
+- **Cost:** 1.3 GiB on the disk for 86k tokens (state 1.0 GiB, the rest checkpoints), 0.7 for 28k, written at every switch and at shutdown (1.5-2 s per switch, 4 s at shutdown). A longer version of a chat does not replace the older file, because the thinking of the last answer is dropped from the history and the older prompt is then no prefix. So `--cache-disk-max-size` is needed.
+  The files hold the chats in plain text, unencrypted.
+- Three checks of `test-server-component` fail on the rig, all in one case of the new test: its 1 KB files are written within the same 4 ms tick of the kernel clock (`CONFIG_HZ=250`), so "the oldest file" is undefined. Real files take over 100 ms.
+- Not taken: `--kv-offload-dir` (#34174), only with the 256k work; Hadamard-folded weights, only with A12.
+- **Full test passed** (`fulltest.sh`): 473.6 t/s at 4096, 77.06 t/s, 98k prompt 453 t/s with the needle found, 71.1 t/s after it, turn of 15 tokens 285 ms, edits from 106.7, 40 of 40 varied requests, images 30 of 30, 12094 MiB, 76 C.
 
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.

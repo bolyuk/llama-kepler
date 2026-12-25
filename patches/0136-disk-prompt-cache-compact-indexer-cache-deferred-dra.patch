@@ -1,0 +1,67 @@
+From 43bae53ac535419fef0ac1890d3161674c740f7a Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Fri, 25 Dec 2026 21:05:57 +0000
+Subject: [PATCH] disk prompt cache: compact indexer cache, deferred drafts,
+ states larger than the RAM limit
+
+- the compact QSA indexer cache writes its layout for the compatibility id, not the number of tokens it holds
+- flush the deferred rows of the draft context before the idle slots are saved at the shutdown
+- with --cache-disk a state above the --cache-ram limit is no longer skipped: it passes through the RAM to the disk
+---
+ src/llama-memory-hybrid-idx.cpp    | 12 ++++++++++++
+ tools/server/server-context.cpp    |  1 +
+ tools/server/server-slot-sched.cpp |  3 ++-
+ 3 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index e84cdac1e..e0c203045 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -338,6 +338,18 @@ static constexpr uint32_t COMPACT_STATE_MAGIC = 0x31415351; // "QSA1"
+ // The pooled keys (full state only) and the raw keys of the last tokens. A partial state is a context checkpoint: the caller
+ // rolls back to its end afterwards, which needs the raw keys of the pool that is incomplete there.
+ void llama_memory_hybrid_idx::compact_state_write(llama_io_write_i & io, llama_state_seq_flags flags) const {
++    if (io.layout_only()) {
++        io.write(&COMPACT_STATE_MAGIC, sizeof(COMPACT_STATE_MAGIC));
++        io.write(&compact.n_raw, sizeof(compact.n_raw));
++        const uint32_t kpool = get_kpool();
++        io.write(&kpool, sizeof(kpool));
++        for (const uint32_t il : mem_idx->get_layer_ids()) {
++            const uint64_t row = mem_idx->get_k_storage(il)->nb[1];
++            io.write(&row, sizeof(row));
++        }
++        return;
++    }
++
+     const bool partial = flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+ 
+     const uint32_t n_tok = (uint32_t) mem_idx->get_cells(0).seq_pos_get(0).size();
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7fb700372..f37bd0755 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1211,6 +1211,7 @@ private:
+             return;
+         }
+ 
++        common_speculative_flush(spec.get()); // the draft context may still miss the last accepted tokens
+         for (auto & slot : slots) {
+             if (!slot.is_processing()) {
+                 slot.prompt_save(*prompt_cache);
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index e0054266d..21f7864d9 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -681,7 +681,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
+ 
+     // skip over-limit entries to avoid disturbing the cache
+-    if (limit_size > 0 && state_size_new > limit_size) {
++    // with a disk cache they only pass through the RAM: the next update() drops them, which writes them to the disk
++    if (limit_size > 0 && state_size_new > limit_size && !disk) {
+         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
+                 state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+         return nullptr;
+-- 
+2.39.5
+

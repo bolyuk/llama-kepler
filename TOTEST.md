@@ -1,4 +1,4 @@
-# Pending / to test (checked against RESULTS on 2026-12-25, state 0132)
+# Pending / to test (checked against RESULTS on 2026-12-25, state 0136)
 
 Ideas that are not verified on the rig. A confirmed item moves to PLAN.md or DONE.md, numbers go to RESULTS.md. The order of work is in PLAN.md, "What is open";
 this file says what the check is. New claims come in with the report for `research/2026-12-24-prompt.md`.
@@ -8,7 +8,7 @@ this file says what the check is. New claims come in with the report for `resear
 
 **Phase 0: fixes, deployment and lossless speed**
 0. R1, R3, R4: **done** (0130).
-1. **Deploy 0132** (owner's word needed, not given yet). Production is still 0109, which can abort on a repeated prompt (fixed in 0111) and starts at every boot.
+1. **Deploy 0136** (owner's word needed, not given yet). Production is still 0109, which can abort on a repeated prompt (fixed in 0111) and starts at every boot.
 2. **0129** hyper-connections split by tokens: **done**, +3 % on prompts (RESULTS).
 3. Prefill `AllReduce(routed)` / `shexp` overlap: closed on paper (RESULTS), the shared expert needs the bus as well.
 4. `KG_KV_STEP=4096` for `n_kv >= 4096`: **done** in 0130, +0.5 %.
@@ -23,7 +23,7 @@ this file says what the check is. New claims come in with the report for `resear
 | item | size | note |
 |---|---|---|
 | pinned K/V, write-through | <= 4.6 GiB at 400k, <= 2.9 GiB at 256k | 544 bytes per cell, layer and card; 10 target layers + 1 of the draft head |
-| `--cache-ram` | 0, or at most 1024 MiB | default 8192. **Cost:** with one slot, a switch to another chat reads its whole prompt again. `--slot-save-path` does not replace it: save and restore are explicit `POST /slots/0` calls. Upstream has a disk cache (U2), but it only takes what the RAM cache drops, so it needs `--cache-ram` > 0 |
+| `--cache-ram` | 512 with `--cache-disk DIR --cache-disk-max-size 20480`; 0 without a disk cache | default 8192. With 0135/0136 a switch to another chat takes 3-5 s instead of a full prompt. The files are the chats in plain text, 0.7-1.3 GiB each |
 | context checkpoints | `--ctx-checkpoints 4`, ~280 MiB | ~70 MiB each (measured), 32 by default = ~2.2 GiB. **Cost:** fewer points to go back to when an old turn is edited |
 | the rest: OS, `mmproj`, page cache of the 10.7 GiB n-gram table | ~10 GiB | keep the table on mmap |
 
@@ -89,10 +89,10 @@ So: take single commits now, move the whole base once, before Phase 2c at the la
 | # | commit | use | open question |
 |---|---|---|---|
 | U1 | 20dfac565 `--kv-offload-dir` (#34174) | K/V of the sparse attention layers in a mapped file, the CPU gathers the selected rows. Reference for Phase 2, or a quick quality test of 256k / 400k | does it work with `-sm tensor` and our cell lists; speed (likely slower than reads from pinned RAM) |
-| U2 | 571cefad8 `--cache-disk` (#32303) | prompts dropped from the RAM cache go to disk and come back, also after a restart: chat switches without a full prompt | needs `--cache-ram` > 0; size of one 100k state; restore with our compact indexer cache (0082) and the draft context |
+| U2 | 571cefad8 `--cache-disk` (#32303) | chat switches without a full prompt | **done, 0135 + 0136** (RESULTS) |
 | U3 | b046a8d2d Hadamard-folded weights for Qwen4-Exp (#34647) | loader side of A12 (FWHT + Q4_1) | the kernel side is ours |
 | U4 | 6d44fea7e, e24105dc9, 1d113fe07 | DFlash2, see R7 | acceptance first |
-| U5 | 4e3b93a46 one-column `MUL_MAT_ID` store past the expert rows (#32159); 9fe57f753 out-of-range `id_slot` in the server (#34510) | bug fixes, small | the first matters only where the stock kernel still runs |
+| U5 | 4e3b93a46, 9fe57f753 | bug fixes | **done, 0133, 0134** |
 | - | d316259b1 shared compute buffers of target and draft (#34202) | none here: c000059b9 turns it off for `-sm tensor` | - |
 
 ## Open, but a change of the system: owner's word needed
