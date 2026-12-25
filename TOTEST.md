@@ -38,7 +38,7 @@ this file says what the check is. New claims come in with the report for `resear
   400k has 102400 pools: raise the limit, or two parts and a merge.
 - **Speed at 400k (est.):** 24.7 ms per round at 98k (measured) + ~1.7 indexer + ~1.0-1.4 top-k + ~1.0-3.8 K/V reads from RAM (`bench/pinkv.cu`, not measured next to the AllReduces) = 28.4-31.6 ms, **~55-61 t/s**. A full 400k prompt: ~16-20 min.
 - **Steps, each with a stop criterion:**
-  - 2.0. Task benchmark (R5) at 32k and 98k first: it says whether the model still answers well at a length before kernels are written for it. Upstream `--kv-offload-dir` (U1) may give the same answer for 256k / 400k without own kernels.
+  - 2.0. Task benchmark (R5) at 32k and 98k: **done**, 35 of 36 right. Upstream `--kv-offload-dir` (U1) may give the same answer for 256k / 400k without own kernels.
   - 2a. Log the age of the selected cells on a long chat and on code (PLAN A15); it sets the size of the hot tier.
   - 2b. K/V in RAM at today's `-c 102400`: output byte-identical, **stop if a round grows by more than 5 ms at 98k**.
   - 2c. **256k** (`-c 261888`): slice scores and mask, RAM limits from the table. Gates: needles at several depths, questions that need several passages (quality past 98k is untested), images, rollbacks past the hot tail, repeated prompts, RAM and VRAM peaks.
@@ -76,7 +76,7 @@ this file says what the check is. New claims come in with the report for `resear
 | **R2** | requests that sample the full vocabulary or ask for logprobs got the sketched tail | **done, 0132** (RESULTS) |
 | **R3** | possible hang in 0128: **fixed in 0130**, the drafter waits for the target | done |
 | **R4** | joint KLD at 0129: 0.0054 without the sketch, 0.0056 at 0104 | done (`bench/ab225.sh`); part of every full test from now on |
-| **R5** | quality is known only as KLD / perplexity and one needle at 98k (one depth, one code word); no task benchmark was ever run | small fixed set: code, reasoning, Russian, tool calls, questions that need several passages at 32k and 98k; paired against BF16 or Q8 (reference on Colab), temp 0. Report the paired difference, not the score alone |
+| **R5** | task benchmark, `bench/tasks.py` | **done, A29** (RESULTS): production against exact settings of the same GGUF, no measurable loss. Open: the same tasks on BF16 or Q8 (Colab), which would show the cost of the quantisation |
 | **R6** | the price of the 3rd token | **done** (A27, RESULTS): 4.4 ms, no slow path, ~29 ms per round |
 | **R7** | **DFlash2 was rejected on a broken path**: tested on 2026-12-16, 45 % acceptance blamed on the abliterated target. Upstream then fixed the target features (6d44fea7e, #33695: the attention input instead of the layer input, the GGUF must be converted again) and the draft vocabulary (e24105dc9, #34791); 1d113fe07 (#35642) gathers the features on the device | acceptance only, no port, stock upstream off the rig (Colab): new GGUF, our target, the 24 prompts, 2 drafts. **Stop below ~67 % accepted / drafted** (calculated: 2.33 tokens per 30 ms round to equal MTP, the draft itself not counted). The old `ggml-backend-meta.cpp` assert under `-sm tensor` matters only after that |
 | **R8** | short turns had a large fixed part | **done, 0131**: checkpoints 80 -> 22 ms, no batch for a single token, dense GEMV up to 40 tokens; 15 new tokens 0.63 -> 0.28 s (RESULTS) |

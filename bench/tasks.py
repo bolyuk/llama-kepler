@@ -35,8 +35,9 @@ def grade_code(answer, tests):
     if not blocks:
         return False
     with tempfile.TemporaryDirectory() as t:
-        f = os.path.join(t, 'sol.py')
-        open(f, 'w').write("\n".join(blocks) + "\n\n" + tests + "\nprint('TESTS PASSED')\n")
+        # as a module: the model likes to add its own checks under __main__, and some of those are wrong
+        open(os.path.join(t, 'sol.py'), 'w').write("\n".join(blocks) + "\n"); f = os.path.join(t, 'run.py')
+        open(f, 'w').write(f"import sys\nsys.path.insert(0, {t!r})\nfrom sol import *\n{tests}\nprint('TESTS PASSED')\n")
         try:
             r = subprocess.run(['bash', '-c', 'ulimit -v 4000000 -t 30 -f 1000; exec python3 -I "$0"', f], cwd=t, capture_output=True, text=True, timeout=40, env={'PATH': '/usr/bin:/bin'})
         except subprocess.TimeoutExpired:
@@ -190,6 +191,10 @@ def tasks(parts):
         for i in range(18):
             f = [lambda r: t_order(r, True), lambda r: t_shop(r, True), t_kin_ru][i % 3]; q, a = f(random.Random(2000 + i))
             yield 'russian', f"{('order', 'shop', 'kin')[i % 3]}{i // 3}", {"messages": [{"role": "user", "content": q + FIN_RU}]}, lambda m, a=a: grade_final(m.get('content') or '', a)
+    if 'more' in parts:  # new seeds of the short generated kinds, an independent second sample: not part of the default list
+        for i in range(180):
+            f = [t_order, t_machine, t_dates, t_count, t_shop, t_string, lambda r: t_order(r, True), lambda r: t_shop(r, True), t_kin_ru][i % 9]; q, a = f(random.Random(5000 + i))
+            yield 'more', f"{('order', 'machine', 'dates', 'count', 'shop', 'string', 'order-ru', 'shop-ru', 'kin-ru')[i % 9]}{i // 9}", {"messages": [{"role": "user", "content": q + (FIN if i % 9 < 6 else FIN_RU)}]}, lambda m, a=a: grade_final(m.get('content') or '', a)
     if 'tools' in parts:
         for i, (q, n, a) in enumerate(ASK): yield 'tools', f"{n or 'none'}{i}", {"messages": [{"role": "user", "content": q}], "tools": TOOLS}, lambda m, n=n, a=a: grade_tool(m, n, a)
     for part, words, seeds in (('long32', 23500, (1, 2)), ('long98', 71000, (3,))):
@@ -209,11 +214,13 @@ def cmp(fa, fb):
 if __name__ == '__main__':
     import hashlib
     if sys.argv[1] == 'cmp': cmp(sys.argv[2], sys.argv[3]); sys.exit()
+    if sys.argv[1] == 'merge':  # tasks.py merge <old.json> <part of it, run again.json>: results of the second replace those of the first
+        d = json.load(open(sys.argv[2])); d.update(json.load(open(sys.argv[3]))); json.dump(d, open(sys.argv[2], 'w'), ensure_ascii=False, indent=1); sys.exit()
     url, out = sys.argv[1], sys.argv[2]; parts = sys.argv[3:] or ['code', 'reason', 'russian', 'tools', 'long32', 'long98']; res = {}; t0 = time.time(); sums = {}
     for part, name, req, grade in tasks(parts):
         r = post(url, {**req, "temperature": 0, "max_tokens": MAXTOK}); c = r['choices'][0]; m = c['message']; tm = r['timings']; ok = int(bool(grade(m)))
         txt = (m.get('reasoning_content') or '') + '|' + (m.get('content') or '') + '|' + json.dumps([x['function'] for x in m.get('tool_calls') or []], ensure_ascii=False)
-        res[f"{part}/{name}"] = dict(ok=ok, tokens=tm['predicted_n'], prompt=tm['prompt_n'] + tm.get('cache_n', 0), finish=c['finish_reason'], md5=hashlib.md5(txt.encode()).hexdigest()[:8], text=txt[-1500:])
+        res[f"{part}/{name}"] = dict(ok=ok, tokens=tm['predicted_n'], prompt=tm['prompt_n'] + tm.get('cache_n', 0), finish=c['finish_reason'], md5=hashlib.md5(txt.encode()).hexdigest()[:8], text=txt if part == 'code' else txt[-1500:])
         json.dump(res, open(out, 'w'), ensure_ascii=False, indent=1); s = sums.setdefault(part, [0, 0, 0, 0]); s[0] += ok; s[1] += 1; s[2] += tm['predicted_n']; s[3] += c['finish_reason'] == 'length'
         if not ok: print(f"  wrong: {part}/{name} ({tm['predicted_n']} tokens, {c['finish_reason']})", flush=True)
     for p, s in sums.items(): print(f"{p:8s} {s[0]:3d} of {s[1]:3d}, {s[2] / s[1]:6.0f} tokens per task, {s[3]} cut off")

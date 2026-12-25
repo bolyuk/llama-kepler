@@ -7,7 +7,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
 ## Status (2026-12-25, patches up to 0132; production runs 0109, 0132 passed the full test and waits for the deployment)
 - **0110-0113: server MTP 77.2 t/s**, 22.7 ms per round; fix of a server abort on a repeated prompt (0111). 0114 closes a possible hang of 0112 after images. **0115: 78.0 t/s**, 22.5 ms per round. 0117: edits and copies of code 105-112 t/s (before: 98-104).
 - **0132 passed the full production test** (`bench/fulltest.sh`); short chat turns take half the time (15 new tokens 0.63 -> 0.28 s). 0130 did, too, with `--spec-draft-n-ubatch 256`: 77.3 t/s, 98k prompt 217 s (452 t/s), 73.2 t/s after it; the deployment is the owner's decision.
-- **Order of the open work (2026-12-25, after the repo review):** A23, A24, A25 done (0130) -> deployment (owner) -> A26 -> A27 and A28 (measure only) -> A29 -> the rest. A26-A33 come from reading, none is measured. 0129 is done: +3 % on prompts.
+- **Order of the open work (2026-12-25, after the repo review):** A23, A24, A25 done (0130) -> deployment (owner) -> A26 -> A27, A28, A29 done -> the rest. A26-A33 come from reading, none is measured. 0129 is done: +3 % on prompts.
 - A1-A8, A10, A11, A18-A20 and A22 are done or closed. Left in part A: A5 (needs a better head), A9 and A12-A14 (change the quality: owner's word), A15 (only for more than 128k), the sparsity half of A17 (quality), A21 (no gain, robustness).
 - **0105-0109: server MTP 74.4 t/s**, 23.5 ms per round (6 prompts), 68.9 t/s after a 98k prompt, prompts 355 t/s at 98k. The rig is on again since 2026-12-24 10:39 CET for the list below; production is stopped while tests run.
 
@@ -42,7 +42,7 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 | A26 | exact lm_head for requests with `top_k <= 0` or logprobs | **done, 0132**: equal to a run without the sketch; other requests unchanged |
 | A27 | profile of a 3-token round against a 2-token round | **done**: no slow path, the third token costs 4.4 ms, a round with 2 drafts ~29 ms. A second draft pays only with a better head, `K_train` = 1 is the better goal (RESULTS) |
 | A28 | fixed part of a short chat turn (~0.5 s) | **done, 0131: 0.63 -> 0.28 s** for 15 new tokens |
-| A29 | task benchmark: code, reasoning, Russian, tool calls, several passages at 32k / 98k | TOTEST R5; gate for A15 and for everything that changes the quality |
+| A29 | task benchmark: code, reasoning, Russian, tool calls, several passages at 32k / 98k | **done**: 275 of 296 with production settings, 279 with exact ones, p = 0.52: no measurable loss; 35 of 36 right at 32k / 98k. Baselines in `bench/tasks-0132-*.json` |
 | A30 | DFlash2 again with the upstream fixes, acceptance only, off the rig | TOTEST R7; stop below ~67 % at 2 drafts |
 | A31 | single upstream commits: `--cache-disk`, `--kv-offload-dir` as a reference, two bug fixes | TOTEST U1-U5 |
 | A32 | one full-test script with pass / fail limits; README quick start; `build.sh` guard | **done** (`bench/fulltest.sh`) |

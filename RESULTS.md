@@ -2738,6 +2738,29 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **A latent crash found on the way:** the meta backend drops its cache of split states at the first tensor that differs from the last graph. Here that was the last node (another name), and the recursion through ~2000 tensors overflowed the stack. The states are now filled in from the sources up. `bench/segv.cpp` (`LD_PRELOAD`) prints the stack of such a crash.
 - **Full production test: PASS** (new script `bench/fulltest.sh`, 17 checks with limits): pp4096 472.9, 77.3 t/s, a turn of 15 new tokens 284 ms, 98k prompt 454 t/s, 71.2 t/s after it, slowest edit 106.7 t/s, 40 of 40 varied requests, 30 of 30 images, 12094 of 12206 MiB, 76 C.
 
+### A29: task benchmark, production against exact settings (`bench/tasks.py`, ab236-ab238, state 0132, 2026-12-25)
+- 296 generated tasks with computed answers: greedy, thinking on, at most 6000 tokens. **production** = the server settings (sketch, int16 wire, K/V q8_0, all own attention kernels); **exact** = none of these, K/V f16 (q8_0 at 98k, f16 does not fit there).
+  Both use the same GGUF, so this measures our shortcuts, not the quantisation of the model.
+
+| part | production | exact | tasks |
+|---|---|---|---|
+| code (run against tests) | 11 | 12 | 16 |
+| reasoning | 27 | 28 | 30 |
+| Russian | 17 | 18 | 18 |
+| tool calls | 16 | 16 | 16 |
+| 12 questions on each of two documents, 32k | 24 | 24 | 24 |
+| 12 questions on one document, 98k | 11 | 12 | 12 |
+| second set: 180 new seeds of the short kinds | 169 | 169 | 180 |
+| **all** | **275** | **279** | **296** |
+
+- Solved by one side only: 9 production, 13 exact, exact McNemar p = 0.52. The first 116 tasks gave 3 against 7 (p = 0.34), so the second set was run as an independent check: 6 against 6.
+  **No measurable loss.** The limit of the test: difference -1.4 % with a 95 % interval of about -4.5..+1.8 %, a smaller loss would not show.
+- Length works: 35 of 36 questions that need several passages are right at 32k and 98k with production settings. The miss: one of 14 warehouses overlooked in a sum over the whole 98k document.
+- Weak spots of the model itself, both settings: letter-by-letter string edits (most of the wrong answers), and long thinking that runs into the limit (`lcs`, `wild`).
+- The texts are almost never the same between the settings (16 of 296): one different rounding is enough, so equal scores and not equal texts are the thing to compare.
+- Grader fault found and fixed: the first code score (7 of 16) failed answers whose own self-checks under `__main__` were wrong. The solution is now imported as a module.
+- Baselines: `bench/tasks-0132-production.json`, `bench/tasks-0132-exact.json`; compare a later state with `tasks.py cmp`.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
