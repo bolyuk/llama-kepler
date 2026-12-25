@@ -1,0 +1,58 @@
+diff --git a/ggml/src/ggml-cuda/kepler-qsa.cu b/ggml/src/ggml-cuda/kepler-qsa.cu
+index ac4f84adc..92cbb0050 100644
+--- a/ggml/src/ggml-cuda/kepler-qsa.cu
++++ b/ggml/src/ggml-cuda/kepler-qsa.cu
+@@ -2,6 +2,9 @@
+ 
+ #include <algorithm>
+ #include <cstdlib>
++#include <cstdio>
++#include <map>
++#include <vector>
+ 
+ // Attention of one query (8 heads that share a K/V head) over a list of cells, for prompt batches.
+ // The tile kernel stages K, V and Q in shared memory and reads them again for every head, about 5 bytes of shared memory per FMA,
+@@ -460,6 +463,27 @@ static bool kepler_qsa_shapes_ok(const ggml_tensor * dst, int cc) {
+         ggml_is_contiguous(dst) && ggml_is_contiguous(rows);
+ }
+ 
++// diagnosis, not for production: how old are the selected cells, how many of the old ones were used shortly before
++static void kq_age(ggml_backend_cuda_context & ctx, const ggml_tensor * K, const ggml_tensor * rows, bool dec) {
++    if (ctx.device != 0) return;
++    static const int H[5] = { 16384, 32768, 49152, 65536, 73728 };
++    struct st { std::vector<int> last; int round = 0; double calls = 0, uni = 0, top = 0, cold[5] = {}, new1[5] = {}, new8[5] = {}, new64[5] = {}; };
++    static std::map<std::pair<const void *, bool>, st> S; static int n_calls = 0;
++    std::vector<int> r(ggml_nelements(rows));
++    cudaStreamSynchronize(ctx.stream()); cudaMemcpy(r.data(), rows->data, r.size()*4, cudaMemcpyDeviceToHost);
++    st & s = S[{K->data, dec}]; const int w = rows->ne[0], nq = r.size()/w; if ((int64_t) s.last.size() < K->ne[1]) s.last.resize(K->ne[1], -1000000);
++    int top = 0; for (int q = 0; q < nq; ++q) for (int i = 0; i < r[q*w + w - 1]; ++i) top = std::max(top, r[q*w + i] + 1);
++    if (top < 80000) return; // only at depth
++    ++s.round; s.calls++; s.top += top;
++    for (int q = 0; q < nq; ++q) for (int i = 0; i < r[q*w + w - 1]; ++i) {
++        const int c = r[q*w + i], gap = s.round - s.last[c]; if (gap == 0) continue; s.last[c] = s.round; s.uni++;
++        for (int h = 0; h < 5; ++h) if (top - c > H[h]) { s.cold[h]++; s.new1[h] += gap > 1; s.new8[h] += gap > 8; s.new64[h] += gap > 64; }
++    }
++    if (++n_calls % 2000 == 0 || (!dec && n_calls % 100 == 0)) for (auto & kv : S) { auto & x = kv.second; if (x.calls == 0) continue;
++        fprintf(stderr, "QAGE %s %p calls %.0f top %.0f cells %.0f |", kv.first.second ? "decode" : "prompt", kv.first.first, x.calls, x.top/x.calls, x.uni/x.calls);
++        for (int h = 0; h < 5; ++h) fprintf(stderr, " >%dk %.0f/%.0f/%.0f/%.0f", H[h]/1024, x.cold[h]/x.calls, x.new1[h]/x.calls, x.new8[h]/x.calls, x.new64[h]/x.calls); fprintf(stderr, "\n"); }
++}
++
+ bool ggml_cuda_kepler_qsa_pp_supported(const ggml_tensor * dst, int cc) {
+     static const int min_blocks = getenv("KG_QSA_PP") ? atoi(getenv("KG_QSA_PP")) : 256; // 0: off
+     return min_blocks > 0 && kepler_qsa_shapes_ok(dst, cc) && dst->src[0]->ne[3]*dst->src[1]->ne[2] >= min_blocks;
+@@ -471,6 +495,7 @@ void ggml_cuda_kepler_qsa_pp(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     const ggml_tensor * V    = dst->src[2];
+     const ggml_tensor * rows = dst->src[5];
+     float scale;
++    kq_age(ctx, K, rows, false);
+     memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+     kepler_qsa_pp_q8_0<<<Q->ne[3]*K->ne[2], 32*KQ_NH/KQ_HW, 0, ctx.stream()>>>(
+         (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const int *) rows->data, (float *) dst->data, scale,
+@@ -490,6 +515,7 @@ void ggml_cuda_kepler_qsa_dec(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     const ggml_tensor * V    = dst->src[2];
+     const ggml_tensor * rows = dst->src[5];
+     float scale;
++    kq_age(ctx, K, rows, true);
+     memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+ 
+     const int cap = (int) rows->ne[0] - 1;

@@ -2801,6 +2801,23 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 
 - The sparse attention has already thrown away the unimportant cells: what the indexer selects matters. Nothing to skip, even at 1e-3, which would change the results. The estimate of +3.1-4.4 % on prompts is refuted; not built.
 
+### K/V in host RAM, step 2a: how old the selected cells are (`bench/qage.diff`, ab241, 2026-12-26)
+- Means over the 10 attention layers of the target, calls at more than 80k tokens. "code": 96k of source, then 1500 tokens. "document": 12 questions on 86k tokens. Cells per layer and call (both queries of a round together):
+
+| | cells | older than 16k | 32k | 48k | 64k | 72k |
+|---|---|---|---|---|---|---|
+| decode, code | 3569 | 1422 | 755 | 440 | 213 | 185 |
+| decode, document | 2822 | 1914 | 1625 | 1302 | 924 | 697 |
+| 1024 prompt tokens, code | 42698 | 28276 | 21498 | 11711 | 8225 | 6512 |
+| 1024 prompt tokens, document | 80661 | 64598 | 49277 | 34382 | 18930 | 11055 |
+
+- **A window of the newest cells is not enough:** on a document a third of the selected cells is older than 64k at a depth of only 87k, the attention looks everywhere. Code stays close (6 %).
+- **But the old cells repeat from round to round.** Document, decode, cells older than 64k: 924 per call; not used in the call before 394, in the last 8 calls 158, in the last 64 calls **45**.
+  So the VRAM should hold the newest cells plus a cache of recently used old ones. 64 calls are ~40 MiB per card (calculated).
+- Cost of a round (calculated from `pinkv.cu`, 5.6 GB/s per card), at 256k with ~80 % of the cells outside the window: without the cache ~2.2 ms, **with it ~0.2-0.4 ms** instead of the 1.0-3.8 ms estimated before.
+- Prompts: a batch of 1024 tokens on a document reads practically every cell. At 256k that is ~1 GB per card and batch from the RAM, ~185 ms on ~2250 (+8 % at the end, about half of that on average), through a buffer of ~100 MiB per card for one layer.
+  Reading the cells of every query on its own instead of once per batch would be ~10 times as much, so prompts need this buffer.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
