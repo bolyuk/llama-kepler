@@ -51,6 +51,6 @@ A round with one draft takes ~23.5 ms (2-token verify + draft, 1.75 tokens on av
 - 0047 (MoE tail as the shexp down epilogue) alone: tg +1.1 % but MTP -0.6..-1.3 %. Fixed in 0065 and on by default since then (`KG_MOE_TAIL_EPI=0` = off).
 
 ## Open (PLAN.md, "What is open")
-1. Draft head tuned on our own target: two drafts pay for code only so far (v3 and A1 heads; the second needs p(both) > ~0.67), first-token acceptance is the limit for prose.
+1. Draft head tuned on our own target: closed, no trained head beats the stock head on the first token (RESULTS, 2026-12-26).
 2. Prefill: the cuBLAS SGEMMs of the dense weights are a third of the time (RESULTS); hc_post + norm in one kernel (less to win since 0101).
 3. A round costs 0.5-1.5 ms more after a change of the draft length (RESULTS, 0098).

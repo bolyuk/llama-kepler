@@ -13,7 +13,7 @@ this file says what the check is. New claims come in with the report for `resear
 3. Prefill `AllReduce(routed)` / `shexp` overlap: closed on paper (RESULTS), the shared expert needs the bus as well.
 4. `KG_KV_STEP=4096` for `n_kv >= 4096`: **done** in 0130, +0.5 %.
 
-5. 3-token round (R6) and the fixed part of a chat turn (R8): **done** (A27, 0131). Phase 3 trains for the first token (`K_train` = 1).
+5. 3-token round (R6) and the fixed part of a chat turn (R8): **done** (A27, 0131).
 
 **Phase 1: global suffix tree over earlier answers: closed**, simulated +0.1 % (RESULTS, `bench/xtree.py`).
 
@@ -39,11 +39,15 @@ this file says what the check is. New claims come in with the report for `resear
 - **Steps, each with a stop criterion:**
   - 2.0. Task benchmark (R5) at 32k and 98k: **done**, 35 of 36 right. Upstream `--kv-offload-dir` (U1) may give the same answer for 256k / 400k without own kernels.
   - 2a. Age of the selected cells: **done** (RESULTS, 2026-12-26). Newest cells + a cache of recently used old ones (64 rounds, ~40 MiB per card): ~0.2-0.4 ms per round at 256k (calculated). Prompts need a buffer of ~100 MiB per card at 256k, which is not in the VRAM budget above yet.
+  - **Design after 2a (not built):** per layer one table of W slots in VRAM, slot = cell mod W, with the cell number as tag. New cells are written to RAM and to their slot; a decode query that finds another tag reads the cell from pinned RAM and
+    puts it into the slot. So the newest cells and the repeated old ones share one structure, without a separate LRU. Open: conflicts between a new and an old cell on the same slot; simulate W on the logged lists first.
+    Prompt batches: copy the missing cells of one layer into a buffer, run the kernel of today on it.
+  - **VRAM at 256k, MiB per card (calculated from the 12094 peak at 100k):** fixed part 11288, indexer 166, draft K/V 154, scores and mask for 256 queries at a time 96, buffer for one layer 136. Up to the limit of 12150 that leaves **~310 for the slots = ~58k cells** in each of the 10 layers. It fits, with no reserve.
   - 2b. K/V in RAM at today's `-c 102400`: output byte-identical, **stop if a round grows by more than 5 ms at 98k**.
   - 2c. **256k** (`-c 261888`): slice scores and mask, RAM limits from the table. Gates: needles at several depths, questions that need several passages (quality past 98k is untested), images, rollbacks past the hot tail, repeated prompts, RAM and VRAM peaks.
   - 2d. **400k** (`-c 409600`) only after 2c: lift the top-k limit, then the same gates.
 
-**Phase 3: MTP head distilled at `K_train = 1`** (after R6: if a 3-token round gets below ~28 ms, the second token is worth training too; Colab, 0 VRAM; does not need the rig, so it can run in parallel; owner's word needed). First-token acceptance 0.75 -> 0.78-0.82, est. -0.40..-0.90 ms per round. Offline ablation of the inputs `[L2, L20, L37]` on the same data.
+**Phase 3: MTP head distilled at `K_train = 1`: closed on the pilot's numbers** (RESULTS, 2026-12-26).
 
 **Phase 4: changes the results, gated by KLD + dNLL + needle**
 - V-cell skip: **closed**, 0.0 % of the groups are below 1e-6 (RESULTS, 2026-12-26).
@@ -55,7 +59,6 @@ this file says what the check is. New claims come in with the report for `resear
 
 | idea | first check | risk, expected gain |
 |---|---|---|
-| **MTP `blk.40` self-distillation strictly at `K_train = 1`** (2026-12-24 report #2; *SPEED* COLM'26 explains `v3`/`A1` flat `alpha1` via multi-step capacity trade-off) | Colab: 100K clean tokens from our abliterated Mix-33G (EN + RU + code + thinking, repeat-filtered), Top-10k KL + LK / Reverse-KL strictly on step `k = 1`, graft via `bench/mtp-tail.py`, `bench/head_test2.py` | low (0 C++ changes, 0 VRAM); estimate **-0.40..-0.90 ms/round** (`alpha1` 0.75 -> 0.78-0.82 -> ~76-78 t/s). Also run offline ablation of 3-layer input `[L2, L20, L37]` (EAGLE-3) on the same 100K tokens before touching C++ |
 | **Fix 0098 draft-length switch penalty (+0.9..2.0 ms) + Cascade block hysteresis + `H_target` 0-draft skip before head** (report #3 + MobiInfer `allowed_k_mask` / `U(k)`) | **checked, true** (ab160, RESULTS): 6028 captures against 2063 without the limit, 73.35 -> 74.30 t/s; **selective graph caching checked, no gain** (ab170, RESULTS: a 3-token pass in only 6 % of the rounds); it was: (cache only hot widths `NC=2, 3`, run rare widths `NC=1, 4+` eagerly so VRAM stays ~160 graphs instead of +330 MiB across 4-5 widths) + discrete `allowed_k_mask` with `U(k) = (1 + sum S_j)/(1 + alpha*k)` (clean-room idea from MobiInfer). `kepler_hc_site_q8r` for `NC = 3, 4` (A4): **done, 0112**; offline sim of `H_target` threshold (`p1 < 0.36` before draft head saves 6.3 ms) on logged 24 prompts | low; estimate **-0.25..-0.55 ms/round** (and unlocks `n-max 2` beating `n-max 1` once `NC=3` `hc_site` + selective graph cache land) |
 | **Mixed KV `K=q8_0, V=q5_0` (or `V=q4_0+FWHT`)** (report #4; basalt Qwen4 `k8v5` ΔKLD `+0.00024` vs int8) | paired KLD + ΔNLL + 98k needle for `-ctk q8_0 -ctv q5_0` (needs owner word on quality) | low (`V` is ~26x less sensitive than `K` on Qwen4); frees ~160-180 MiB/card (**~121-125k context in VRAM**) + **-0.10..-0.20 ms/round** at 95k |
 | **Symmetric 16-level `sign + 3-bit LUT` codebook for 24 `iq4_xs` gate/up layers** (report #7; 1 `PRMT` lookup + sign bit, no `select`, no `x` rotation) or **FWHT-256 + Q4_1** | Colab: requantize one group (`gate/up 16-23`) from BF16 into `{+-m0..+-m7}` and `FWHT-256 + Q4_1`, measure paired median/99%-trimmed KLD + ΔNLL (frozen + free routing) before any CUDA kernel | quality risk (check ΔNLL per 2026-12-24 §6.3); **-0.35..-0.60 ms/round** at **0 MB** extra VRAM |

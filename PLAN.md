@@ -31,7 +31,7 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 | A12 | gate/up iq4_xs from BF16 in a sign + 3-bit codebook, or FWHT-256 + Q4_1 | KLD + dNLL of one converted group first, no kernel; est. -0.35..-0.6 ms per round, no extra VRAM |
 | A13 | one cell list for both verify tokens (item 25, Q9-1) | low: high quality risk, est. -0.5 ms at 95k, ~0.1 ms short |
 | A14 | GDN state in FP16 with stochastic rounding (item 25) | low; est. -0.25 ms per token, quality risk |
-| A15 | K/V tiering for more than 128k context | **owner approved 256k, then 400k (2026-12-25)**; TOTEST Phase 2. Step 2a done (2026-12-26): the attention looks everywhere, but the old cells repeat; ~0.2-0.4 ms per round at 256k with a cache (calculated) |
+| A15 | K/V tiering for more than 128k context | **owner approved 256k, then 400k (2026-12-25)**; TOTEST Phase 2. Step 2a done (2026-12-26): the attention looks everywhere, but the old cells repeat; ~0.2-0.4 ms per round at 256k with a cache (calculated). Next: 2b, design in TOTEST Phase 2 |
 | A16 | acceptance calibrator / entropy gate, block verification for temperature > 0 (item 23) | **closed**: within the noise at temperature 0.7 (ab121); one draft token leaves block verification nothing to win |
 | A17 | chunked WY delta net for prompts; LaRoSA / TEAL activation sparsity (item 25) | delta net **done, 0119** (exact, other data layout instead of WY): +4.5 % on prompts. LaRoSA / TEAL open: changes the quality, the owner decides |
 | A18 | checkpoint right before the trailing `<think>` of the prompt, kept when the one at the prompt end is made (TOTEST) | **closed, not needed**: turn 2 already reuses all but 4 tokens. Found on the way: **0116**, -0.09 s per turn |
@@ -53,7 +53,7 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 **B. Owner's word needed**
 | item | state |
 |---|---|
-| MTP head trained on our own target for the first token only (`K_train` = 1; item 26) | Colab; est. acceptance 0.75 -> 0.78-0.82. A1 (h_39 only, several steps) brought nothing. Variant: features of 3 layers (EAGLE-3). A27 first |
+| MTP head trained for the first token only (`K_train` = 1; item 26) | **closed on the pilot's numbers** (RESULTS, 2026-12-26): v3, A1 and A2 all end at or below the stock head on the first token; +0.5 points would be +0.3 % |
 | VBIOS: core clock 875 -> 1000-1050 MHz, memory stays at 3004 | owner only; the largest single lever, est. +10-15 % |
 | Deployment of 0136 | see RESULTS for the full test; it has the fix of A23, no `KG_TSK_T` needed in the unit |
 | CI in Jenkins without a GPU: `git am`, compile, spillgate, documented defaults against the code | TOTEST R9; change of the homelab |

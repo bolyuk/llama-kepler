@@ -2818,6 +2818,20 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - Prompts: a batch of 1024 tokens on a document reads practically every cell. At 256k that is ~1 GB per card and batch from the RAM, ~185 ms on ~2250 (+8 % at the end, about half of that on average), through a buffer of ~100 MiB per card for one layer.
   Reading the cells of every query on its own instead of once per batch would be ~10 times as much, so prompts need this buffer.
 
+### Closed on the evidence so far: a draft head trained for the first token (2026-12-26, numbers of the Colab pilot of 2026-12-23, reported by the second session)
+- Held-out test of the pilot: 448 answers, 338,207 positions, teacher-forced, PyTorch port. First-token top-1, %, and paired difference to the stock head in points (standard error 0.07-0.15):
+
+| group | stock | v3 | A1: 52M dense weights | A2: + 805M expert weights |
+|---|---|---|---|---|
+| code, no thinking / thinking | 92.7 / 87.5 | -0.37 / -0.36 | +0.03 / -0.06 | -0.06 / -0.01 |
+| English | 78.8 / 76.2 | -0.10 / -0.28 | -0.02 / -0.15 | -0.09 / -0.24 |
+| Russian | 81.0 / 74.6 | -0.73 / -0.64 | -0.36 / -0.31 | -0.34 / -0.35 |
+
+- First-token cross-entropy: stock 0.7813, A1 0.7804, A2 0.7803. The training was flat from about step 560 of 1014, and 15 times the weights changed nothing. The stock head is at its limit with this input.
+- **Not tested:** the first token alone (A1 and A2 trained two steps with weights 1 / 0.7 and started from v3), and features of more layers. So this is no proof, but the 0.78-0.82 of TOTEST has no support: it came from a report, not from a measurement.
+- What it could pay: +0.5 points, more than any head reached, is **+0.3 % t/s** (0.005 of 1.76 tokens per round). The +2.3 % need +4 points. Not worth the Colab units; the dumps are gone and would have to be made again.
+- Would reopen it: the entropy of the target's top 20 on the same positions well below 0.78, or a published gain on the first token of a native MTP head from extra layers.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change
