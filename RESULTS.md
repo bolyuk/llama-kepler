@@ -2663,6 +2663,46 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - Without the head (llama-bench) the last block is cut in every ubatch without output: pp8192 451.4 / 452.0 -> 452.2 / 455.9, within the noise.
 - `KG_MTP_SKIP_ROWS=0`: off.
 
+### 0128, full production test passed (`bench/ab218.sh`, `bench/ab219.sh`, 2026-12-25)
+- Clean build: pp4096 458.0, six prompts 78.09 t/s, 13 repeated prompts, **98k prompt 223 s = 440 t/s** (0127: 232 s, 423), needle found, 71.1 t/s after it, 40 of 40 varied requests, turns 1.05 / 1.21 / 0.63 s, edits 114.9 / 107.2 / 112.7, images 30 of 30, no CUDA errors.
+- New check `bench/cancel.py`: a 30k prompt aborted after 8 and 25 s, then sent again (continues from the cache) and once without cache: same text. The aborts must come before the first full run, otherwise the server restores the prompt from its RAM cache and nothing is aborted.
+
+### 0129: hyper-connections of a prompt split over the cards by tokens, +3 % (`bench/ab220.sh`-`ab223.sh`, `bench/gemm512.cpp`, 2026-12-25)
+- With the tensor split both cards hold the same residual streams, so hc_post, RMS norm, hc_down, hc_up and hc_pre of a batch were computed twice. From 256 tokens on each card keeps the streams of its half of the tokens (blocks 2-38; block 1 has the PLE, the rows of the last one are read by the outputs).
+- Done in the graph and the meta backend, the kernels do not know about it: a marked view makes the half without a copy, a marked `DSV4_HC_PRE` writes its half into the whole block input, then the cards exchange halves (int16 blocks as in 0092). Before hc_post each card only receives its half of the sum, so the bytes on the bus stay the same.
+- **pp256 320 -> 334, pp512 413 -> 429, pp4096 463 -> 478, pp8192 457 -> 472 t/s**; decode unchanged. KLD against 0128 0.0044, the noise floor.
+- Less than the +7..8 % of the idea, because:
+  - cuBLAS does 256 x 8192 times 512 tokens in 1.07-1.14 ms, 1024 tokens take 1.50-1.57. Other operand forms (TT, NT, transposed product, pointer batch) end at 1.0-1.1.
+  - 78 more exchanges per batch, and packing for them.
+- First version +0..1.6 %: the receiving stream waited for the card's own work although it writes to a scratch buffer.
+- The fused MoE tail computes the shared-expert gate 8 times per token. For decode this saves launches, for 1024 tokens it cost 38 ms instead of 21.5; above 32 tokens it is two kernels again.
+- hc_pre without 64-bit divisions (as 0101 did for hc_post): no gain, the kernel waits for memory. Dropped.
+- **Full production test passed** (`ab223.sh`): pp4096 476.1, 77.75 t/s, **98k prompt 217 s = 453 t/s**, needle found, 73.6 t/s after it, aborted prompts fine, 40 of 40, turns 1.12 / 1.26 / 0.64 s, edits 114.4 / 106.5 / 111.8, images 30 of 30, 12113 of 12206 MiB, 74 C.
+- `KG_HC_SPLIT` (smallest batch, default 256, 0 = off), `KG_HC_SPLIT_WIRE=0` (halves in FP32), `KG_HC_SPLIT_RS=0` (whole sums).
+
+### Closed on paper: AllReduce of the routed experts while the shared expert is computed (2026-12-25)
+- The shared expert is split over the cards too. Today both partial results are added first and go over the bus once. An early AllReduce of the experts needs a second one for the shared expert after it: twice the bytes, and the last transfer starts at the same moment as today.
+
+### A23 confirmed: the sketch of the target lm_head ran with 16 candidates, not 64 (0130, `bench/ab225.sh`, 2026-12-25)
+- The default in the code was 16, 0072 documents 64. Production and all server tests since 0072 ran with 16. The joint KLD of 0104 (0.0468) was measured with it, too.
+- Joint KLD of the production set of 0129 (K/V q8_0, all kernels) against the exact one, decode path, `mix2k`, 6 x 2048:
+
+| sketch | KLD | median | perplexity | same top-1 | TV after top-k 40 |
+|---|---|---|---|---|---|
+| 16 (the old default) | 0.0466 | 0.0021 | +6.0 % | 97.5 % | 0.0239 |
+| **64 (default from 0130)** | **0.0233** | 0.0014 | +3.1 % | 97.6 % | 0.0224 |
+| off | 0.0054 | 0.0007 | +0.2 +- 0.16 % | 97.6 % | 0.0218 |
+
+- So the kernels since 0104 cost nothing (0.0056 then, 0.0054 now, A24), and what the sketch still adds is in the tail that top-k 40 cuts off.
+- Prompt path with 16k contexts (KLD / perplexity): code 0.0021 / +0.03 %, English 0.0096 / -0.1 %, Russian 0.0077 / +0.05 %. As in ab147.
+
+### 0130: fixes, and larger n_kv steps at depth (2026-12-25)
+- 64 candidates by default (above).
+- A25: the drafter waits for the target before it decodes deferred draft rows after a batch without extracted rows (0128). Found by reading, the hang never happened here.
+- Decode pads n_kv to 4096 cells from 4096 used cells on: 4500 tokens at 20k, step 1024 / 4096 in turn 77.88 / **78.23** / 78.06 / **78.50** t/s, same text (+0.5 %).
+- **What 64 candidates cost** (`ab226.sh`, server, runs 16 64 128 64 16 128, same texts with all three): 77.89 / 78.16 with 16, **77.45 / 77.32 with 64 (-0.8 %, +0.2 ms per round)**, 76.41 / 76.28 with 128 (-2.1 %).
+- **Full production test passed** (`ab226.sh`, clean build): pp4096 471.6, 77.24 t/s, 13 repeated prompts, 98k prompt 217 s = 452 t/s, needle found, 73.2 t/s after it, aborted prompts fine (2 of 3 aborted, texts equal), 40 of 40, turns 1.11 / 1.26 / 0.64 s, edits 114.7 / 106.5 / 112.3, images 30 of 30, 12114 of 12206 MiB, 72 C, no errors in the log.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

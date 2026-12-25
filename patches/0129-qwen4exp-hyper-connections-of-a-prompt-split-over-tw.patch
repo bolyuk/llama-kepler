@@ -1,0 +1,654 @@
+From d2715f6e0df238e35796590057b3183ecd55bf17 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Fri, 25 Dec 2026 15:12:52 +0000
+Subject: [PATCH] qwen4exp: hyper-connections of a prompt split over two cards
+ by tokens
+
+With the tensor split both cards hold the same residual streams and computed
+the hyper-connections of a batch twice. From 256 tokens on each card now keeps
+the streams of its half of the tokens, from the block after the last PLE block
+on: a marked view makes the half (no copy), a marked DSV4_HC_PRE writes its
+half into the whole input of the block and the meta backend exchanges the
+halves after it (int16 blocks, the residual streams once in FP32). Of the sum
+over the cards before hc_post each card only receives the half it needs, so
+the bytes on the bus stay the same.
+
+The fused MoE tail computes the shared expert gate 8 times per token, which
+only pays off for decode batches: above 32 tokens it is two kernels again.
+
+pp512 413 -> 429, pp4096 463 -> 478, pp8192 457 -> 472 t/s; KLD at the noise
+floor (0.0044). KG_HC_SPLIT: smallest batch (256), 0 = off.
+---
+ ggml/include/ggml.h              |   7 ++
+ ggml/src/ggml-backend-meta.cpp   |  75 +++++++++++++++-
+ ggml/src/ggml-cuda/allreduce.cu  | 144 ++++++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/allreduce.cuh |   7 ++
+ ggml/src/ggml-cuda/dsv4-hc.cu    |  18 ++--
+ ggml/src/ggml-cuda/fusion.cu     |   4 +
+ ggml/src/ggml-cuda/ggml-cuda.cu  |   8 ++
+ ggml/src/ggml.c                  |  19 ++++
+ src/models/qwen4exp.cpp          |  52 ++++++++++-
+ 9 files changed, 322 insertions(+), 12 deletions(-)
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 993f65508..b5506d37e 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2591,6 +2591,13 @@ extern "C" {
+     //                       + sum_src residual[i, src, t]*comb[dst, src, t]
+     //   comb == NULL uses the identity: result[i, dst, t] = x[i, t]*post[dst, t] + residual[i, dst, t]
+     //
++    // Token split of a mirrored section (two devices of the meta backend), no effect on any other backend.
++    // On a full view: each device keeps only its half of the last dimension (tokens) from here on.
++    // On a DSV4_HC_PRE / DSV4_HC_POST node of such halves: the devices exchange them, the result is complete on both.
++    GGML_API void ggml_set_token_split(struct ggml_tensor * tensor);
++    GGML_API bool ggml_is_token_split (const struct ggml_tensor * tensor);
++    GGML_API int  ggml_token_split_i0 (const struct ggml_tensor * tensor); // first token this device writes
++
+     GGML_API struct ggml_tensor * ggml_dsv4_hc_post(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * x,
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 99d56e811..54ea5db05 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -562,6 +562,18 @@ static int ggml_backend_meta_view_slab_dim(const struct ggml_tensor * view, cons
+ 
+ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
+ 
++// ggml_set_token_split: only with two devices whose backend can exchange the halves
++static bool ggml_backend_meta_can_split_tokens(const struct ggml_backend_meta_buffer_context * buf_ctx, const struct ggml_tensor * tensor) {
++    if (buf_ctx->bufs.size() != 2 || buf_ctx->bufs[0] == nullptr || tensor->ne[ggml_n_dims(tensor) - 1] % 2 != 0) {
++        return false;
++    }
++    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf_ctx->bufs[0].get()));
++    return dev != nullptr && ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_comm_gather_tensor") != nullptr;
++}
++
++// on simple tensors: of this sum over the devices each one only needs its half of the tokens
++#define GGML_META_TENSOR_FLAG_SCATTER (1 << 20)
++
+ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+         ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
+     // FIXME Currently this function preserves/erases the information in n_segments and nr in an inconsistent way.
+@@ -1130,6 +1142,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+                 split_state = handle_reshape(src_ss);
+             } break;
+             case GGML_OP_VIEW: {
++                if (ggml_is_token_split(tensor) && src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && ggml_backend_meta_can_split_tokens(buf_ctx, tensor)) {
++                    const int dim = ggml_n_dims(tensor) - 1;
++                    ggml_backend_meta_split_state ret = {ggml_backend_meta_split_axis(dim), {0}, {1}, 1};
++                    ret.ne[0] = ret.ne[1] = tensor->ne[dim]/2;
++                    return ret;
++                }
+                 split_state = handle_view(src_ss);
+             } break;
+             case GGML_OP_PERMUTE: {
+@@ -1230,9 +1248,19 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+             case GGML_OP_LIGHTNING_INDEXER: {
+                 split_state = handle_lightning_indexer(src_ss);
+             } break;
+-            case GGML_OP_DSV4_HC_COMB:
+             case GGML_OP_DSV4_HC_PRE:
+-            case GGML_OP_DSV4_HC_POST:
++            case GGML_OP_DSV4_HC_POST: {
++                const int i_wide = tensor->op == GGML_OP_DSV4_HC_PRE ? 0 : 1; // the source with all streams [n_embd, hc, n_tokens]
++                if (src_ss[i_wide].axis == GGML_BACKEND_SPLIT_AXIS_2) {
++                    if (ggml_is_token_split(tensor)) { // the halves are exchanged after this node
++                        return {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
++                    }
++                    split_state = {tensor->op == GGML_OP_DSV4_HC_PRE ? GGML_BACKEND_SPLIT_AXIS_1 : GGML_BACKEND_SPLIT_AXIS_2, {0}, {1}, 1};
++                } else {
++                    split_state = handle_generic(src_ss, /*scalar_only =*/ true);
++                }
++            } break;
++            case GGML_OP_DSV4_HC_COMB:
+             case GGML_OP_TOP_K_MASK: {
+                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+             } break;
+@@ -1441,9 +1469,18 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
+         t_ij->buffer = simple_buf;
+         t_ij->view_src = tensor->view_src;
+         t_ij->view_offs = tensor->view_offs;
++        if (ggml_is_token_split(tensor) && tensor->op != GGML_OP_VIEW) {
++            const ggml_tensor * wide = tensor->src[tensor->op == GGML_OP_DSV4_HC_PRE ? 0 : 1];
++            const ggml_backend_meta_split_state ss = ggml_backend_meta_get_split_state(wide, /*assume_sync =*/ true);
++            ggml_set_op_params_i32(t_ij, 14, ss.axis == GGML_BACKEND_SPLIT_AXIS_2 && j == 1 ? (int32_t) ss.ne[0] : 0);
++        }
+         if (t_ij->view_src != nullptr && ggml_backend_buffer_is_meta(t_ij->view_src->buffer)) {
+             t_ij->view_src = ggml_backend_meta_buffer_simple_tensor(tensor->view_src, j);
+-            if (t_ij->view_offs > 0 && split_dim >= 0 && split_dim < GGML_MAX_DIMS) {
++            if (ggml_is_token_split(tensor)) {
++                if (split_dim >= 0 && split_dim < GGML_MAX_DIMS && j == 1) { // the source is complete on every device
++                    t_ij->view_offs += split_state.ne[0] * tensor->nb[split_dim];
++                }
++            } else if (t_ij->view_offs > 0 && split_dim >= 0 && split_dim < GGML_MAX_DIMS) {
+                 GGML_ASSERT(tensor->ne[split_dim] != 0);
+                 const int split_dim_view_src = ggml_backend_meta_get_split_state(tensor->view_src, /*assume_sync =*/ true).axis;
+                 GGML_ASSERT(split_dim_view_src >= 0 && split_dim_view_src < GGML_MAX_DIMS);
+@@ -2100,6 +2137,7 @@ struct ggml_backend_meta_context {
+ 
+     void *                               comm_ctx       = nullptr;
+     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
++    ggml_backend_comm_allreduce_tensor_t comm_gather    = nullptr; // same signature: exchange the token halves in place
+ 
+     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
+         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
+@@ -2131,6 +2169,9 @@ struct ggml_backend_meta_context {
+                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
+             GGML_ASSERT(comm_allreduce != nullptr);
++            comm_gather = (ggml_backend_comm_allreduce_tensor_t)
++                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
++                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_gather_tensor");
+         }
+     }
+ 
+@@ -2568,6 +2609,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+ 
+             // AllReduce(a) + AllReduce(b) == AllReduce(a + b) for independent partial branches.
+             auto get_i_delayed = [&](const int i) -> int {
++                if (ggml_is_token_split(cgraph->nodes[i])) {
++                    return i;
++                }
+                 const int i_delayed = get_i_delayed_branch(i);
+                 ggml_tensor * node = cgraph->nodes[i_delayed];
+ 
+@@ -2629,7 +2673,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                     continue;
+                 }
+                 const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(node, /*assume_sync =*/ false);
+-                if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
++                if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL && !ggml_is_token_split(node)) {
+                     max_tmp_size = std::max(max_tmp_size, ggml_nbytes(node));
+                 }
+                 const bool new_subgraph = i + 1 == cgraph->n_nodes || split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL;
+@@ -2656,8 +2700,20 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+ 
+                 i = i_delayed;
+ 
++                // read only through a token split view: every device needs its half of the sum only
++                bool scatter = false;
++                if (!ggml_is_token_split(cgraph->nodes[i]) && ggml_node_get_use_count(cgraph, i) == 1) {
++                    for (int id = i + 1; id < std::min(i + 16, cgraph->n_nodes) && !scatter; id++) {
++                        const ggml_tensor * next = cgraph->nodes[id];
++                        scatter = next->op == GGML_OP_VIEW && next->src[0] == cgraph->nodes[i] && ggml_is_token_split(next) &&
++                            ggml_are_same_shape(next, cgraph->nodes[i]) &&
++                            ggml_backend_meta_get_split_state(next, false).axis == ggml_n_dims(next) - 1;
++                    }
++                }
++
+                 for (size_t j = 0; j < n_backends; j++) {
+                     auto & bcj = backend_ctx->backend_configs[j];
++                    bcj.nodes[i]->flags = scatter ? (bcj.nodes[i]->flags | GGML_META_TENSOR_FLAG_SCATTER) : (bcj.nodes[i]->flags & ~GGML_META_TENSOR_FLAG_SCATTER);
+                     bcj.cgraphs[n_subgraphs].offset = i_start;
+                 }
+                 n_subgraphs++;
+@@ -2915,7 +2971,18 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                     ggml_cgraph * cgraph_ij = active_cg.cgraphs[j][i].cgraph_main;
+                     nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes-1]);
+                 }
++                if (ggml_is_token_split(nodes[0])) {
++                    if (backend_ctx->comm_gather != nullptr && backend_ctx->comm_gather(backend_ctx->comm_ctx, nodes.data())) {
++                        continue;
++                    }
++                } else {
+                 backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
++                }
++            }
++
++            ggml_cgraph * cg0 = active_cg.cgraphs[0][i].cgraph_main;
++            if (ggml_is_token_split(cg0->nodes[cg0->n_nodes - 1])) {
++                GGML_ABORT("the devices cannot exchange the token halves (KG_HC_SPLIT=0 turns the split off)");
+             }
+ 
+             if (!backend_allreduce_success) {
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index ad521a251..feb74b19e 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -254,6 +254,22 @@ static __global__ void kg_ar_bfp_pack_kernel(const float * __restrict__ src, T *
+     }
+ }
+ 
++// the values as the other card will see them, written back: both cards must hold the same bits
++template <typename T>
++static __global__ void kg_ar_bfp_unpack_kernel(float * __restrict__ dst, const T * __restrict__ q, const float * __restrict__ scale, int count) {
++    for (int i = blockIdx.x*blockDim.x + threadIdx.x; i < count; i += gridDim.x*blockDim.x) {
++        dst[i] = __fmul_rn((float) q[i], scale[i/KG_AR_BFP_BLOCK]);
++    }
++}
++
++// dst += the other card's part, for a result that only this card needs
++template <typename T>
++static __global__ void kg_ar_bfp_acc_kernel(float * __restrict__ dst, const T * __restrict__ q, const float * __restrict__ scale, int count) {
++    for (int i = blockIdx.x*blockDim.x + threadIdx.x; i < count; i += gridDim.x*blockDim.x) {
++        dst[i] = fmaf((float) q[i], scale[i/KG_AR_BFP_BLOCK], dst[i]);
++    }
++}
++
+ // no fma here: a*b + c*d with a fused half would not be symmetric between the cards
+ template <typename T>
+ static __global__ void kg_ar_bfp_add_kernel(float * __restrict__ dst, const T * __restrict__ qa, const float * __restrict__ sa,
+@@ -274,7 +290,7 @@ static __global__ void kg_ar_bfp_add_kernel(float * __restrict__ dst, const T *
+ // from AR N-2 by the time we get to AR N.  acquire_slot's
+ // cudaEventSynchronize on ev.ker for both devices makes that consumption
+ // explicit before we overwrite host_buf[slot] for the new AR.
+-static constexpr int GGML_CUDA_AR_POOL_SIZE = 2;
++static constexpr int GGML_CUDA_AR_POOL_SIZE = 4;
+ 
+ // Maximum chunk size (bytes per GPU) handled by one chunked kernel launch.
+ // Larger tensors are reduced by issuing multiple chunked launches.
+@@ -960,6 +976,125 @@ static bool ggml_cuda_ar_allreduce_bfp(ggml_cuda_ar_pipeline * p, ggml_backend_t
+     return ggml_cuda_ar_allreduce_copy_impl<kg_ar_bfp<T_q>, float>(p, backends, src, dst, all, ne, wire_bytes);
+ }
+ 
++// Each card sends nbytes from send[i] and gets the other card's into recv[i] (nullptr: dev_tmp). Afterwards the compute streams wait
++// for the data; the caller launches what reads it and then calls kg_ar_swap_done.
++static int kg_ar_swap(ggml_cuda_ar_pipeline * p, ggml_backend_t * backends, char * const send[2], char * const recv[2], const size_t nbytes) {
++    GGML_ASSERT(p->n_devices == 2 && nbytes <= p->copy_bytes);
++    const size_t chunk_bytes = ggml_cuda_ar_chunk_bytes(p, nbytes);
++    const size_t n_chunks    = (nbytes + chunk_bytes - 1) / chunk_bytes;
++    GGML_ASSERT(n_chunks <= GGML_CUDA_AR_COPY_MAX_CHUNKS);
++    const int slot = ggml_cuda_ar_acquire_slot(p).slot;
++    ggml_backend_cuda_context * cuda_ctx[2] = {};
++    for (int i = 0; i < 2; ++i) {
++        ggml_cuda_set_device(p->devices[i]);
++        cuda_ctx[i] = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
++        ggml_cuda_ar_wait_for_compute(p, cuda_ctx[i], i, slot);
++        if (p->host_large_read_done_valid) {
++            CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->host_large_read_done[1 - i]));
++        }
++        for (size_t c = 0; c < n_chunks; ++c) {
++            const size_t offset = c*chunk_bytes;
++            CUDA_CHECK(cudaMemcpyAsync(p->host_large[i].host + offset, send[i] + offset, std::min(chunk_bytes, nbytes - offset), cudaMemcpyDeviceToHost, p->streams[i]));
++            CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].cpy[c], p->streams[i]));
++        }
++    }
++    for (int i = 0; i < 2; ++i) {
++        ggml_cuda_set_device(p->devices[i]);
++        if (recv[i] != nullptr) { // that memory may still be in use by earlier work of this card
++            CUDA_CHECK(cudaStreamWaitEvent(p->recv_streams[i], p->ev_pool[i][slot].app));
++        }
++        if (p->dev_tmp_kernel_done_valid) {
++            CUDA_CHECK(cudaStreamWaitEvent(p->recv_streams[i], p->dev_tmp_kernel_done[i]));
++        }
++        char * dst = recv[i] != nullptr ? recv[i] : p->dev_tmp[i];
++        for (size_t c = 0; c < n_chunks; ++c) {
++            const size_t offset = c*chunk_bytes;
++            CUDA_CHECK(cudaStreamWaitEvent(p->recv_streams[i], p->ev_pool[1 - i][slot].cpy[c]));
++            CUDA_CHECK(cudaMemcpyAsync(dst + offset, p->host_large[1 - i].host + offset, std::min(chunk_bytes, nbytes - offset), cudaMemcpyHostToDevice, p->recv_streams[i]));
++        }
++        CUDA_CHECK(cudaEventRecord(p->host_large_read_done[i], p->recv_streams[i]));
++        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].h2d, p->recv_streams[i]));
++        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].h2d));
++        if (p->recv_streams[i] != p->streams[i]) {
++            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].cpy[n_chunks - 1]));
++        }
++    }
++    p->host_large_read_done_valid = true;
++    return slot;
++}
++
++static void kg_ar_swap_done(ggml_cuda_ar_pipeline * p, ggml_backend_t * backends, const int slot) {
++    for (int i = 0; i < 2; ++i) {
++        ggml_cuda_set_device(p->devices[i]);
++        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
++        CUDA_CHECK(cudaEventRecord(p->dev_tmp_kernel_done[i], cuda_ctx->stream()));
++        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, cuda_ctx->stream()));
++    }
++    p->dev_tmp_kernel_done_valid = true;
++}
++
++// Halves of a tensor by its last dimension, card 0 the first. gather: each card has its own half, afterwards both have all.
++// Otherwise a sum over the cards of which each one gets its half only. int16 blocks (KG_AR_BFP) on the wire.
++static bool kg_ar_halves_bfp(ggml_cuda_ar_pipeline * p, ggml_backend_t * backends, ggml_tensor ** tensors, const bool gather) {
++    const int64_t nh = ggml_nelements(tensors[0])/2;
++    const size_t  wire_bytes = kg_ar_bfp_bytes(nh, sizeof(int16_t));
++    const int     n_wblocks  = (int) (nh/KG_AR_BFP_BLOCK);
++    const dim3    pack_grid(std::min((n_wblocks + 7)/8, 1024));
++    const dim3    grid((unsigned) std::min<int64_t>((nh + 255)/256, 1024));
++    ggml_cuda_pool_alloc<char> wire[2];
++    char * send[2] = {}, * recv[2] = { nullptr, nullptr };
++    for (int i = 0; i < 2; ++i) {
++        ggml_cuda_set_device(p->devices[i]);
++        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
++        wire[i].pool = &cuda_ctx->pool();
++        send[i] = wire[i].alloc(wire_bytes);
++        float   * src = (float *) tensors[i]->data + (gather ? i : 1 - i)*nh;
++        int16_t * q   = (int16_t *) send[i];
++        kg_ar_bfp_pack_kernel<int16_t><<<pack_grid, 256, 0, cuda_ctx->stream()>>>(src, q, (float *) (q + nh), n_wblocks);
++        if (gather) {
++            kg_ar_bfp_unpack_kernel<int16_t><<<grid, 256, 0, cuda_ctx->stream()>>>(src, q, (const float *) (q + nh), (int) nh);
++        }
++        CUDA_CHECK(cudaGetLastError());
++    }
++    const int slot = kg_ar_swap(p, backends, send, recv, wire_bytes);
++    for (int i = 0; i < 2; ++i) {
++        ggml_cuda_set_device(p->devices[i]);
++        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
++        float         * dst = (float *) tensors[i]->data + (gather ? 1 - i : i)*nh;
++        const int16_t * q   = (const int16_t *) p->dev_tmp[i];
++        if (gather) {
++            kg_ar_bfp_unpack_kernel<int16_t><<<grid, 256, 0, cuda_ctx->stream()>>>(dst, q, (const float *) (q + nh), (int) nh);
++        } else {
++            kg_ar_bfp_acc_kernel<int16_t><<<grid, 256, 0, cuda_ctx->stream()>>>(dst, q, (const float *) (q + nh), (int) nh);
++        }
++        CUDA_CHECK(cudaGetLastError());
++    }
++    kg_ar_swap_done(p, backends, slot);
++    return true;
++}
++
++bool ggml_cuda_ar_gather(ggml_cuda_ar_pipeline * p, ggml_backend_t * backends, ggml_tensor ** tensors) {
++    static const int  wire16 = getenv("KG_HC_SPLIT_WIRE") == nullptr ? 1 : atoi(getenv("KG_HC_SPLIT_WIRE")); // 0: FP32 everywhere
++    const int64_t ne = ggml_nelements(tensors[0]);
++    if (tensors[0]->type != GGML_TYPE_F32 || ne % (8*KG_AR_BFP_BLOCK) != 0 || !ggml_is_contiguous(tensors[0]) || !ggml_is_contiguous(tensors[1])) {
++        return false;
++    }
++    // the residual streams go exactly, once per batch
++    if (wire16 != 0 && tensors[0]->op == GGML_OP_DSV4_HC_PRE && kg_ar_bfp_bytes(ne/2, sizeof(int16_t)) <= p->copy_bytes) {
++        return kg_ar_halves_bfp(p, backends, tensors, true);
++    }
++    const size_t half = (size_t) ne/2*sizeof(float);
++    for (size_t offset = 0; offset < half; offset += p->copy_bytes) {
++        char * send[2], * recv[2];
++        for (int i = 0; i < 2; ++i) {
++            send[i] = (char *) tensors[i]->data + i*half + offset;
++            recv[i] = (char *) tensors[i]->data + (1 - i)*half + offset;
++        }
++        kg_ar_swap_done(p, backends, kg_ar_swap(p, backends, send, recv, std::min(p->copy_bytes, half - offset)));
++    }
++    return true;
++}
++
+ bool ggml_cuda_ar_allreduce(
+         ggml_cuda_ar_pipeline * p,
+         ggml_backend_t        * backends,
+@@ -1030,6 +1165,10 @@ bool ggml_cuda_ar_allreduce(
+     if (bfp != 0 && p->dt_enabled && use_copy_engine && !use_bf16 && input_type == GGML_TYPE_F32 && ne % (4*KG_AR_BFP_BLOCK) == 0 &&
+             input_nbytes >= 2*p->copy_threshold && kg_ar_bfp_bytes(ne, 2) <= p->copy_bytes &&
+             ggml_is_contiguous(tensors[0]) && ggml_is_contiguous(tensors[1])) {
++        static const bool scatter = getenv("KG_HC_SPLIT_RS") == nullptr || atoi(getenv("KG_HC_SPLIT_RS")) != 0;
++        if (scatter && (tensors[0]->flags & (1 << 20)) != 0 && compute_flag[0] && compute_flag[1] && ne % (8*KG_AR_BFP_BLOCK) == 0) { // GGML_META_TENSOR_FLAG_SCATTER
++            return kg_ar_halves_bfp(p, backends, tensors, false);
++        }
+         return bfp == 2 ? ggml_cuda_ar_allreduce_bfp<int8_t>(p, backends, tensors, compute_flag, ne) :
+                           ggml_cuda_ar_allreduce_bfp<int16_t>(p, backends, tensors, compute_flag, ne);
+     }
+@@ -1216,6 +1355,9 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int *, size_t) {
+ }
+ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline *) {
+ }
++bool ggml_cuda_ar_gather(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tensor **) {
++    return false;
++}
+ bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tensor **) {
+     return false;
+ }
+diff --git a/ggml/src/ggml-cuda/allreduce.cuh b/ggml/src/ggml-cuda/allreduce.cuh
+index cdc77851e..cc83b3b4d 100644
+--- a/ggml/src/ggml-cuda/allreduce.cuh
++++ b/ggml/src/ggml-cuda/allreduce.cuh
+@@ -27,6 +27,13 @@ bool ggml_cuda_ar_allreduce(
+     ggml_backend_t        * backends,
+     ggml_tensor           ** tensors);
+ 
++// Token split (ggml_set_token_split): tensors[i] holds card i's half of the last dimension, afterwards both cards have all of it.
++// false: not supported, nothing done
++bool ggml_cuda_ar_gather(
++    ggml_cuda_ar_pipeline * pipeline,
++    ggml_backend_t        * backends,
++    ggml_tensor           ** tensors);
++
+ 
+ // Kepler: deferred AllReduce (KG_AR_DEFER, default on). Small F32 reductions are not launched by the comm call but
+ // recorded per device and launched at the start of the device's next graph_compute: there they can be fused with the
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index aa0fd3f41..489df1b6b 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -240,7 +240,7 @@ static __global__ void __launch_bounds__(BS) kepler_hc_post_batch_f32(
+     }
+ }
+ 
+-static bool kepler_hc_post_batch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * post,
++static bool kepler_hc_post_batch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * dst_data, const ggml_tensor * post,
+         const bool gated, const float gate_in, const float gate_out) {
+     constexpr int BS = 128, HC = 4;
+     static const bool on = !getenv("KG_HC_POST_BATCH") || atoi(getenv("KG_HC_POST_BATCH")) != 0; // 0: the generic kernel
+@@ -261,7 +261,7 @@ static bool kepler_hc_post_batch(ggml_backend_cuda_context & ctx, ggml_tensor *
+     const int64_t F = sizeof(float);
+     auto kernel = gated ? kepler_hc_post_batch_f32<BS, HC, true> : kepler_hc_post_batch_f32<BS, HC, false>;
+     kernel<<<dim3(x->ne[0]/(4*BS), x->ne[1]), BS, 0, ctx.stream()>>>(
+-        (const float *) x->data, (const float *) residual->data, (const float *) post->data, (float *) dst->data,
++        (const float *) x->data, (const float *) residual->data, (const float *) post->data, dst_data,
+         x->nb[1]/F, residual->nb[1]/F, residual->nb[2]/F, post->nb[0]/F, post->nb[1]/F, dst->nb[1]/F, dst->nb[2]/F, gate_in, gate_out);
+     CUDA_CHECK(cudaGetLastError());
+     return true;
+@@ -380,6 +380,9 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+     const float scale = ggml_get_op_params_f32(dst, 0);
+     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
+ 
++    // token split: this device writes its half of the tokens only (x and weights are the half already)
++    T * dst_data = (T *) ((char *) dst->data + ggml_token_split_i0(dst)*nbd1);
++
+     const int block_size = 256;
+     const int64_t nr = n_embd * n_tokens;
+     const dim3 block_dims(block_size, 1, 1);
+@@ -390,7 +393,7 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+ 
+     auto kernel = gated ? dsv4_hc_pre<true, false, T> : (affine ? dsv4_hc_pre<false, true, T> : dsv4_hc_pre<false, false, T>);
+     ggml_cuda_kernel_launch(kernel, launch_params,
+-            (const T *) x->data, (const T *) weights->data, (T *) dst->data,
++            (const T *) x->data, (const T *) weights->data, dst_data,
+             n_embd, hc, n_tokens,
+             nbx0 / sizeof(T), nbx1 / sizeof(T), nbx2 / sizeof(T),
+             nbw0 / sizeof(T), nbw1 / sizeof(T), nbw2 / sizeof(T),
+@@ -436,8 +439,11 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     GGML_ASSERT(post->type == dst->type);
+     GGML_ASSERT(comb == nullptr || comb->type == dst->type);
+ 
+-    if (kepler_hc_post_batch(ctx, dst, post, gated, gate_in, gate_out)) {
+-        return;
++    T * dst_data = (T *) ((char *) dst->data + ggml_token_split_i0(dst)*dst->nb[2]); // token split: see hc_pre
++    if constexpr (std::is_same<T, float>::value) {
++        if (kepler_hc_post_batch(ctx, dst, dst_data, post, gated, gate_in, gate_out)) {
++            return;
++        }
+     }
+ 
+     GGML_TENSOR_LOCALS(size_t, nbx, x,        nb);
+@@ -463,7 +469,7 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+                        : (gated ? dsv4_hc_post<false, true, T> : dsv4_hc_post<false, false, T>);
+     ggml_cuda_kernel_launch(kernel, launch_params,
+             (const T *) x->data, (const T *) residual->data,
+-            (const T *) post->data, comb ? (const T *) comb->data : nullptr, (T *) dst->data,
++            (const T *) post->data, comb ? (const T *) comb->data : nullptr, dst_data,
+             n_embd, hc, n_tokens,
+             nbx0 / sizeof(T), nbx1 / sizeof(T),
+             nbr0 / sizeof(T), nbr1 / sizeof(T), nbr2 / sizeof(T),
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 3f0d31320..b4a2f6636 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2344,6 +2344,10 @@ static int ggml_cuda_try_defer_moe_reduction(ggml_backend_cuda_context * cuda_ct
+     if (!ggml_cuda_find_moe_shexp_tail(cgraph, i, match, sg, true)) {
+         return 0;
+     }
++    // the fused kernel computes the gate n/256 times per token, which saves launches but costs time in prompt batches
++    if (sg.x->ne[1] > 32) {
++        return 0;
++    }
+     auto & pd = g_moe_tail_pending[cuda_ctx->device];
+     GGML_ASSERT(!pd.active);
+     pd.match = match; pd.sg = sg; pd.active = true;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 58ac92a18..5f9e402ab 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1904,6 +1904,11 @@ static bool ggml_backend_cuda_comm_allreduce_tensor(void * comm_ctx_v, struct gg
+     return comm_ctx->try_allreduce(comm_ctx, tensors);
+ }
+ 
++static bool ggml_backend_cuda_comm_gather_tensor(void * comm_ctx_v, struct ggml_tensor ** tensors) {
++    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
++    return comm_ctx != nullptr && comm_ctx->ar_pipeline != nullptr && ggml_cuda_ar_gather(comm_ctx->ar_pipeline, comm_ctx->backends.data(), tensors);
++}
++
+ // host buffer type
+ 
+ static const char * ggml_backend_cuda_host_buffer_type_name(ggml_backend_buffer_type_t buft) {
+@@ -4404,6 +4409,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_comm_free") == 0) {
+         return (void *)ggml_backend_cuda_comm_free;
+     }
++    if (strcmp(name, "ggml_backend_comm_gather_tensor") == 0) {
++        return (void *)ggml_backend_cuda_comm_gather_tensor;
++    }
+     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
+         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
+     }
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index a615c2a36..19c258010 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6767,6 +6767,25 @@ struct ggml_tensor * ggml_dsv4_hc_comb(
+     return result;
+ }
+ 
++// token split: op_params[15] is the mark, op_params[14] the first token of the device (set by the meta backend)
++
++#define GGML_TOKEN_SPLIT_MARK 0x4b475453
++
++void ggml_set_token_split(struct ggml_tensor * tensor) {
++    GGML_ASSERT(tensor->op == GGML_OP_VIEW || tensor->op == GGML_OP_DSV4_HC_PRE || tensor->op == GGML_OP_DSV4_HC_POST);
++    ggml_set_op_params_i32(tensor, 14, 0);
++    ggml_set_op_params_i32(tensor, 15, GGML_TOKEN_SPLIT_MARK);
++}
++
++bool ggml_is_token_split(const struct ggml_tensor * tensor) {
++    return (tensor->op == GGML_OP_VIEW || tensor->op == GGML_OP_DSV4_HC_PRE || tensor->op == GGML_OP_DSV4_HC_POST) &&
++        ggml_get_op_params_i32(tensor, 15) == GGML_TOKEN_SPLIT_MARK;
++}
++
++int ggml_token_split_i0(const struct ggml_tensor * tensor) {
++    return ggml_is_token_split(tensor) ? ggml_get_op_params_i32(tensor, 14) : 0;
++}
++
+ // ggml_dsv4_hc_pre
+ 
+ static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 5c4925abc..dc7d2bbea 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -368,6 +368,20 @@ static bool qwen4exp_store_only(int64_t n_tokens, int64_t n_outputs) {
+     return n_min > 0 && n_tokens >= n_min && n_outputs == 0;
+ }
+ 
++// Tensor split over two devices: both hold the same residual streams, so the hyper-connections of a prompt were computed twice.
++// From this many tokens on each device keeps the streams of its half of the tokens and only the input of a block is exchanged.
++// KG_HC_SPLIT: smallest batch, 0: off
++static bool qwen4exp_hc_split(int64_t n_tokens) {
++    static const int64_t n_min = getenv("KG_HC_SPLIT") ? atoll(getenv("KG_HC_SPLIT")) : 256;
++    return n_min > 0 && n_tokens >= std::max<int64_t>(n_min, 32) && n_tokens % 2 == 0;
++}
++
++static ggml_tensor * token_split_view(ggml_context * ctx, ggml_tensor * x) {
++    x = ggml_view_4d(ctx, x, x->ne[0], x->ne[1], x->ne[2], x->ne[3], x->nb[1], x->nb[2], x->nb[3], 0);
++    ggml_set_token_split(x);
++    return x;
++}
++
+ // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
+ // build_hc_mix returns the mixed [n_embd, T] stream and the [hc, T] scatter weights.
+ llama_model_qwen4exp::graph::hc_mix
+@@ -520,7 +534,24 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
+     ggml_build_forward_expand(gf, res_hc);
+ 
++    const bool last_store_only = crop_before_nextn(inp_out_ids) && qwen4exp_store_only(n_tokens, n_outputs);
++
++    // blocks [il_split0, il_split1) with the streams split by tokens: after the last block that reads them as a whole, up to the last one,
++    // whose rows are read by the outputs
++    int il_split0 = n_layer, il_split1 = 0;
++    if (qwen4exp_hc_split(n_tokens) && cparams.fused_dsv4_hc_pre && cparams.fused_dsv4_hc_post &&
++            std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; })) {
++        il_split0 = 0;
++        for (int il = 0; il < n_layer; ++il) {
++            if (hparams.is_ple(il)) {
++                il_split0 = il + 1;
++            }
++        }
++        il_split1 = last_store_only ? n_layer : n_layer - 1;
++    }
++
+     for (int il = 0; il < n_layer; ++il) {
++        const bool split = il >= il_split0 && il < il_split1;
+         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+             cb(res->t_layer_inp[il], "layer_inp", il);
+@@ -530,6 +561,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+         if (hparams.is_ple(il)) {
+             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
+         }
++        if (split && il == il_split0) {
++            res_hc = token_split_view(ctx0, res_hc);
++        }
+ 
+         hc_mix attn_mix = build_hc_mix(res_hc,
+                 model.layers[il].hc_attn_norm,
+@@ -539,13 +573,16 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 model.layers[il].hc_attn_down_inject,
+                 il);
+         ggml_tensor * cur = attn_mix.cur;
++        if (split) {
++            ggml_set_token_split(cur);
++        }
+ 
+         ggml_build_forward_expand(gf, cur);
+ 
+         if (hparams.is_recr(il)) {
+             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
+         } else {
+-            const bool store_only = il == n_layer - 1 && crop_before_nextn(inp_out_ids) && qwen4exp_store_only(n_tokens, n_outputs);
++            const bool store_only = il == n_layer - 1 && last_store_only;
+             ggml_tensor * attn = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il, store_only);
+             cur = attn ? attn : cur; // without the attention no row of cur is used below
+         }
+@@ -560,6 +597,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+             res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+         }
+ 
++        const bool split_rows = split && il < n_layer - 1; // the last block has no rows left here
++        if (split_rows) {
++            cur = token_split_view(ctx0, cur);
++        }
+         res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+ 
+         hc_mix ffn_mix = build_hc_mix(res_hc,
+@@ -570,11 +611,20 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 model.layers[il].hc_ffn_down_inject,
+                 il);
+         cur = ffn_mix.cur;
++        if (split_rows) {
++            ggml_set_token_split(cur);
++        }
+ 
+         cur = build_layer_ffn(cur, il);
+         cb(cur, "ffn_out", il);
+ 
++        if (split_rows) {
++            cur = token_split_view(ctx0, cur);
++        }
+         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
++        if (split_rows && il + 1 == il_split1) {
++            ggml_set_token_split(res_hc); // all tokens again
++        }
+ 
+         res_hc = build_cvec(res_hc, il);
+         cb(res_hc, "l_last", il);
+-- 
+2.39.5
+

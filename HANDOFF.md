@@ -6,10 +6,10 @@ between items; push after each finished item; everything (negatives too) goes in
 
 ## Rig state
 - **On since 2026-12-25 12:26 CET**, llama-server (0109) stopped for the tests. It starts by itself at every boot.
-- Production binaries: **0109, which can abort on a repeated prompt (fixed in 0111)**. 0115 passed the full test (`ab187.sh`), 0117 too (`ab193.sh`); 0122 too (`ab205.sh`), 0127 too (`ab216.sh`); the deployment waits (the owner does not need the server now).
+- Production binaries: **0109, which can abort on a repeated prompt (fixed in 0111)**. 0115 passed the full test (`ab187.sh`), 0117 too (`ab193.sh`); 0122 too (`ab205.sh`), 0127 too (`ab216.sh`), 0130 too (`ab226.sh`); the deployment waits (the owner does not need the server now).
 - gpu-rig (address and login: not in this public repo). Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0, K40c (reports cc 3.7, like GK210) CPU 00:01.1, both **PCIe Gen3 x8** since 2026-12-23 (before: x16 and Gen2 x4). Driver 470.256.02, CUDA 11.8.
-- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0128; build-rig has the same code. The old q8r_exact
+- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0130; build-rig has the same code. The old q8r_exact
   WIP is dropped (negative), diff in `patches/wip-0071-q8r-exact.diff`.
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
@@ -31,8 +31,8 @@ between items; push after each finished item; everything (negatives too) goes in
   busy card or 900 s otherwise. It does not watch servers on other ports. The address for its alerts is no longer in `tools/gpu-watchdog.sh`:
   **set `RELAY` in the unit before that file is installed again**, without it no alert is sent (the installed copy still has it). Source `tools/gpu-watchdog.sh`, old one `/usr/local/sbin/gpu-watchdog.sh.bak-20261223`.
 
-## Current numbers (0127, 2026-12-25, not deployed yet)
-Server MTP 78.1 t/s, 22.5 ms per round, 76.5 after 5k, 75.0 after 24k; a 98k prompt takes 232 s (423 t/s), then 70.8 t/s; at most 12088 of 12206 MiB with `--spec-draft-n-ubatch 256`, 73 C.
+## Current numbers (0130, 2026-12-25, not deployed yet)
+Server MTP 77.3 t/s, 22.7 ms per round (78.0 with the 16 candidates of before); a 98k prompt takes 217 s (452 t/s), then 73.2 t/s; at most 12114 of 12206 MiB with `--spec-draft-n-ubatch 256`, 72 C.
 
 ## Production numbers (0109, 2026-12-24)
 Server MTP 74.4 t/s, 23.5 ms per round (`bench/head_test.py`, 6 prompts); after a 98k prompt 68.9 t/s, that prompt 276 s; at most 12063 of 12206 MiB, 73 C.

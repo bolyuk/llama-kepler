@@ -150,6 +150,8 @@ Closed items moved out of PLAN.md (open work stays there). Numbers and negatives
 - 2026-12-25: **0125** expert tiles with 3 columns per thread, grouped by shape (server prompts +1.1 %), **0126** draft head without attention and experts on prompt tokens (+0.4 %; draft ubatch 256 another +1 %).
 - 2026-12-25: **0127** draft head only stores K/V on prompt tokens (0.3 s less per prompt, 5k prompts 420-428 t/s); full production test passed.
 - 2026-12-25: **0128** last block of the target skipped where the draft head reads nothing (24k-50k prompts +2..3 %).
+- 2026-12-25: **0129** hyper-connections of a prompt split over the cards by tokens (+3 %, 98k prompt 453 t/s).
+- 2026-12-25: **0130** lm_head sketch with 64 candidates as documented (A23), joint KLD again (A24), wait for the target before deferred draft rows (A25), n_kv steps of 4096.
 - 2026-12-24: **0107** expert kernels with x in registers and a shorter decode: 24.8 -> 24.0 ms per round, 70.9 -> 72.6 t/s. **0106** sync for draft decodes that nobody reads.
 - 2026-12-24: **0105** one launch per hyper-connection site (AllReduce + hc_post + norm + hc_down + hc_up + hc_pre), 2-token batches: 70.1 -> 70.8 t/s, identical texts.
   Negative the same night: hc chain split between the cards, MTP head A1 (RESULTS).

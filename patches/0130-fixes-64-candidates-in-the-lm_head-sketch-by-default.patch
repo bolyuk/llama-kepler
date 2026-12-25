@@ -1,0 +1,89 @@
+From c2cccbe42837215707d9907d7cb25c995b388bef Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Fri, 25 Dec 2026 16:29:52 +0000
+Subject: [PATCH] fixes: 64 candidates in the lm_head sketch by default, wait
+ for the target before deferred draft rows; larger n_kv steps at depth
+
+- The sketch of the target lm_head (0072) documents 64 candidates per block
+  as the default, the code had 16. KLD of the whole production set against
+  the exact one 0.0466 -> 0.0233, perplexity +6.0 % -> +3.1 % (without the
+  sketch 0.0054, +0.2 %). KG_TSK_T as before.
+- 0128 reads no rows of the target in the middle of a long prompt, so nothing
+  waited for it before the deferred rows of the draft head were decoded. A
+  last ubatch of a few tokens waits for the other device inside its kernels
+  and the two contexts could block each other. Found by reading.
+- Decode pads n_kv to 4096 cells from 4096 used cells on (4 x KG_KV_STEP):
+  +0.5 % over 4500 tokens at 20k, same text.
+---
+ common/speculative.cpp            | 5 +++++
+ ggml/src/ggml-cuda/kepler-gemv.cu | 2 +-
+ src/llama-kv-cache.cpp            | 4 +++-
+ src/llama-kv-cache.h              | 2 +-
+ 4 files changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 2d452d0c4..d71a290b7 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2575,6 +2575,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         if (rows_skipped) {
+             set_rows_skipped(false); // for this batch only: an image chunk comes without prepare()
++            if (merge_catchup && std::any_of(defer_on.begin(), defer_on.end(), [](bool b) { return b; })) {
++                // no rows were read, so nothing has waited for the target yet: its last ubatch may be a few tokens long and its
++                // kernels then wait for the other device, see sync_short_tail
++                llama_synchronize(params.ctx_tgt);
++            }
+             return !merge_catchup || flush_deferred();
+         }
+ 
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index b44f75434..253e19a31 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -4160,7 +4160,7 @@ static void kgs2_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+     const float * x = (const float *) src1->data;
+     float * y = (float *) dst->data;
+     static const bool il = !getenv("KG_TSK_IL") || atoi(getenv("KG_TSK_IL")) != 0; // 0: contiguous row ranges per block (A/B)
+-    static const int  nt = std::min(KGS2_TMAX, std::max(1, getenv("KG_TSK_T") ? atoi(getenv("KG_TSK_T")) : 16));
++    static const int  nt = std::min(KGS2_TMAX, std::max(1, getenv("KG_TSK_T") ? atoi(getenv("KG_TSK_T")) : 64));
+     const int ncand_col = sk.nblk2 * nt;
+     switch (nc) {
+         case 1: kgs2_score_bp<1, 4, 2><<<sk.nblk2, KGS2_NT, 0, stream>>>((const uint4 *) sk.bits, (const uint4 *) sk.bits_lo, sk.scale2, sk.mu, nrows, x, sx, sk.cand2, y, sy, il, nt); break;
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 53fbe48ca..b2e1edfa6 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1329,13 +1329,15 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+     // decode: every new n_kv means new graphs for each batch width (~60 ms with captured CUDA graphs), so take larger steps there
+     const uint32_t n_step = kv_decode_step();
+     const bool     decode = n_step > 256 && !sinfo.empty() && sinfo.size() <= KV_DECODE_TOKENS;
+-    const uint32_t n_pad  = decode ? n_step : 256;
+     // step a few cells early: then the k-pools of the used cells plus one unused pool always fit in n_kv/kpool, and both change at once
+     const uint32_t n_free = decode ? 8 : 0;
+ 
+     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+         const auto & cells = v_cells[sinfo.strm[s]];
+ 
++        // from 4 steps on the attention reads cell lists and the unused cells cost next to nothing: steps 4 times as large
++        const uint32_t n_pad = !decode ? 256 : cells.used_max_p1() + n_free > 4*n_step ? 4*n_step : n_step;
++
+         result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1() + n_free, n_pad))), result);
+     }
+ 
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 66158377f..bc58f0ef9 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -196,7 +196,7 @@ public:
+ 
+     uint32_t get_n_kv(const slot_info & sinfo) const;
+ 
+-    // batches of up to this many tokens per stream pad n_kv to a multiple of kv_decode_step() (KG_KV_STEP, default 1024, 0 = 256)
++    // batches of up to this many tokens per stream pad n_kv to a multiple of kv_decode_step() (KG_KV_STEP, default 1024, 0 = 256), 4 times that from 4 steps on
+     static constexpr uint32_t KV_DECODE_TOKENS = 8;
+     static uint32_t kv_decode_step();
+ 
+-- 
+2.39.5
+
