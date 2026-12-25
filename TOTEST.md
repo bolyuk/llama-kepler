@@ -15,8 +15,7 @@ this file says what the check is. New claims come in with the report for `resear
 
 5. 3-token round (R6) and the fixed part of a chat turn (R8): **done** (A27, 0131). Phase 3 trains for the first token (`K_train` = 1).
 
-**Phase 1: global suffix tree, only after a simulation**
-- Replay logged requests in `bench/samsim.py` with a tree built from earlier outputs. The 105-115 t/s of 0117 (measured) are edits and copies of text in the prompt; the hit rate on fresh prompts is unknown. Build it only if the simulation shows a gain.
+**Phase 1: global suffix tree over earlier answers: closed**, simulated +0.1 % (RESULTS, `bench/xtree.py`).
 
 **Phase 2: context of 256k, then 400k (q8_0 K/V in VRAM + pinned RAM, owner approved)**
 - **Host RAM, 16 GB in total (est.):**
@@ -62,7 +61,6 @@ this file says what the check is. New claims come in with the report for `resear
 | **Mixed KV `K=q8_0, V=q5_0` (or `V=q4_0+FWHT`)** (report #4; basalt Qwen4 `k8v5` ΔKLD `+0.00024` vs int8) | paired KLD + ΔNLL + 98k needle for `-ctk q8_0 -ctv q5_0` (needs owner word on quality) | low (`V` is ~26x less sensitive than `K` on Qwen4); frees ~160-180 MiB/card (**~121-125k context in VRAM**) + **-0.10..-0.20 ms/round** at 95k |
 | **Symmetric 16-level `sign + 3-bit LUT` codebook for 24 `iq4_xs` gate/up layers** (report #7; 1 `PRMT` lookup + sign bit, no `select`, no `x` rotation) or **FWHT-256 + Q4_1** | Colab: requantize one group (`gate/up 16-23`) from BF16 into `{+-m0..+-m7}` and `FWHT-256 + Q4_1`, measure paired median/99%-trimmed KLD + ΔNLL (frozen + free routing) before any CUDA kernel | quality risk (check ΔNLL per 2026-12-24 §6.3); **-0.35..-0.60 ms/round** at **0 MB** extra VRAM |
 | **one cell list for both verify tokens** (Q9-1, report #10 — **deprioritized**) | KLD + ΔNLL on 98k-depth text + multi-turn needle; close immediately if above noise floor | **high quality risk**: token 1 loses 25-39 % of top-2050 cells (up to 50 % worst layer) and *SparseRepairer* shows inherited KV corruption; ceiling only -0.50..-0.63 ms at 95k (~0.1 ms short) |
-| **Global Suffix Tree (`SuffixDecoding`, NeurIPS Spotlight) on top of `0068`/`0117` SAM** (Phase 1; 0 VRAM, ~50-100 MB CPU RAM) | Keep a persistent global suffix tree over past generated outputs / code templates alongside the per-request SAM, gated by node frequency (`count / parent_count`) + `0117` miss backoff; **simulate first** (Phase 1) | none for quality (0 VRAM); gain unknown until simulated, 105-115 t/s is measured only on edits and copies of prompt text |
 | **256k, then 400k: q8_0 K/V in VRAM + pinned RAM** (**owner approved 2026-12-25**) | Phase 2 above: budgets, steps 2a-2d and stop criteria | none for the K/V format (q8_0 as today), quality past 98k untested; est. ~55-61 t/s at 400k on stock clocks |
 | GDN state in FP16 with stochastic rounding | long-text KLD | quality drift; ~-0.25 ms per token (estimate) |
 | LaRoSA / TEAL activation sparsity | KLD with plain top-k 10 / 20 / 30 % of the activations | probably fails like skipping weak experts did |

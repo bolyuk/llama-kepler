@@ -2756,10 +2756,16 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - Solved by one side only: 9 production, 13 exact, exact McNemar p = 0.52. The first 116 tasks gave 3 against 7 (p = 0.34), so the second set was run as an independent check: 6 against 6.
   **No measurable loss.** The limit of the test: difference -1.4 % with a 95 % interval of about -4.5..+1.8 %, a smaller loss would not show.
 - Length works: 35 of 36 questions that need several passages are right at 32k and 98k with production settings. The miss: one of 14 warehouses overlooked in a sum over the whole 98k document.
-- Weak spots of the model itself, both settings: letter-by-letter string edits (most of the wrong answers), and long thinking that runs into the limit (`lcs`, `wild`).
+- Weak spots of the model itself, both settings: letter-by-letter string edits (8 of 21 and 8 of 17 wrong answers), and long thinking that runs into the limit (`lcs`, `wild`).
 - The texts are almost never the same between the settings (16 of 296): one different rounding is enough, so equal scores and not equal texts are the thing to compare.
 - Grader fault found and fixed: the first code score (7 of 16) failed answers whose own self-checks under `__main__` were wrong. The solution is now imported as a module.
 - Baselines: `bench/tasks-0132-production.json`, `bench/tasks-0132-exact.json`; compare a later state with `tasks.py cmp`.
+
+### Closed: suffix tree over earlier answers (TOTEST Phase 1: `bench/xtree.py`, ab239, 2026-12-25)
+- Idea: keep the outputs of past requests in one global suffix tree and draft from it, next to the automaton of the current request (0068, 0117).
+- Simulated on 30 real answers (104k tokens): five topics, six separate chats each about the same kind of project, the case that should suit it best. Prices from the 0117 round log.
+- Tokens from suffix rounds 3.8 -> 4.5 % at the minimum match of today (12), speed 78.30 -> 78.39 t/s: **+0.1 %**. Best topic (Ktor) +0.6 %, Python and Russian chat 0. Larger minimum matches: less.
+- Drafts from earlier answers are right less often than those from the own request (72 against 81 %). Code that repeats across chats is short and close to what the head predicts anyway. Not built.
 
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
