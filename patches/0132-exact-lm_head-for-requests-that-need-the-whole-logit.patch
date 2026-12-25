@@ -1,0 +1,266 @@
+From 01dcf3ddbbe3697feafaece451c134525d16cef9 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Fri, 25 Dec 2026 18:50:39 +0000
+Subject: [PATCH] exact lm_head for requests that need the whole logits row
+
+The 2-bit sketch of the target lm_head (0072) keeps the largest logits exact and estimates the others. That
+is enough for top-k 40, but requests with top_k <= 0, logprobs or mirostat got the estimates without a
+notice. The server now asks for exact rows for such requests (llama_set_exact_logits), the graph names its
+output "result_output_exact" and the backend takes the full q6_K GEMV. All other requests are unchanged.
+
+The changed name of the last node showed a latent crash in the meta backend: its cache of split states is
+dropped at the first tensor that differs, and the recursion through a whole graph then overflows the stack.
+The states are now filled in from the sources up.
+---
+ common/sampling.cpp               | 12 ++++++++++-
+ common/sampling.h                 |  3 +++
+ ggml/src/ggml-backend-meta.cpp    | 33 +++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/kepler-gemv.cu |  2 +-
+ include/llama.h                   |  4 ++++
+ src/llama-context.cpp             |  8 ++++++++
+ src/llama-context.h               |  1 +
+ src/llama-cparams.h               |  1 +
+ src/llama-graph.h                 |  4 ++++
+ src/models/qwen4exp.cpp           |  3 +++
+ tools/server/server-context.cpp   |  9 +++++++++
+ 11 files changed, 78 insertions(+), 2 deletions(-)
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index f7bddadf6..719123972 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -216,6 +216,7 @@ struct common_sampler {
+     // > 0: the chain cannot pick a token outside the prefilter_k largest raw logits, so set_logits builds only those
+     // candidates instead of all n_vocab (see common_sampler_prefilter_k)
+     int32_t prefilter_k = 0;
++    bool    all_logits  = false; // no such bound for these parameters
+ 
+     void reset() {
+         prev.clear();
+@@ -568,7 +569,11 @@ struct common_sampler * common_sampler_init(
+     };
+ 
+     static const bool prefilter_env = !getenv("LLAMA_SAMPLING_PREFILTER") || atoi(getenv("LLAMA_SAMPLING_PREFILTER")) != 0;
+-    result->prefilter_k = prefilter_env ? common_sampler_prefilter_k(params, vocab) : 0;
++    result->prefilter_k = common_sampler_prefilter_k(params, vocab);
++    result->all_logits  = result->prefilter_k == 0;
++    if (!prefilter_env) {
++        result->prefilter_k = 0;
++    }
+ 
+     return result;
+ }
+@@ -653,6 +658,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+         /* .cur_p   = */ gsmpl->cur_p,
+         /* .rng     = */ gsmpl->rng,
+         /* .prefilter_k = */ gsmpl->prefilter_k,
++        /* .all_logits  = */ gsmpl->all_logits,
+     };
+ }
+ 
+@@ -981,6 +987,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
+     return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
+ }
+ 
++bool common_sampler_needs_all_logits(const struct common_sampler * gsmpl) {
++    return gsmpl->all_logits;
++}
++
+ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl) {
+     return llama_sampler_get_seed(gsmpl->chain);
+ }
+diff --git a/common/sampling.h b/common/sampling.h
+index f19bd27c4..3d08e96c0 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -93,6 +93,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
+ 
+ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
+ 
++// whether the pick or the reported probabilities depend on more than the largest logits, see llama_set_exact_logits()
++bool common_sampler_needs_all_logits(const struct common_sampler * gsmpl);
++
+ // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
+ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
+ 
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 3adae84e1..8a47114a0 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -575,6 +575,38 @@ static bool ggml_backend_meta_can_split_tokens(const struct ggml_backend_meta_bu
+ // on simple tensors: of this sum over the devices each one only needs its half of the tokens
+ #define GGML_META_TENSOR_FLAG_SCATTER (1 << 20)
+ 
++static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
++        ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync);
++
++// The states of all tensors that this one depends on, sources first. When the last node of a rebuilt graph is the first one that differs
++// (another name is enough), the cache is dropped there, and a recursion through the whole graph would overflow the stack.
++static void ggml_backend_meta_warm_split_states(ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor) {
++    const auto cached = [](const ggml_tensor * t) {
++        const auto & cache = ((const ggml_backend_meta_buffer_context *) t->buffer->context)->split_state_cache;
++        return cache.find({t, true}) != cache.end();
++    };
++    std::vector<const ggml_tensor *> stack = { tensor };
++    while (!stack.empty()) {
++        const ggml_tensor * t = stack.back();
++        bool ready = true;
++        const bool is_leaf = ggml_nelements(t) == 0 ||
++            (ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && t->view_src == nullptr);
++        for (int i = 0; !is_leaf && i < GGML_MAX_SRC; i++) {
++            const ggml_tensor * src = t->src[i];
++            if (src != nullptr && src != t && ggml_backend_buffer_is_meta(src->buffer) && !cached(src)) {
++                stack.push_back(src);
++                ready = false;
++            }
++        }
++        if (ready) {
++            stack.pop_back();
++            if (t != tensor && !cached(t)) {
++                (void) ggml_backend_meta_get_split_state(stc, t, /*assume_sync =*/ true);
++            }
++        }
++    }
++}
++
+ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+         ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
+     // FIXME Currently this function preserves/erases the information in n_segments and nr in an inconsistent way.
+@@ -1335,6 +1367,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+     auto it = buf_ctx->split_state_cache.find(key);
+     if (it != buf_ctx->split_state_cache.end() && memcmp(it->second.second, (const char *) tensor, sizeof(it->second.second)) != 0) {
+         buf_ctx->split_state_cache.clear();
++        ggml_backend_meta_warm_split_states(stc, tensor);
+         it = buf_ctx->split_state_cache.end();
+     }
+ 
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 04b6d7f22..04958dcd9 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -4102,7 +4102,7 @@ static bool kgs2_wanted(const ggml_tensor * src0, const ggml_tensor * src1, cons
+         return false;
+     }
+     const size_t n = strlen(dst->name);
+-    if (n >= 6 && strcmp(dst->name + n - 6, "_mtpsk") == 0) {
++    if (n >= 6 && (strcmp(dst->name + n - 6, "_mtpsk") == 0 || strcmp(dst->name + n - 6, "_exact") == 0)) {
+         return false;
+     }
+     return ggml_is_contiguous(dst) && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 &&
+diff --git a/include/llama.h b/include/llama.h
+index 5d57e03d9..2189bd3cd 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1133,6 +1133,10 @@ extern "C" {
+     // If set to true, the model will only attend to the past tokens
+     LLAMA_API void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn);
+ 
++    // Ask for exact values in the whole logits row (default: false). Backends may otherwise score unlikely tokens approximately.
++    // Needed by samplers that look at more than the largest logits, and for reported probabilities.
++    LLAMA_API void llama_set_exact_logits(struct llama_context * ctx, bool exact);
++
+     // Returns whether the context is currently using causal attention
+     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 339928990..c50e5449a 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1865,6 +1865,10 @@ void llama_context::set_causal_attn(bool value) {
+     cparams.causal_attn = value;
+ }
+ 
++void llama_context::set_exact_logits(bool value) {
++    cparams.exact_logits = value; // part of llm_graph_params::allow_reuse, a flip only rebuilds the graph
++}
++
+ bool llama_context::get_causal_attn() const {
+     return cparams.causal_attn;
+ }
+@@ -5006,6 +5010,10 @@ void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
+     ctx->set_causal_attn(causal_attn);
+ }
+ 
++void llama_set_exact_logits(llama_context * ctx, bool exact) {
++    ctx->set_exact_logits(exact);
++}
++
+ bool llama_get_causal_attn(const llama_context * ctx) {
+     return ctx->get_causal_attn();
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index a54c888ae..3fae35af3 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -142,6 +142,7 @@ struct llama_context {
+     bool supports_state_row() const;
+     void set_nextn_layer_offset(int32_t offset);
+     void set_causal_attn(bool value);
++    void set_exact_logits(bool value);
+ 
+     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
+ 
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 00cb977a0..cd519a696 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -57,6 +57,7 @@ struct llama_cparams {
+     bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
+     bool pipeline_parallel;
+     bool training;           // set by llama_opt_init()
++    bool exact_logits = false; // no approximate scores in the logits, see llama_set_exact_logits()
+     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
+ 
+     size_t moe_cache_size;
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 050170faa..7146cc2c6 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -993,6 +993,10 @@ struct llm_graph_params {
+         }
+ 
+         // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
++        if (cparams.exact_logits != other.cparams.exact_logits) {
++            return false;
++        }
++
+         if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) {
+             return false;
+         }
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index dc7d2bbea..f6c592eeb 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -652,6 +652,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+ 
+     cur = build_lora_mm(model.output, cur);
+     cb(cur, "result_output", -1);
++    if (cparams.exact_logits) {
++        ggml_format_name(cur, "%s_exact", cur->name); // keeps the Kepler backend off its sketch, see kgs2_wanted()
++    }
+     res->t_logits = cur;
+ }
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index b0e72f193..6b154fd97 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4762,6 +4762,15 @@ private:
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         int ret = 0;
+         common_speculative_prepare(spec.get(), batch.view);
++        {
++            // sampling from the full vocabulary, logprobs and decisions get exact logits, everybody else the faster head
++            bool exact = false;
++            for (const auto & slot : slots) {
++                exact |= slot.is_processing() && slot.task && (slot.task->type == SERVER_TASK_TYPE_DECISION ||
++                        (slot.smpl && slot.task->need_sampling() && common_sampler_needs_all_logits(slot.smpl.get())));
++            }
++            llama_set_exact_logits(ctx_tgt, exact);
++        }
+         queue_tasks.yield_to_queue([&]() {
+             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+             if (ret == 0 && has_output) {
+-- 
+2.39.5
+

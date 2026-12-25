@@ -1,4 +1,4 @@
-# Pending / to test (checked against RESULTS on 2026-12-25, state 0131)
+# Pending / to test (checked against RESULTS on 2026-12-25, state 0132)
 
 Ideas that are not verified on the rig. A confirmed item moves to PLAN.md or DONE.md, numbers go to RESULTS.md. The order of work is in PLAN.md, "What is open";
 this file says what the check is. New claims come in with the report for `research/2026-12-24-prompt.md`.
@@ -8,12 +8,12 @@ this file says what the check is. New claims come in with the report for `resear
 
 **Phase 0: fixes, deployment and lossless speed**
 0. R1, R3, R4: **done** (0130).
-1. **Deploy 0131** (owner's word needed, not given yet). Production is still 0109, which can abort on a repeated prompt (fixed in 0111) and starts at every boot.
+1. **Deploy 0132** (owner's word needed, not given yet). Production is still 0109, which can abort on a repeated prompt (fixed in 0111) and starts at every boot.
 2. **0129** hyper-connections split by tokens: **done**, +3 % on prompts (RESULTS).
 3. Prefill `AllReduce(routed)` / `shexp` overlap: closed on paper (RESULTS), the shared expert needs the bus as well.
 4. `KG_KV_STEP=4096` for `n_kv >= 4096`: **done** in 0130, +0.5 %.
 
-5. **Profile a 3-token round again** (R6) and the fixed part of a chat turn (R8). Both only measure, and R6 decides what Phase 3 trains.
+5. 3-token round (R6) and the fixed part of a chat turn (R8): **done** (A27, 0131). Phase 3 trains for the first token (`K_train` = 1).
 
 **Phase 1: global suffix tree, only after a simulation**
 - Replay logged requests in `bench/samsim.py` with a tree built from earlier outputs. The 105-115 t/s of 0117 (measured) are edits and copies of text in the prompt; the hit rate on fresh prompts is unknown. Build it only if the simulation shows a gain.
@@ -73,16 +73,16 @@ this file says what the check is. New claims come in with the report for `resear
 | # | finding | check / fix |
 |---|---|---|
 | **R1** | **confirmed and fixed in 0130**: the default was 16; KLD 0.0466 -> 0.0233, perplexity +6.0 % -> +3.1 % | done (RESULTS, A23) |
-| **R2** | requests that sample the full vocabulary (`top_k <= 0`) or ask for logprobs get the sketched tail without a notice (read): `KG_TARGET_SKETCH` is one static env for the process, `common/sampling.cpp` turns off only the prefilter for them | exact lm_head for such a request, or a line in the README. Compare logprobs with a `KG_TARGET_SKETCH=0` run |
+| **R2** | requests that sample the full vocabulary or ask for logprobs got the sketched tail | **done, 0132** (RESULTS) |
 | **R3** | possible hang in 0128: **fixed in 0130**, the drafter waits for the target | done |
 | **R4** | joint KLD at 0129: 0.0054 without the sketch, 0.0056 at 0104 | done (`bench/ab225.sh`); part of every full test from now on |
 | **R5** | quality is known only as KLD / perplexity and one needle at 98k (one depth, one code word); no task benchmark was ever run | small fixed set: code, reasoning, Russian, tool calls, questions that need several passages at 32k and 98k; paired against BF16 or Q8 (reference on Colab), temp 0. Report the paired difference, not the score alone |
-| **R6** | the price of the 3rd token was last taken apart on 2026-12-22 (+6.8 ms), before 0105-0115. Now a 3-token round is 29.4-30.4 ms against 22.5-23.0, so ~7 ms; the 2nd token costs ~4 | kprof3 of a 2- and a 3-token round on the same build. Calculated: at 0.75 / 0.58 acceptance a 3-token round breaks even at ~28 ms; 27 ms = ~80 t/s, 25.5 ms = ~85. First candidate: the router phase of 0115, which is for 2 tokens only |
+| **R6** | the price of the 3rd token | **done** (A27, RESULTS): 4.4 ms, no slow path, ~29 ms per round |
 | **R7** | **DFlash2 was rejected on a broken path**: tested on 2026-12-16, 45 % acceptance blamed on the abliterated target. Upstream then fixed the target features (6d44fea7e, #33695: the attention input instead of the layer input, the GGUF must be converted again) and the draft vocabulary (e24105dc9, #34791); 1d113fe07 (#35642) gathers the features on the device | acceptance only, no port, stock upstream off the rig (Colab): new GGUF, our target, the 24 prompts, 2 drafts. **Stop below ~67 % accepted / drafted** (calculated: 2.33 tokens per 30 ms round to equal MTP, the draft itself not counted). The old `ggml-backend-meta.cpp` assert under `-sm tensor` matters only after that |
 | **R8** | short turns had a large fixed part | **done, 0131**: checkpoints 80 -> 22 ms, no batch for a single token, dense GEMV up to 40 tokens; 15 new tokens 0.63 -> 0.28 s (RESULTS) |
 | **R9** | no CI. Without a GPU these can run: `git am` of the series, compile, `tools/spillgate.py`, and "documented default = code default" (would have caught R1; 104 env switches in the code, 20 in the README) | Jenkins job on push (owner's word: change of the homelab). `tools/spill-baseline.txt` is from 2026-12-23, renew it first |
-| **R10** | the full production test is a chain of `ab*.sh` with paths under `/opt/llm/tmp`; it prints numbers without limits, and parts exist only on the rig | one script in `bench/` with pass / fail limits: t/s, KLD, needles, repeated prompts, VRAM peak, temperature |
-| **R11** | small: the README quick start binds `0.0.0.0` without `--api-key` and lacks `-np 1` and `-ctkd/-ctvd q8_0`; `build.sh` does `checkout -B kepler` and so overwrites a local branch of that name | fix the text; let `build.sh` stop when the branch has commits of its own |
+| **R10** | the full production test was a chain of `ab*.sh` without limits | **done**: `bench/fulltest.sh`, 17 checks with limits, PASS / FAIL at the end. KLD is not in it (`bench/ab225.sh`) |
+| **R11** | README quick start, `build.sh` | **done**: listens on 127.0.0.1, has `-np 1` and q8_0 for the draft cache; `build.sh` renames an existing branch `kepler` and stops on uncommitted changes |
 
 ## Upstream since our base (1c67757a4 -> 54fa06524, 2026-12-25: 397 commits in 11 days)
 **Rebase test:** `git am -3` stops at patch 0001 (`mm.cu`). A trial merge of the finished tree conflicts in 21 files, 36 places, most in `gated_delta_net.cu` (6), `fusion.cu` and `ggml-cuda.cu` (4 each); conflicts in meaning do not show there.

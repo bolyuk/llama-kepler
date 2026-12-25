@@ -2726,6 +2726,18 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - What is left at 65-256 tokens (420 ms at 65, 700 at 256): every weight of the model is read once per batch, whatever its size.
 - **Full production test passed** (`ab231.sh`): pp4096 466 +- 9, 77.27 t/s, 13 repeated prompts, 98k prompt 216 s = 455 t/s, needle found, 68.8 t/s after it (another text than before: 73.2), restored checkpoints and aborted prompts fine, 40 of 40, turns 0.69 / 1.04 / 0.31 s (0130: 1.11 / 1.26 / 0.64), edits 114.7 / 106.9 / 112.0, images 30 of 30, 12092 of 12206 MiB, 75 C, no errors in the log.
 
+### A27: what a second draft token costs (`bench/ab233.sh`, state 0131, 2026-12-25)
+- Target alone, captured graphs, 200 runs: 1 / 2 / 3 / 4 tokens **18.86 / 22.04 / 26.44 / 31.20 ms**. The third token costs 4.4 ms, 3.8 of them in kernels.
+- Where they go (K40m): experts +1.8 ms (24 + 16 layers of gate / up / down, linear in the tokens), dense weights and hyper-connections +1.4, router +0.2, attention +0.2, the rest small. Every kernel of the 3-token round is the variant for 3 columns, none falls back to a slow path.
+- A round with 2 drafts is then ~22.7 + 4.4 + ~2 for the second draft pass = **~29 ms, as measured before (29.4-30.4)**. The break-even of 28 ms cannot be reached by removing a slow path; it would take cheaper experts.
+- So a second draft pays only with a better head (calculated, 29.1 against 22.7 ms per round): with acceptances of 0.76 and 0.68 it is a tie (78.3 against 77.5 t/s), with 0.80 and 0.75 it gives +4 % over one draft with the same head. **A head trained for the first token only (`K_train` = 1) is the better goal:** 0.76 -> 0.80 is +2.3 % with one draft and needs no second token.
+
+### 0132: exact lm_head for requests that need the whole row (A26, `bench/ab234.sh`, 2026-12-25)
+- The sketch keeps the largest logits exact and estimates the rest. `top_k` <= 0, logprobs, mirostat and other samplers that look past the largest logits got the estimates. `llama-server` now asks for exact rows for such requests and only for them (`llama_set_exact_logits`).
+- `bench/exact.py` (200 and 5000 logprobs per token, `top_k` 0 at temperature 1 and 1.5): texts and all reported probabilities are **equal to a run with `KG_TARGET_SKETCH=0`**. Normal requests before and after: same texts and speed. An exact round takes 1.1 ms more (22.8 -> 23.9 ms).
+- **A latent crash found on the way:** the meta backend drops its cache of split states at the first tensor that differs from the last graph. Here that was the last node (another name), and the recursion through ~2000 tensors overflowed the stack. The states are now filled in from the sources up. `bench/segv.cpp` (`LD_PRELOAD`) prints the stack of such a crash.
+- **Full production test: PASS** (new script `bench/fulltest.sh`, 17 checks with limits): pp4096 472.9, 77.3 t/s, a turn of 15 new tokens 284 ms, 98k prompt 454 t/s, 71.2 t/s after it, slowest edit 106.7 t/s, 40 of 40 varied requests, 30 of 30 images, 12094 of 12206 MiB, 76 C.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

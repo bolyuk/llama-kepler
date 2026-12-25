@@ -7,7 +7,11 @@ CUDA=${CUDA:-/opt/llm/cuda-11.8}
 HERE=$(cd "$(dirname "$0")" && pwd)
 [ -d "$SRC/.git" ] || git clone https://github.com/ggml-org/llama.cpp.git "$SRC"
 cd "$SRC"
-git checkout -q "$BASE" && git checkout -q -B kepler
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then echo "error: uncommitted changes in $SRC" >&2; exit 1; fi
+if git rev-parse -q --verify refs/heads/kepler >/dev/null; then # a branch of that name may hold work of its own
+  old=kepler-old-$(date +%Y%m%d-%H%M%S); git branch -q -m kepler "$old"; echo "the existing branch kepler is now $old"
+fi
+git checkout -q "$BASE" && git checkout -q -b kepler
 git am -q "$HERE"/patches/*.patch
 export PATH=$CUDA/bin:$PATH LD_LIBRARY_PATH=$CUDA/lib64
 # - sm_35 SASS also runs on cc 3.7 (driver 470 reports K40c/GK180 and K80/GK210 as 3.7)
