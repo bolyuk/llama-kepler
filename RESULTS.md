@@ -2788,6 +2788,19 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - Not taken: `--kv-offload-dir` (#34174), only with the 256k work; Hadamard-folded weights, only with A12.
 - **Full test passed** (`fulltest.sh`): 473.6 t/s at 4096, 77.06 t/s, 98k prompt 453 t/s with the needle found, 71.1 t/s after it, turn of 15 tokens 285 ms, edits from 106.7, 40 of 40 varied requests, images 30 of 30, 12094 MiB, 76 C.
 
+### Closed: skipping attention cells with a negligible weight (`bench/ab224.sh`, `bench/qcnt.diff`, 2026-12-26)
+- Idea (Skip-Softmax, BLASST): no V work for cells whose weight is below 1e-6 of the maximum. The kernels work on groups of 4 cells for 4 heads at once, so a whole group must be negligible in all 4 heads.
+- Counted on real text, a 24k prompt and 600 tokens after it (795 M cells). Share below 1e-6 / 1e-5 / 1e-4 / 1e-3 of the running maximum:
+
+| | 1e-6 | 1e-5 | 1e-4 | 1e-3 |
+|---|---|---|---|---|
+| prompt, single cells | 0.1 % | 0.5 | 3.1 | 14.2 |
+| prompt, groups of 4 | **0.0 %** | 0.0 | 0.2 | 2.0 |
+| decode, single cells | 0.0 % | 0.1 | 0.4-0.7 | 2.9-3.9 |
+| decode, groups of 4 | **0.0 %** | 0.0 | 0.0 | 0.0-0.2 |
+
+- The sparse attention has already thrown away the unimportant cells: what the indexer selects matters. Nothing to skip, even at 1e-3, which would change the results. The estimate of +3.1-4.4 % on prompts is refuted; not built.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

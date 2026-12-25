@@ -1,0 +1,72 @@
+diff --git a/ggml/src/ggml-cuda/kepler-qsa.cu b/ggml/src/ggml-cuda/kepler-qsa.cu
+index ac4f84adc..f2aacd1b5 100644
+--- a/ggml/src/ggml-cuda/kepler-qsa.cu
++++ b/ggml/src/ggml-cuda/kepler-qsa.cu
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <cstdlib>
++#include <cstdio>
+ 
+ // Attention of one query (8 heads that share a K/V head) over a list of cells, for prompt batches.
+ // The tile kernel stages K, V and Q in shared memory and reads them again for every head, about 5 bytes of shared memory per FMA,
+@@ -51,6 +52,25 @@ template <int H> static __device__ __forceinline__ void kq_scatter(float * s, in
+     }
+ }
+ 
++// how many cells matter: [prompt, decode][cells, below 1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3 of the running maximum in all 4 heads of the warp], then groups of 4
++__device__ unsigned kq_cnt[2][2][7];
++static __device__ void kq_count(int w, float r, bool live) {
++    float g = live ? r : 0.0f; // groups of KQ_KB cells, the lanes that hold neighbours
++    g = fmaxf(g, __shfl_xor(g, 1)); g = fmaxf(g, __shfl_xor(g, 2));
++    const float th[7] = { 2.0f, 1e-8f, 1e-7f, 1e-6f, 1e-5f, 1e-4f, 1e-3f };
++    for (int i = 0; i < 7; ++i) {
++        if (live && r < th[i]) atomicAdd(&kq_cnt[w][0][i], 1u);
++        if (live && g < th[i]) atomicAdd(&kq_cnt[w][1][i], 1u);
++    }
++}
++static void kq_report(ggml_backend_cuda_context & ctx) {
++    static int n[8]; if (ctx.device != 0 || ++n[ctx.device] % 200 != 0) return;
++    unsigned c[2][2][7], z[2][2][7] = {}; cudaStreamSynchronize(ctx.stream());
++    cudaMemcpyFromSymbol(c, kq_cnt, sizeof(c)); cudaMemcpyToSymbol(kq_cnt, z, sizeof(z));
++    for (int w = 0; w < 2; ++w) if (c[w][0][0]) for (int g = 0; g < 2; ++g) { fprintf(stderr, "QCNT %s %s %u:", w ? "decode" : "prompt", g ? "groups" : "cells ", c[w][g][0]);
++        for (int i = 1; i < 7; ++i) fprintf(stderr, " %.1f", 100.0*c[w][g][i]/c[w][g][0]); fprintf(stderr, " %%\n"); }
++}
++
+ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_pp_q8_0(
+         const char * GGML_CUDA_RESTRICT Q, const char * GGML_CUDA_RESTRICT K, const char * GGML_CUDA_RESTRICT V,
+         const int * GGML_CUDA_RESTRICT rows, float * GGML_CUDA_RESTRICT dst, const float scale, const int cap, const int n_kv_head,
+@@ -174,6 +194,7 @@ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_pp_q8_0(
+                 }
+             }
+             *(float4 *) P[hg][lane] = make_float4(v[0], v[1], v[2], v[3]);
++            kq_count(0, fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])), live);
+         }
+         R[hg][cur ^ 1][lane] = next*(int) nb11;
+         for (int k1 = 0; k1 < KQ_NB && k0 + k1 < n; k1 += KQ_KB) {
+@@ -331,6 +352,7 @@ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_dec_q8_0(
+                 sm[h] = p;
+             }
+             *(float4 *) P[hg][lane] = make_float4(a[0], a[1], a[2], a[3]);
++            kq_count(1, fmaxf(fmaxf(a[0], a[1]), fmaxf(a[2], a[3])), la); kq_count(1, fmaxf(fmaxf(b[0], b[1]), fmaxf(b[2], b[3])), lb);
+             if (nk > 32) {
+                 *(float4 *) P[hg][lane + 32] = make_float4(b[0], b[1], b[2], b[3]);
+             }
+@@ -475,7 +497,7 @@ void ggml_cuda_kepler_qsa_pp(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     kepler_qsa_pp_q8_0<<<Q->ne[3]*K->ne[2], 32*KQ_NH/KQ_HW, 0, ctx.stream()>>>(
+         (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const int *) rows->data, (float *) dst->data, scale,
+         (int) rows->ne[0] - 1, (int) K->ne[2], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], V->nb[1], V->nb[2]);
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaGetLastError()); kq_report(ctx);
+ }
+ 
+ bool ggml_cuda_kepler_qsa_dec_supported(const ggml_tensor * dst, int cc) {
+@@ -505,7 +527,7 @@ void ggml_cuda_kepler_qsa_dec(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+         (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const int *) rows->data, part.get(), meta.get(), scale,
+         cap, (int) K->ne[2], split, Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], V->nb[2]);
+     kepler_qsa_dec_sum<<<nq*KQ_NH, KQ_D/4, 0, ctx.stream()>>>(part.get(), meta.get(), (float *) dst->data, split);
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaGetLastError()); kq_report(ctx);
+ }
+ 
+ // Indexer scores of a prompt batch: score[token][key] = sum over 4 heads of w * relu(q . k) + mask.
