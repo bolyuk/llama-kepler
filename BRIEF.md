@@ -48,7 +48,7 @@ A round with one draft takes ~23.5 ms (2-token verify + draft, 1.75 tokens on av
 - SASS control-word patching (KeplerAs + own ELF patcher): +22-27 % on synthetic int/FFMA mixes, 0 end-to-end.
 - ptxas 10.2 (-1.2 %), sm_35+37 fat build, MoE on two streams, router+top-k fusion, uneven lm_head split, ngram-mod
   and DFlash2 drafters (acceptance too low on the abliterated target; 3-4 token verify costs 1.5-2x a 2-token pass).
-- 0047 (MoE tail as the shexp down epilogue): tg +1.1 % but MTP -0.6..-1.3 %, opt-in only.
+- 0047 (MoE tail as the shexp down epilogue) alone: tg +1.1 % but MTP -0.6..-1.3 %. Fixed in 0065 and on by default since then (`KG_MOE_TAIL_EPI=0` = off).
 
 ## Open (PLAN.md, "What is open")
 1. Draft head tuned on our own target: two drafts pay for code only so far (v3 and A1 heads; the second needs p(both) > ~0.67), first-token acceptance is the limit for prose.
