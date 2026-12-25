@@ -7,6 +7,7 @@ RESULTS.md; closed items and the patch log: DONE.md; unverified ideas: TOTEST.md
 ## Status (2026-12-24, patches up to 0128; production runs 0109, 0127 passed the full test and waits for the deployment)
 - **0110-0113: server MTP 77.2 t/s**, 22.7 ms per round; fix of a server abort on a repeated prompt (0111). 0114 closes a possible hang of 0112 after images. **0115: 78.0 t/s**, 22.5 ms per round. 0117: edits and copies of code 105-112 t/s (before: 98-104).
 - 0127 passed the full production test with `--spec-draft-n-ubatch 256`; the deployment is the owner's decision.
+- **Order of the open work (2026-12-25, after the repo review):** A23 -> A24 -> deployment (owner) -> A25, A26 -> A27 and A28 (measure only) -> A29 -> the rest. The 0129 work in flight goes on. A23-A33 come from reading, none is measured.
 - A1-A8, A10, A11, A18-A20 and A22 are done or closed. Left in part A: A5 (needs a better head), A9 and A12-A14 (change the quality: owner's word), A15 (only for more than 128k), the sparsity half of A17 (quality), A21 (no gain, robustness).
 - **0105-0109: server MTP 74.4 t/s**, 23.5 ms per round (6 prompts), 68.9 t/s after a 98k prompt, prompts 355 t/s at 98k. The rig is on again since 2026-12-24 10:39 CET for the list below; production is stopped while tests run.
 
@@ -30,7 +31,7 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 | A12 | gate/up iq4_xs from BF16 in a sign + 3-bit codebook, or FWHT-256 + Q4_1 | KLD + dNLL of one converted group first, no kernel; est. -0.35..-0.6 ms per round, no extra VRAM |
 | A13 | one cell list for both verify tokens (item 25, Q9-1) | low: high quality risk, est. -0.5 ms at 95k, ~0.1 ms short |
 | A14 | GDN state in FP16 with stochastic rounding (item 25) | low; est. -0.25 ms per token, quality risk |
-| A15 | K/V tiering for more than 128k context | only if more than 125k is wanted; log the age of the selected cells first |
+| A15 | K/V tiering for more than 128k context | **owner approved 256k, then 400k (2026-12-25)**; TOTEST Phase 2. After A29; log the age of the selected cells first |
 | A16 | acceptance calibrator / entropy gate, block verification for temperature > 0 (item 23) | **closed**: within the noise at temperature 0.7 (ab121); one draft token leaves block verification nothing to win |
 | A17 | chunked WY delta net for prompts; LaRoSA / TEAL activation sparsity (item 25) | delta net **done, 0119** (exact, other data layout instead of WY): +4.5 % on prompts. LaRoSA / TEAL open: changes the quality, the owner decides |
 | A18 | checkpoint right before the trailing `<think>` of the prompt, kept when the one at the prompt end is made (TOTEST) | **closed, not needed**: turn 2 already reuses all but 4 tokens. Found on the way: **0116**, -0.09 s per turn |
@@ -38,14 +39,27 @@ Every open row of TOTEST.md has a row here; the check and the source of an idea 
 | A20 | rebuilt graphs at every step of n_kv | **done, 0113: 74.7 -> 77.3 t/s**. Left: ~60 ms per rebuild (build, one direct run, capture), once per 1024 tokens, and once per width at the start of a request |
 | A21 | `kepler_gemv_q8r_t2_multi` (0108) keeps a `for (bool more = true; more;)` loop, the form that nvcc 11.8 compiled wrongly in 0109 | low; the current build is bit-identical, a counted loop would not depend on the next build |
 | A22 | suffix drafts of up to 7 tokens while the cursor stays locked on (copies): ~6.5 ms per further token, so ~7.4 instead of 8.3 ms per token | **closed, negative**: 114.7 -> 88-93 t/s, the narrow kernels end at 4 tokens (ab192) |
+| **A23** | sketch of the target lm_head: the code default is 16 candidates per block, the documented one 64 (0072) | **first, before the deployment.** TOTEST R1; done when a run without `KG_TSK_T` gives the KLD of 64 |
+| **A24** | joint KLD of the whole production set, last run at 0104 | TOTEST R4; done when the set without the sketch is at the 0104 values (0.0056 on the mixed text) and the sketch adds what the 0072 table says |
+| A25 | 0128: target not synchronized before the deferred draft rows, possible hang | TOTEST R3; not reproduced, one-line fix. Goes in before 0128 is deployed |
+| A26 | exact lm_head for requests with `top_k <= 0` or logprobs | TOTEST R2 |
+| A27 | profile of a 3-token round against a 2-token round, after 0115 | TOTEST R6; break-even ~28 ms (calculated), now 29.4-30.4. Decides `K_train` in part B and whether A5 comes back |
+| A28 | fixed part of a short chat turn (~0.5 s) | TOTEST R8; profile first, matters for the voice assistant |
+| A29 | task benchmark: code, reasoning, Russian, tool calls, several passages at 32k / 98k | TOTEST R5; gate for A15 and for everything that changes the quality |
+| A30 | DFlash2 again with the upstream fixes, acceptance only, off the rig | TOTEST R7; stop below ~67 % at 2 drafts |
+| A31 | single upstream commits: `--cache-disk`, `--kv-offload-dir` as a reference, two bug fixes | TOTEST U1-U5 |
+| A32 | one full-test script with pass / fail limits; README quick start; `build.sh` guard | TOTEST R10, R11 |
+| A33 | new upstream base for the whole series | TOTEST "Upstream since our base": 36 conflicts in 21 files today. Once, before A15 step 2c |
 | - | more layer glue in fewer launches (stage 4) | partly done (0105, 0109); A8 is in 0115 |
 | - | hc_post + norm in one kernel for prompts (Q9-3) | **done, neutral** (ab159): 398.0 vs 399.1 t/s, dropped |
 
 **B. Owner's word needed**
 | item | state |
 |---|---|
-| MTP head trained on our own target for the first token only (`K_train` = 1; item 26) | Colab; est. acceptance 0.75 -> 0.78-0.82. A1 (h_39 only, several steps) brought nothing. Variant: features of 3 layers (EAGLE-3) |
+| MTP head trained on our own target for the first token only (`K_train` = 1; item 26) | Colab; est. acceptance 0.75 -> 0.78-0.82. A1 (h_39 only, several steps) brought nothing. Variant: features of 3 layers (EAGLE-3). A27 first |
 | VBIOS: core clock 875 -> 1000-1050 MHz, memory stays at 3004 | owner only; the largest single lever, est. +10-15 % |
+| Deployment of 0127 | passed the full test (ab216); recommended after A23, or with `KG_TSK_T=64` in the unit |
+| CI in Jenkins without a GPU: `git am`, compile, spillgate, documented defaults against the code | TOTEST R9; change of the homelab |
 | PCIe | **read 2026-12-24:** MaxReadReq 512 on both cards; relaxed ordering and ExtTag already on, ASPM off; MaxPayload 256 (K40m) and 128 (K40c, limit of its root port 00:01.1). Only MaxReadReq 4096 and StreamMemOps are left; est. at most -0.05..-0.15 ms |
 | Q4_K down experts in layers 32-39 | -268 MB over both cards (~+20k context, calculated), KLD +0.0016 (`research/2026-12-24-sensitivity-map.md`) |
 | gate/up IQ4_XS -> Q4_K | ~-2 % ms per round, +237 MiB per card |

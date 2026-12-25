@@ -6,12 +6,15 @@ this file says what the check is. New claims come in with the report for `resear
 ## Open
 **Target order (owner, 2026-12-25, revised the same day at state 0128; VBIOS strictly last).** Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path sits behind an env switch.
 
-**Phase 0: deployment and lossless speed**
-1. **Deploy 0127** (owner's word needed, not given yet). Production is still 0109, which can abort on a repeated prompt (fixed in 0111) and starts at every boot. 0127 passed the full test (ab216, measured): 78.1 t/s,
+**Phase 0: fixes, deployment and lossless speed**
+0. **Before the deployment:** the sketch default (R1 below), then the joint KLD again (R4). R2 and R3 are small fixes and can follow in the next patch.
+1. **Deploy 0127** (owner's word needed, not given yet), with `KG_TSK_T=64` in the unit if the default is not changed by then. Production is still 0109, which can abort on a repeated prompt (fixed in 0111) and starts at every boot. 0127 passed the full test (ab216, measured): 78.1 t/s,
    98k prompt 232 s, 12088 of 12206 MiB with `--spec-draft-n-ubatch 256`. 0128 (32k 445 -> 455, 50k 436 -> 448 t/s, ab217, measured) follows once it has passed the full test.
 2. **0129 Megatron SP on the mirrored HC in the prefill** (in flight): est. -165..-175 ms per 1024 tokens (+7.5-8 %).
 3. **Prefill `AllReduce(routed)` / `shexp` overlap**: est. -50..-100 ms per 1024 tokens (+2.2-4.4 %).
 4. Low priority: `KG_KV_STEP=4096` for `n_kv >= 4096`, est. at most ~0.35 % per width (~60 ms per rebuild, once per 1024 tokens). 2048 brought nothing over 1024 (0113, measured).
+
+5. **Profile a 3-token round again** (R6) and the fixed part of a chat turn (R8). Both only measure, and R6 decides what Phase 3 trains.
 
 **Phase 1: global suffix tree, only after a simulation**
 - Replay logged requests in `bench/samsim.py` with a tree built from earlier outputs. The 105-115 t/s of 0117 (measured) are edits and copies of text in the prompt; the hit rate on fresh prompts is unknown. Build it only if the simulation shows a gain.
@@ -22,7 +25,7 @@ this file says what the check is. New claims come in with the report for `resear
 | item | size | note |
 |---|---|---|
 | pinned K/V, write-through | <= 4.6 GiB at 400k, <= 2.9 GiB at 256k | 544 bytes per cell, layer and card; 10 target layers + 1 of the draft head |
-| `--cache-ram` | 0, or at most 1024 MiB | default 8192. **Cost:** with one slot, a switch to another chat reads its whole prompt again. `--slot-save-path` does not replace it: save and restore are explicit `POST /slots/0` calls |
+| `--cache-ram` | 0, or at most 1024 MiB | default 8192. **Cost:** with one slot, a switch to another chat reads its whole prompt again. `--slot-save-path` does not replace it: save and restore are explicit `POST /slots/0` calls. Upstream has a disk cache (U2), but it only takes what the RAM cache drops, so it needs `--cache-ram` > 0 |
 | context checkpoints | `--ctx-checkpoints 4`, ~280 MiB | ~70 MiB each (measured), 32 by default = ~2.2 GiB. **Cost:** fewer points to go back to when an old turn is edited |
 | the rest: OS, `mmproj`, page cache of the 10.7 GiB n-gram table | ~10 GiB | keep the table on mmap |
 
@@ -36,12 +39,13 @@ this file says what the check is. New claims come in with the report for `resear
   400k has 102400 pools: raise the limit, or two parts and a merge.
 - **Speed at 400k (est.):** 24.7 ms per round at 98k (measured) + ~1.7 indexer + ~1.0-1.4 top-k + ~1.0-3.8 K/V reads from RAM (`bench/pinkv.cu`, not measured next to the AllReduces) = 28.4-31.6 ms, **~55-61 t/s**. A full 400k prompt: ~16-20 min.
 - **Steps, each with a stop criterion:**
+  - 2.0. Task benchmark (R5) at 32k and 98k first: it says whether the model still answers well at a length before kernels are written for it. Upstream `--kv-offload-dir` (U1) may give the same answer for 256k / 400k without own kernels.
   - 2a. Log the age of the selected cells on a long chat and on code (PLAN A15); it sets the size of the hot tier.
   - 2b. K/V in RAM at today's `-c 102400`: output byte-identical, **stop if a round grows by more than 5 ms at 98k**.
   - 2c. **256k** (`-c 261888`): slice scores and mask, RAM limits from the table. Gates: needles at several depths, questions that need several passages (quality past 98k is untested), images, rollbacks past the hot tail, repeated prompts, RAM and VRAM peaks.
   - 2d. **400k** (`-c 409600`) only after 2c: lift the top-k limit, then the same gates.
 
-**Phase 3: MTP head distilled at `K_train = 1`** (Colab, 0 VRAM; does not need the rig, so it can run in parallel; owner's word needed). First-token acceptance 0.75 -> 0.78-0.82, est. -0.40..-0.90 ms per round. Offline ablation of the inputs `[L2, L20, L37]` on the same data.
+**Phase 3: MTP head distilled at `K_train = 1`** (after R6: if a 3-token round gets below ~28 ms, the second token is worth training too; Colab, 0 VRAM; does not need the rig, so it can run in parallel; owner's word needed). First-token acceptance 0.75 -> 0.78-0.82, est. -0.40..-0.90 ms per round. Offline ablation of the inputs `[L2, L20, L37]` on the same data.
 
 **Phase 4: changes the results, gated by KLD + dNLL + needle**
 - **BLASST V-cell skip (1e-6) + `exp2f`** in 0122 / 0123: est. -70..-100 ms per 1024 tokens (+3.1-4.4 %) and -0.15..-0.28 ms per round at 98k. Not lossless, but the expected change is below the noise floor, so it may run earlier than the rest of this phase.
@@ -66,6 +70,36 @@ this file says what the check is. New claims come in with the report for `resear
 | **256k, then 400k: q8_0 K/V in VRAM + pinned RAM** (**owner approved 2026-12-25**) | Phase 2 above: budgets, steps 2a-2d and stop criteria | none for the K/V format (q8_0 as today), quality past 98k untested; est. ~55-61 t/s at 400k on stock clocks |
 | GDN state in FP16 with stochastic rounding | long-text KLD | quality drift; ~-0.25 ms per token (estimate) |
 | LaRoSA / TEAL activation sparsity | KLD with plain top-k 10 / 20 / 30 % of the activations | probably fails like skipping weak experts did |
+
+## From the repo review of 2026-12-25 (another session, reading only: no build, no run, state 0128)
+"read" = seen in the code, "calculated" = from numbers in RESULTS. Nothing here is measured. PLAN rows A23-A33.
+
+| # | finding | check / fix |
+|---|---|---|
+| **R1** | **0072 runs with 16 candidates per block, not 64** (read). `kepler-gemv.cu:4163` falls back to `16` without `KG_TSK_T`; the commit message and RESULTS ("interleaved, 64, unbiased (default)") say 64. In this repo only the KLD scripts (`kld72*_run.sh`, `tv_run.sh`) set it; the unit on the rig was not looked at. RESULTS, old row scale: 16 = KLD 0.041, top-1 99.84 %; 64 = 0.016, 99.98 % (0.018, 100 % with the unbiased scale). It would fit the 0.0468 and +5.5 % perplexity of ab145, but the texts differ and 16 with the unbiased scale was never measured | `systemctl show llama-server -p Environment`, then KLD + TV top-k 40 with `KG_TSK_T` unset / 16 / 64 on the ab145 text. Unset = 16 confirms it: default to 64. Cost by the 0072 table ~0.3 % (tg128 51.95 vs 52.08) |
+| **R2** | requests that sample the full vocabulary (`top_k <= 0`) or ask for logprobs get the sketched tail without a notice (read): `KG_TARGET_SKETCH` is one static env for the process, `common/sampling.cpp` turns off only the prefilter for them | exact lm_head for such a request, or a line in the README. Compare logprobs with a `KG_TARGET_SKETCH=0` run |
+| **R3** | **possible hang in 0128** (read, not reproduced; same class as 0112 / 0114): with `rows_skipped`, `process()` goes straight to `flush_deferred()` and the target is not synchronized. If the last ubatch of the target has <= 8 tokens (kernels that wait for the whole grid) and deferred draft rows follow, kernels of two contexts can wait for each other. The per-device scratch buffers are shared by both contexts too | reproduce: long prompt, a text chunk of ~1028 tokens before an image in the middle, deferred rows left from the turn before. Fix: `llama_synchronize(ctx_tgt)` before the flush when `batch size % n_ubatch` is 1..8 |
+| **R4** | the joint KLD of the whole production set was last run at 0104 (ab145); 0105-0128 have only pairwise checks | ab145 again on code + English + Russian, sketch on and off, after R1. Part of every full test from then on |
+| **R5** | quality is known only as KLD / perplexity and one needle at 98k (one depth, one code word); no task benchmark was ever run | small fixed set: code, reasoning, Russian, tool calls, questions that need several passages at 32k and 98k; paired against BF16 or Q8 (reference on Colab), temp 0. Report the paired difference, not the score alone |
+| **R6** | the price of the 3rd token was last taken apart on 2026-12-22 (+6.8 ms), before 0105-0115. Now a 3-token round is 29.4-30.4 ms against 22.5-23.0, so ~7 ms; the 2nd token costs ~4 | kprof3 of a 2- and a 3-token round on the same build. Calculated: at 0.75 / 0.58 acceptance a 3-token round breaks even at ~28 ms; 27 ms = ~80 t/s, 25.5 ms = ~85. First candidate: the router phase of 0115, which is for 2 tokens only |
+| **R7** | **DFlash2 was rejected on a broken path**: tested on 2026-12-16, 45 % acceptance blamed on the abliterated target. Upstream then fixed the target features (6d44fea7e, #33695: the attention input instead of the layer input, the GGUF must be converted again) and the draft vocabulary (e24105dc9, #34791); 1d113fe07 (#35642) gathers the features on the device | acceptance only, no port, stock upstream off the rig (Colab): new GGUF, our target, the 24 prompts, 2 drafts. **Stop below ~67 % accepted / drafted** (calculated: 2.33 tokens per 30 ms round to equal MTP, the draft itself not counted). The old `ggml-backend-meta.cpp` assert under `-sm tensor` matters only after that |
+| **R8** | short turns have a large fixed part: 22 / 85 / 125 new tokens take 0.61 / 1.02 / 1.13 s of prompt time (RESULTS, 0116); prompts of 32-128 tokens run at only 151-250 t/s. For a voice assistant this counts more than +5 % decode | timeline of one turn: checkpoint restore (70 MiB), graph builds and captures, ubatches of 5-255 tokens on slow paths, trailing 4 tokens. Then decide |
+| **R9** | no CI. Without a GPU these can run: `git am` of the series, compile, `tools/spillgate.py`, and "documented default = code default" (would have caught R1; 104 env switches in the code, 20 in the README) | Jenkins job on push (owner's word: change of the homelab). `tools/spill-baseline.txt` is from 2026-12-23, renew it first |
+| **R10** | the full production test is a chain of `ab*.sh` with paths under `/opt/llm/tmp`; it prints numbers without limits, and parts exist only on the rig | one script in `bench/` with pass / fail limits: t/s, KLD, needles, repeated prompts, VRAM peak, temperature |
+| **R11** | small: the README quick start binds `0.0.0.0` without `--api-key` and lacks `-np 1` and `-ctkd/-ctvd q8_0`; `build.sh` does `checkout -B kepler` and so overwrites a local branch of that name | fix the text; let `build.sh` stop when the branch has commits of its own |
+
+## Upstream since our base (1c67757a4 -> 54fa06524, 2026-12-25: 397 commits in 11 days)
+**Rebase test:** `git am -3` stops at patch 0001 (`mm.cu`). A trial merge of the finished tree conflicts in 21 files, 36 places, most in `gated_delta_net.cu` (6), `fusion.cu` and `ggml-cuda.cu` (4 each); conflicts in meaning do not show there.
+So: take single commits now, move the whole base once, before Phase 2c at the latest, since both touch the K/V cache code.
+
+| # | commit | use | open question |
+|---|---|---|---|
+| U1 | 20dfac565 `--kv-offload-dir` (#34174) | K/V of the sparse attention layers in a mapped file, the CPU gathers the selected rows. Reference for Phase 2, or a quick quality test of 256k / 400k | does it work with `-sm tensor` and our cell lists; speed (likely slower than reads from pinned RAM) |
+| U2 | 571cefad8 `--cache-disk` (#32303) | prompts dropped from the RAM cache go to disk and come back, also after a restart: chat switches without a full prompt | needs `--cache-ram` > 0; size of one 100k state; restore with our compact indexer cache (0082) and the draft context |
+| U3 | b046a8d2d Hadamard-folded weights for Qwen4-Exp (#34647) | loader side of A12 (FWHT + Q4_1) | the kernel side is ours |
+| U4 | 6d44fea7e, e24105dc9, 1d113fe07 | DFlash2, see R7 | acceptance first |
+| U5 | 4e3b93a46 one-column `MUL_MAT_ID` store past the expert rows (#32159); 9fe57f753 out-of-range `id_slot` in the server (#34510) | bug fixes, small | the first matters only where the stock kernel still runs |
+| - | d316259b1 shared compute buffers of target and draft (#34202) | none here: c000059b9 turns it off for `-sm tensor` | - |
 
 ## Open, but a change of the system: owner's word needed
 - **VBIOS clocks / voltage — VERY LAST STEP (Phase 5, only after Phases 0-4 are complete; highest single lever: on its own est. +10-18 %, 78.1 -> ~86-92 t/s decode):** raise **core only** (`GPC/SYS/XBAR/L2C`: `875 -> 950 -> 1000 -> 1025-1050 MHz`) within stock `925-950 mV`, `PL <= 240-245 W` (700 W PSU), and **keep GDDR5 at stock `3004 MHz`** (no VRAM temp sensor, K40m has 2 retired pages). Dump both ROMs first; verify `k40c_orig.rom` (`GK210`, `cc 3.7`) parses cleanly in KBT v1.27 before touching K40c; flash K40m first -> `vramtest.cu` + MD5 + `pp4096` watts. Never `--eraseeeprom` or `-6`.
@@ -133,7 +167,7 @@ Checked against our code and RESULTS on 2026-12-23. "Measure" = the named check 
 | IQ4_XS -> Q4_K for 24 gate/up layers | measured: ~-2 % ms per round, needs 237 MiB per card, owner decides |
 | K/V in q8_0, `-ub 1024`, prefix cache over turns | done (0083, 0091 settings, RESULTS) |
 | Xeon, both cards on Gen3 x8 | done 2026-12-21 / 2026-12-23 |
-| shape autotuner, sm_37 code, DFlash2 | closed for this model and these cards (RESULTS, PLAN 11 and 20) |
+| shape autotuner, sm_37 code, DFlash2 | closed for this model and these cards (RESULTS, PLAN 11 and 20); DFlash2: acceptance to be measured again, R7 |
 | DFloat11 / NeuZip, W4A4 / q8_1 activations | rejected: our weights are not BF16; no dp4a on GK110 |
 
 ## Facts to keep
