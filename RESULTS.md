@@ -2634,9 +2634,27 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 
 ### 0126: draft head without attention and experts on prompt tokens, +0.4 % (ab213, 2026-12-25)
 - The head has one block, so of a prompt token only its K/V and its indexer key are read later. The rest was computed and thrown away; now it is not in the graph (`KG_MTP_CROP`, from 5 tokens on, 0 = off).
-- Server, 16k prompt, mean of two passes: 439.4 -> 441.3 t/s. Expected were +4..5 %, because the head costs ~5.5 %: most of that is not the attention and the experts. Not profiled where it goes (left: uploads of the inputs, `eh_proj` over 4 streams, the hyper-connection mix, 8 small batches per 1024 tokens).
+- Server, 16k prompt, mean of two passes: 439.4 -> 441.3 t/s. Expected were +4..5 %; the attention was still computed, see 0127.
 - The batch size matters more: with `--spec-draft-n-ubatch 256` **445.6 t/s**, +19..28 MiB per card (12080 of 12206 MiB). Together with 0125 +2.6 % against 0124. The production command line still has 128.
 - Decode, turns and code edits the same (77.7-78.2, 0.62-1.05 s, 115 / 106 / 112 t/s), same texts.
+
+### 0127: the draft head only stores K/V on prompt tokens (`bench/hd/lptime.cpp`, ab214-ab216, 2026-12-25)
+- Profile of the head on a 16k prompt: 0126 had left the attention in the graph (`build_attn_mha` adds itself to it), 145 of 244 ms of the head's kernels on the K40m. Now a batch without output writes K, V and the indexer keys and nothing else.
+- The head reads only the first 1024 and the last 4096 tokens of a prompt (`KG_MTP_WINDOW`), so its cost is fixed per prompt, not per token. Its calls, cards waited for before and after:
+
+| 16k prompt | 0126 | 0127 |
+|---|---|---|
+| `--spec-draft-n-ubatch` 128 | 814 ms | **518 ms** |
+| 256 | 688 ms | **468 ms** |
+| 1024 | 606 ms | - |
+
+- The rest of the "5.5 % for the head" measured earlier is the last layer of the target: with the head its experts run for every token, not only for rows with output.
+- Server: 16k 441.9 -> 447.9 t/s (128); 5k prompt 384 (0122) -> 420 (0127, 256). Same texts after 5k and 24k.
+- **Crash on the way:** the tables of the selection had no reader left but were still inputs of the graph. ggml-alloc checks the size of an input only at the ops that read it, so the pool mask, which grows with the prompt, ran over the token ids of the next batch (`GGML_ASSERT(i01 >= 0 && i01 < ne01)`). They now stay out of the graph.
+
+### 0127, full production test passed (`bench/ab216.sh`, draft ubatch 256, 2026-12-25)
+- pp4096 451.6 t/s, six prompts 78.1 t/s, 13 repeated prompts, **98k prompt 232 s = 423 t/s, then 70.8 t/s** (0122: 236 s, 68.6), needle found, 40 of 40 varied requests, turns 1.05 / 1.20 / 0.62 s.
+- Edits of code 115.6 / 106.6 / 112.3 t/s, 30 of 30 images, at most 12088 of 12206 MiB, 73 C, no CUDA errors.
 
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
