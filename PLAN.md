@@ -11,16 +11,17 @@ all closed rows and the old queue: PLAN-OLD.md. Work through the list without as
 ## A. No owner decision needed, in this order
 | # | item | state |
 |---|---|---|
-| A34 | **two drafts per round again.** The retrained heads v3 and A1 were rejected at 24.2 against 32.5 ms per round (0105); now it is 22.7 against ~29.1, so both drafts have to be accepted in ~50 % of the rounds instead of ~67 %. The stock head stays out: ~35 % (0112) | measure v3 and A1 on 0136, always 2, `KG_MTP_P_NEXT` 0.75/0.85, and simulate an inertial EMA + hysteresis mode switch (hold >= 16 rounds) in `bench/mtpsim.py`. If 2 drafts pay, fuse router into `kepler_hc_site_q8r<3>` (est. -0.20 ms/3-tok round). No quality risk |
-| A15 | **context of 256k**, then 400k (owner approved) | TOTEST "Context of 256k". Next: simulate direct-mapped (`58k` cells) vs 4-way set-associative pool-4 (`14.5k` pools) + pinned sinks on logged `ab241` cell lists, then 2b |
+| A34 | **two drafts per round again.** The retrained heads v3 and A1 were rejected at 24.2 against 32.5 ms per round (0105); now it is 22.7 against ~29.1, so both drafts have to be accepted in ~50 % of the rounds instead of ~67 %. The stock head stays out: ~35 % (0112) | measure v3 and A1 on 0136, always 2, `KG_MTP_P_NEXT` 0.75/0.85, and replay the log in `bench/mtpsim.py` (it already has the EMA and the hysteresis; set its round costs to 22.7 / 29.1). Limit: `p12 > 0.28 x (1 + p1)`, not a fixed 0.46 (TOTEST). Calculated from the v3 runs of 0091-0093: code +9 %, code with thinking +4 %, prose -2..-4 % with always 2. If 2 drafts pay, fuse router into `kepler_hc_site_q8r<3>` (est. -0.20 ms/3-tok round). No quality risk |
+| A36 | bench ready-made KeplerAs SASS SGEMM (`kepleras`) on prompt shapes (`6144/4096/2048 x 1024 x 2048`) | the report's -60..-95 of 2165 ms/1024 needs 82-87 % of the peak; the source shows 88 % only at 12288^3, and 192 x 192 tiles waste 12-16 % on our shapes (TOTEST). 1-2 h bench, stop < +8 % on K40m |
+| A15 | **context of 256k**, then 400k (owner approved) | TOTEST "Context of 256k". Next: simulate direct-mapped (`58k` cells) vs 4-way set-associative pool-4 (`14.5k` pools) + pinned sinks on logged `ab241` cell lists, then 2b. The choice is worth ~0.1 ms per round (est.), not 0.5-1.5 |
 | A33 | new upstream base for the whole series | once, before A15 step 2c: 36 conflicts in 21 files on 2026-12-25 |
-| A36 | bench ready-made KeplerAs SASS SGEMM (`kepleras`) on prompt shapes (`6144/4096/2048 x 1024 x 2048`) | est. -60..-95 of 2165 ms/1024 (+3-4.5 % prompts) and check K40c 19 % dip at 2048x2048; 1-2 h bench, stop < +8 % on K40m |
-| A37 | fuse `gate + up + SwiGLU` in `kepler_mmid_gemm` (prompts) | est. -30..-60 ms/1024 (+1.5-3 % prompts), 64 gate + 64 up rows on one shared `Bs` tile in 24 KB smem; prototype in `bench/mm6/` |
+| A37 | fuse `gate + up + SwiGLU` in `kepler_mmid_gemm` (prompts) | **measure the SwiGLU launch first.** 64 gate + 64 up rows per block do not save any reads of x (4 blocks per tile before and after); left are ~7 ms of intermediate buffers + the SwiGLU launch (< 20 ms), est. -10..-25 ms/1024 at best, not -30..-60 |
 | A35 | one level of Strassen-Winograd on the largest cuBLAS SGEMMs of prompts | revised est.: plain out-of-place likely loses (~294 MiB additions > 0.95 ms FLOP saving; ~15-25 ms ceiling even fused with q8 unpack); quick 30-min bench to confirm or close |
 | A21 | `kepler_gemv_q8r_t2_multi` keeps the loop form that nvcc 11.8 compiled wrongly in 0109 | robustness only, no gain; the current build is bit-identical |
 | A5 | expert dedup for 3 tokens | only if A34 makes 3-token rounds common |
 
 Report for `research/2026-12-26-prompt.md` saved in `research/2026-12-26-report.md`; closed directions recorded in `research/closed-claims.md`.
+The report was checked against the repo and its sources on 2026-12-26: corrections in `research/closed-claims.md`, its own ranking is outdated.
 
 ## B. Owner's word needed
 | item | state |
@@ -35,7 +36,7 @@ Report for `research/2026-12-26-prompt.md` saved in `research/2026-12-26-report.
 | item | state |
 |---|---|
 | A9 V cache in q5_0 or q4_0, K stays q8_0 | KLD + dNLL + 36 tasks (`bench/tasks.py`, 32k/98k) + unpack bench; exact est.: `q5_0` ~104 MiB/card (+21 % 256k slots), `q4_0` ~139 MiB/card (+31 % slots, cheaper unpack), -0.05..-0.15 ms/round, -30..-40 ms/1024 at 256k |
-| A12 gate/up iq4_xs from BF16 in a sign + 3-bit codebook, or FWHT-256 + Q4_1 | quality of one converted group first, no kernel; est. -0.35..-0.6 ms per round |
+| A12 gate/up iq4_xs from BF16 in a sign + 3-bit codebook, or FWHT-256 + Q4_0 (block 64) / Q4_1 (block 128); Q4_1 with block 64 does not fit (+192 MiB per card) | quality of one converted group first, no kernel; est. -0.35..-0.6 ms per round |
 | A17 LaRoSA / TEAL: skip small activations of the experts | KLD first; probably fails like skipping weak experts did |
 | A13 one cell list for both verify tokens | low: high risk, est. -0.5 ms at 95k |
 | A14 delta net state in FP16 | low; est. -0.25 ms per token |
@@ -58,9 +59,14 @@ Newer than the text below: raise the **core only**, keep GDDR5 at 3004 MHz (no V
         15 SMX)** while `K40m` is **GK110B (`cc 3.5`)**. NEVER cross-flash, NEVER use `--eraseeeprom` or `-6`, NEVER use
         HP OEM BIOS. Open `k40c_orig.rom` in KBT v1.27 and verify all tables + checksum parse cleanly before modifying
         K40c (abort K40c VBIOS edit on any parsing anomaly!). Put GPUs into P08 (`nvidia-smi -ac 324,324`) before flashing.
+      - **No published example of this exact plan** (checked 2026-12-26): kepler-on-steroids reached 1025 MHz with MSI Afterburner offsets on
+        Windows, on a BIOS with +25 mV and 275 W; its ROM differs from the stock one only in voltage, power limit and checksum (compared byte by byte), and there are no test logs. 1025 MHz at the stock 925 mV
+        is our own experiment: go up in small steps and check for wrong results, not only for crashes.
+      - **Compare the PCI ID first** (`lspci -nn`): the ROMs in that repo are `10DE:1024`, board P2081 SKU 0206. Never flash a foreign ROM.
+      - **InfoROM recovery restores the factory image and loses the list of retired pages** (HPE note in that repo); the K40m has 2. Save the InfoROM first.
       - **UV/OC without voltage bump (700 W PSU safe):** keep P00 voltage in stock BC04 corridor (`925-950 mV`), raise
         GPC + SYS + XBAR + L2C clocks synchronously (`875 -> 950 -> 1000-1025 MHz`, up to `1050 MHz` if silicon permits)
         while keeping **GDDR5 fixed at `3004 MHz`** (`XBAR`/`L2C` track core ~0.90x). If `k40c_orig.rom` shows any KBT
-        v1.27 parsing anomaly, **flash K40m only** (`est. ~82-84 t/s`, zero risk to rare K40c).
+        v1.27 parsing anomaly, **flash K40m only** (at most ~82-84 t/s, est.: this needs nearly the whole lead of the K40c; zero risk to the rare K40c).
       - **Power & thermal limits:** 700 W PSU (`pp512` draws `210-222 W/card` stock -> cap VBIOS PL `<= 245-250 W`,
         runtime `nvidia-smi -pl 240`), keep **`T < 70 C`**, verify zero `SW Power Cap / HW Slowdown` and byte-identical MD5.

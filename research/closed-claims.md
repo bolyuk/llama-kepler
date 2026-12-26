@@ -4,10 +4,28 @@ Numbers: RESULTS.md. "PLAN" here means PLAN-OLD.md.
 ## Closed by 2026-12-26 deep research (post-0136, `research/2026-12-26-report.md`) — do not reopen
 | idea | why closed |
 |---|---|
-| Linux software OC > 875 MHz on Tesla K40 (driver 470, no VBIOS flash) | `nvidia-smi -ac`/`-lgc` are bounded by VBIOS table (875 MHz max); `nvmlDeviceSetGpcClkVfOffset` is unsupported on 470/Kepler; Coolbits requires an X11 display output and does not work on headless 3D controllers (`10DE:1024`). Only Windows Afterburner/NvAPI offset exists. |
+| Linux software OC > 875 MHz on Tesla K40 (driver 470, no VBIOS flash) | `nvidia-smi -ac`/`-lgc` are bounded by VBIOS table (875 MHz max); `nvmlDeviceSetGpcClkVfOffset` is unsupported on 470/Kepler; Coolbits needs an X server; without a monitor it takes a hack (Dettmers never got it to run). **Nothing found, not proven impossible; not tested on our cards.** Offsets on a K40 are published for Windows only (MSI Afterburner). |
 | Algebraic HC reformulation reducing `hc_down`/`hc_up` matrix passes | Qwen4 HC has group RMSNorm, SiLU/sigmoid, and an attention/GDN/MoE sublayer between `hc_pre` and `hc_post`, preventing linear collapse (unlike DeepSeek 4x4 Sinkhorn mHC). Memory-traffic fusion is already done in 0105/0109/0115. |
 | 2D / 1.5D tensor parallel or exact AllReduce overlap at `P = 2`, batch 1-2 | 2D/1.5D TP requires >= 4 GPUs and degenerates to 1D at `P = 2`; `AllGather` cannot replace `AllReduce` on row-parallel outputs before RMSNorm; FlashOverlap/NanoFlow/AsyncTP need independent request nanobatches or large GEMMs. 2-token SP inside `hc_site` saves ~2.7 us AR + ~8-12 us compute but adds +7.4 us AllGather + ~2 us barrier (`0..-0.15 ms/round` ceiling, high regression risk like `hcsplit.cu`). |
 | Out-of-place 1-level Strassen SGEMM on `6144/2048 x 1024 x 2048` | 15 quarter-matrix FP32 additions move ~294 MiB (~1.1-1.5 ms at 200 GB/s), exceeding the 0.95 ms ideal 1/8 FLOP saving on `6144x1024x2048` (plus lower cuBLAS efficiency at `N = 512`). Only A35 30-min bench left to confirm or close. |
+
+## Corrections to the 2026-12-26 report (checked against the repo and its sources the same day; recalculated, nothing run on the rig)
+| claim of the report | what the check says |
+|---|---|
+| 1000-1025 MHz by VBIOS at 925 mV is backed by kepler-on-steroids | that repo: +25 mV, 275 W, clocks by MSI Afterburner on Windows, clock table of the BIOS unchanged, no logs |
+| no data on a K40c in the BIOS tools | the ROMs of that repo are `10DE:1024` (P2081 SKU 0206); compare with our cards. Its card is cc 3.5, ours reports 3.7 |
+| switch to one draft at `EMA(p12) < 0.46`, back at `EMA(p1) > 0.88` | below the break-even for every kind of text: `p12 > 0.28 x (1 + p1)`, see TOTEST A34 |
+| EMA with hysteresis is a new idea | `bench/mtpsim.py` has had it since 2026-12-23 |
+| 4-way cache saves 0.5-1.5 ms per round | ~0.1 ms (est.) |
+| fused gate + up + SwiGLU: -30..-60 ms, no second gather of x | the gathers stay (4 blocks per tile either way); at best -10..-25 ms |
+| FWHT + Q4_1 with block 64 needs no extra VRAM | 4.5 bits per weight, +192 MiB per card |
+| SASS SGEMM at 82-87 % of the peak on our shapes | 88 % is 12288^3; 48 % at 768^3; 12-16 % tile waste on our shapes |
+| ChainTuned v3: second token 47.5 -> 69.5 % accepted | expected acceptance from the target's probabilities, not counted; the page does not say if it is conditional |
+| TEAL +3.87 PPL on Qwen2.5-72B | +3.58 (7.45 against 3.87 dense, LaRoSA table 2) |
+| arXiv 2609.11687 confirms Hadamard + uniform 4 bit | its abstract is about a randomized DCT |
+| Fergus Finn: online EMA of the acceptance | only a suggestion there; the results are simulated, 1 against 2 drafts not compared |
+
+Right in the report: the ~50 % break-even, the Strassen estimate, the K/V sizes for V in q5_0 / q4_0, the share of the peak of `kepler_mmid_gemm`, the DFlash2 numbers. Its other links were not opened.
 
 ## Closed by 2026-12-24 deep research (post-0109) — do not reopen
 | idea | why closed |
@@ -16,7 +34,7 @@ Numbers: RESULTS.md. "PLAN" here means PLAN-OLD.md.
 | GK110 SIMD video insns (`vadd4`, `vmin4`, `vabsdiff4`) | 32 ops/clk/SMX (3x slower than `LOP`/`PRMT`, 5x slower than `FFMA`), no `dp4a`/`vmad4`. |
 | Packing 2 narrow products into one `FFMA` or `DFMA` (1/3 rate) | Mathematically inseparable with FP32 `x`; quantized `x_int` leaves only 3 bits in FP32 and `DFMA` (64/clk -> 128 muls/clk) is slower than plain `FFMA` (153-168/clk) at 2x accumulator regs. |
 | Full-layer persistent megakernel on Kepler (no cooperative launch) | `K40m` (64K regs/SMX, 15 SMX): scheduler blocks cost >= 6.7 % SMX each, max-phase reg budget kills occupancy and blows cold I-cache (`0081`). Limit fusion to small reg-matched islands (e.g. `hc_site + router` <= 64 regs, <= 0.25 ms). |
-| Hand-written SASS SGEMM for prefill | `cuBLAS 11.8` already hits 3.34-3.75 TFLOPS (66-74 % peak) after `0099`/`0100`; CUDA C++ cannot beat it, and dual-ISA (`sm_35`+`sm_37`) SASS would save only ~5-6 % prefill / 0 ms decode for huge effort. |
+| Hand-written SASS SGEMM for prefill (**writing one**; the bench of the ready-made KeplerAs kernels is open as A36) | `cuBLAS 11.8` already hits 3.34-3.75 TFLOPS (66-74 % peak) after `0099`/`0100`; CUDA C++ cannot beat it, and dual-ISA (`sm_35`+`sm_37`) SASS would save only ~5-6 % prefill / 0 ms decode for huge effort. |
 | Zero-shot Sync-Point Drop (skipping ARs) / DTP / Ladder Residual | Skipping AR before Qwen4's HC + MoE router desyncs top-8 expert selection across cards; DTP/Ladder require retraining. |
 | Eval note (§6.1-6.3, *Displacement Is Not Direction* + `arXiv:2610.20826`) | Keep in mind for all future quant gates: KLD is `O(\|dz\|^2)` while `ΔNLL` has a first-order `O(\|dz\|)` directional term (explains `gate/up 32-39` KLD +0.0006 vs ΔNLL +0.0044); always log paired median + 99%-trimmed KLD + ΔNLL alongside a flipped-bit noise control. |
 
