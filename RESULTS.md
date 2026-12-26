@@ -2907,6 +2907,22 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - The draft and the host are not the reason (0.1 ms, and the same draft time in all rows). A second draft costs 6.7 ms when the length does not change.
 - Each graph takes ~1 MiB, and at 100k only ~110 MiB are free: `bench/ab255.sh` measures how many are needed once the pool mask is gone.
 
+### 0142: contexts of 256k, full test passed (`KG_KV_HOST=1`, `BIG=1 bench/fulltest.sh`, `bench/ab263.sh`, 2026-12-26): PASS
+- K/V of the attention layers in host RAM, a table of the used cells in VRAM. Against the version of `ab257`: no copy ahead, points of two outside reviews (order of writes and resets, layer known from the address, minimum size of the table).
+
+| full test, head A1 | 0141, two drafts, 100k | 0141, one draft, 100k | 0142, one draft, 256k |
+|---|---|---|---|
+| six standard prompts, t/s | 77.2 | 77.1 | 76.5 |
+| pp4096, t/s | 469 | 475 | 463 |
+| long prompt, t/s | 98k: 456 | 98k: 454 | **240k: 411** |
+| decode after it, t/s | 72.4 | 70.1 | 68.0 |
+| turn of 15 new tokens, ms | 289 | 285 | 297 |
+| most VRAM, MiB / hottest card | 12065 / 76 C | 12044 / 76 C | 12058 / 76 C |
+
+- All 17 checks passed in each of the three, 0 errors in the server logs.
+- **Questions at 240k tokens: 35 of 36 right** (three documents, `bench/tasks.py`). The wrong one is the one of `ab257`, word for word the same answer; with `-ub 512` it was right. So a near tie that the rounding decides, and no sign of damaged K/V: the other 35 read the same tables.
+- Settings: `-c 261888 -ub 1024 --cache-ram 0 --ctx-checkpoints 4`, `KG_KV_SLOT_MIB=300`; two drafts are not tested at this size.
+
 ### Neutral: router inside the site kernel for 3 tokens (`bench/router3.diff`, `bench/ab260.sh`, 2026-12-26)
 - Repeat of `ab256` with a build check, 0140 + 0141, head A1, up to two drafts, two runs each: mean of ten kinds of text **85.4 t/s with two tokens only, 85.5 with three**; rounds of 3 tokens at most 0.1 ms shorter, estimated were 0.2. That is the noise between equal runs. Not integrated.
 - All 12 texts of `bench/grouptest.py` are the same in the four runs. In `ab256` they differed between runs, so this also confirms 0140 with two drafts.
@@ -3001,7 +3017,7 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 
 - Below the limit of +8 % on the K40m for the large shapes. Taking the better kernel per card and shape would save roughly 10-15 of 2165 ms per 1024 tokens (estimate) and needs x transposed as well. Closed.
 
-### 256k, step 2b: K/V in host RAM costs 1 % in decode and 4-5 % on prompts, same texts (`bench/kvtier.diff`, `bench/ab247.sh`, 2026-12-26)
+### 256k, step 2b: K/V in host RAM costs 1 % in decode and 4-5 % on prompts, same texts (`patches/0142`, `bench/ab247.sh`, 2026-12-26)
 - `KG_KV_HOST=1`: K/V of the 10 attention layers in pinned RAM, written there by the same kernels; VRAM holds a 4-way table of cells per layer (`KG_KV_SLOT_MIB`). Two small kernels per layer look up the cells and fetch the missing ones over PCIe,
   the attention kernel is unchanged. A cell only enters the table when it is used. Prompt batches copy the whole layer over the table first. All state lives in VRAM, so CUDA graphs replay it.
 - At `-c 102400`, one draft, lists of cells also at shallow depth (`KG_QSA_LISTS_DEC=0`):

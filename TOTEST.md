@@ -31,7 +31,7 @@ Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path 
 - **Steps, each with a stop criterion:**
   - 2.0. Task benchmark (R5) at 32k and 98k: **done**, 35 of 36 right. Upstream `--kv-offload-dir` (U1) may give the same answer for 256k / 400k without own kernels.
   - 2a. Age of the selected cells: **done** (RESULTS, 2026-12-26). Newest cells + a cache of recently used old ones (64 rounds, ~40 MiB per card): ~0.2-0.4 ms per round at 256k (calculated). Prompts need a buffer of ~100 MiB per card at 256k, which is not in the VRAM budget above yet.
-  - 2b. K/V in host RAM with a 4-way table of cells per layer: **done** at 100k (`bench/kvtier.diff`, RESULTS "256k, step 2b"). Prompt batches copy the whole layer over the table, in place of a separate buffer.
+  - 2b. K/V in host RAM with a 4-way table of cells per layer: **done** at 100k (`patches/0142`, RESULTS "256k, step 2b"). Prompt batches copy the whole layer over the table, in place of a separate buffer.
   - **VRAM at 256k, MiB per card (calculated from the 12094 peak at 100k):** fixed part 11288, indexer 166, draft K/V 154, scores and mask for 256 queries at a time 96, buffer for one layer 136. Up to the limit of 12150 that leaves **~310 for the slots = ~58k cells** in each of the 10 layers. It fits, with no reserve.
   - 2c. **256k** (`-c 261888`): slice scores and mask, RAM limits from the table. Gates: needles at several depths, questions that need several passages (quality past 98k is untested), images, rollbacks past the hot tail, repeated prompts, RAM and VRAM peaks.
   - 2d. **400k** (`-c 409600`) only after 2c: lift the top-k limit, then the same gates.

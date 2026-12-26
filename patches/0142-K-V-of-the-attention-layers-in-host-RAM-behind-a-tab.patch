@@ -1,3 +1,33 @@
+From 4b12357bf6ea82d55bdfe9713c245998e8cb6744 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Sat, 26 Dec 2026 12:32:59 +0000
+Subject: [PATCH 142/142] K/V of the attention layers in host RAM behind a
+ table of cells in VRAM
+
+KG_KV_HOST=1, for contexts that do not fit (256k on two K40): the sparse
+attention reads a few thousand cells per token, most of them the same as in
+the round before. VRAM holds a 4-way table of cells per layer
+(KG_KV_SLOT_MIB per card, default 310), missing cells come over PCIe inside
+the round. Prompt batches copy the whole layer. New cells are quantized in
+VRAM and written to the RAM 16 bytes per thread.
+
+Needs K and V in q8_0 with one K/V head of 256 values per card and one
+sequence. All of it runs on the device, so captured graphs stay valid. The
+cell lists are used at any depth, the dense kernel would copy whole layers.
+---
+ ggml/include/ggml-backend.h          |   3 +
+ ggml/src/ggml-backend.cpp            |  10 +
+ ggml/src/ggml-cuda/fattn.cu          |   4 +
+ ggml/src/ggml-cuda/ggml-cuda.cu      |  19 +-
+ ggml/src/ggml-cuda/kepler-kvtier.cu  | 306 +++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/kepler-kvtier.cuh |   9 +
+ ggml/src/ggml-cuda/set-rows.cu       |   5 +
+ src/llama-kv-cache.cpp               |  11 +
+ src/models/qwen4exp.cpp              |   4 +-
+ 9 files changed, 368 insertions(+), 3 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/kepler-kvtier.cu
+ create mode 100644 ggml/src/ggml-cuda/kepler-kvtier.cuh
+
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
 index d5f7a9d83..924162010 100644
 --- a/ggml/include/ggml-backend.h
@@ -543,3 +573,6 @@ index 9e7d03aeb..141e01d00 100644
          static const float mid = getenv("KG_QSA_LISTS_MID") ? atof(getenv("KG_QSA_LISTS_MID")) : 4.0f;
          static const float pp  = getenv("KG_QSA_LISTS_PP")  ? atof(getenv("KG_QSA_LISTS_PP"))  : 1.9f;
          return n_tokens <= 4 ? dec : n_tokens < 256 ? mid : pp;
+-- 
+2.39.5
+
