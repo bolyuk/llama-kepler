@@ -2917,7 +2917,7 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 | captured graphs, card 0 / card 1, two drafts | 17808 / **33127** | 17515 / 17513 |
 | mean of ten kinds of text, t/s | 84.9 | 85.1, 85.0 |
 
-- So `ab256` was wrong to suspect the second draft: **one draft is affected too, 0109 in production as well** (it has the deferred AllReduce).
+- So `ab256` was wrong to suspect the second draft: **one draft is affected too, and most likely 0109 in production** (it has the same code; not tested).
 - **Not a race.** Two fresh servers gave the same pattern of draft counts over the ten repeats, and without graphs, without the site kernel or without the deferred AllReduce all repeats were equal.
 - **Cause:** a round that is evaluated or captured (not replayed) launched the pending AllReduce of the *other* card at once, because this card may block the host while its reduction waits for the peer. The other card then ran the plain kernels instead of the fused one. Both are right, but they round differently, and a near tie in the text can flip. Which rounds are captured depends on the requests before.
 - **Fix:** only the data and the flags of the peer's reduction are sent; it stays pending and is fused as always. The first try (`ab259`) changed nothing: a second flush at the end of every evaluated graph had the same effect.
