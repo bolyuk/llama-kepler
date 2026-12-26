@@ -3,20 +3,21 @@
 Single-model project: anything that helps only this model is in scope. Numbers and negatives: RESULTS.md; patch log: DONE.md; how to check an idea: TOTEST.md;
 all closed rows and the old queue: PLAN-OLD.md. Work through the list without asking between items (owner); push after each finished item. "est." = not measured.
 
-## Status (2026-12-26, patches up to 0136)
+## Status (2026-12-26, patches up to 0137)
 - 77.3 t/s, 22.7 ms per round; prompts 473 t/s, a full 98k prompt 453 t/s, then 69-73 t/s; edits and copies 106-115 t/s; back to an 86k chat in 3 s.
-- 0136 passed the full test (`bench/fulltest.sh`). Production still runs 0109, which can abort on a repeated prompt; the deployment waits for the owner's word.
+- 0137 with the head A1 and up to two drafts: code, JSON, maths +4-9 %, prose -0.4..+2 %, but -2 % on the six standard prompts (RESULTS).
+- 0136 (stock head, one draft) and 0137 (A1, two) passed the full test (`bench/fulltest.sh`). Production still runs 0109, which can abort on a repeated prompt; the deployment waits for the owner's word.
 - Where a round goes (profile of 0136, RESULTS): hyper-connection sites with the exchange 6.9 ms, experts 5.0, dense q8 5.4, delta net 1.9, draft head 1.7.
 
 ## A. No owner decision needed, in this order
 | # | item | state |
 |---|---|---|
-| A34 | **two drafts per round again.** The retrained heads v3 and A1 were rejected at 24.2 against 32.5 ms per round (0105); now it is 22.7 against ~29.1, so both drafts have to be accepted in ~50 % of the rounds instead of ~67 %. The stock head stays out: ~35 % (0112) | measure v3 and A1 on 0136, always 2, `KG_MTP_P_NEXT` 0.75/0.85, and replay the log in `bench/mtpsim.py` (it already has the EMA and the hysteresis; set its round costs to 22.7 / 29.1). Limit: `p12 > 0.28 x (1 + p1)`, not a fixed 0.46 (TOTEST). Calculated from the v3 runs of 0091-0093: code +9 %, code with thinking +4 %, prose -2..-4 % with always 2. If 2 drafts pay, fuse router into `kepler_hc_site_q8r<3>` (est. -0.20 ms/3-tok round). No quality risk |
-| A15 | **context of 256k**, then 400k (owner approved) | TOTEST "Context of 256k". Next: simulate direct-mapped (`58k` cells) vs 4-way set-associative pool-4 (`14.5k` pools) + pinned sinks on logged `ab241` cell lists, then 2b. The choice is worth ~0.1 ms per round (est.), not 0.5-1.5 |
+| A34 | **two drafts per round: works since 0137** with the head A1, +5 % on average over ten kinds of text (RESULTS) | open: why a second draft costs 9-10 ms on prose and only 6.6 with always two (`bench/ab252.sh`); then sweep the limits again. Next: fuse the router into `kepler_hc_site_q8r<3>` (est. -0.20 ms per 3-token round) |
+| A15 | **context of 256k**, then 400k (owner approved) | steps 1 and 2b passed at 100k (same texts, -1 % decode, -4..-5 % prompts); first run at 256k in `bench/ab251.sh`. Next: step 2c (slice the scores and the mask for `-ub 1024`), the prompt path, rollbacks and images, then a proper patch |
 | A33 | new upstream base for the whole series | once, before A15 step 2c: 36 conflicts in 21 files on 2026-12-25 |
 | A35 | one level of Strassen-Winograd on the largest cuBLAS SGEMMs of prompts | revised est.: plain out-of-place likely loses (~294 MiB additions > 0.95 ms FLOP saving; ~15-25 ms ceiling even fused with q8 unpack); quick 30-min bench to confirm or close |
 | A21 | `kepler_gemv_q8r_t2_multi` keeps the loop form that nvcc 11.8 compiled wrongly in 0109 | robustness only, no gain; the current build is bit-identical |
-| A5 | expert dedup for 3 tokens | only if A34 makes 3-token rounds common |
+| A5 | expert dedup for 3 tokens | open again: 3-token rounds are common on code since 0137. First count how many experts 3 tokens share |
 
 Report for `research/2026-12-26-prompt.md` saved in `research/2026-12-26-report.md`; closed directions recorded in `research/closed-claims.md`.
 The report was checked against the repo and its sources on 2026-12-26: corrections in `research/closed-claims.md`, its own ranking is outdated.
@@ -24,7 +25,7 @@ The report was checked against the repo and its sources on 2026-12-26: correctio
 ## B. Owner's word needed
 | item | state |
 |---|---|
-| Deployment of 0136 | back up 0109, `--spec-draft-n-ubatch 256`; optional `--cache-ram 512 --cache-disk DIR --cache-disk-max-size 20480` (the files are the chats in plain text) |
+| Deployment of 0137 (A1 with `--spec-draft-n-max 2`, or the stock head with 1) | back up 0109, `--spec-draft-n-ubatch 256`; optional `--cache-ram 512 --cache-disk DIR --cache-disk-max-size 20480` (the files are the chats in plain text) |
 | VBIOS: core clock 875 -> 1000-1050 MHz, memory stays at 3004 | the largest single lever, est. +10-18 %; checklist below; owner only, very last |
 | PCIe: MaxReadReq 4096, StreamMemOps | est. at most -0.05..-0.15 ms per round |
 | CI in Jenkins without a GPU: `git am`, compile, spillgate, documented defaults against the code | TOTEST R9; change of the homelab |

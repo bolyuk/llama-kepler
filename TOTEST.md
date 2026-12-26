@@ -1,25 +1,13 @@
-# To test (state 0136, 2026-12-26)
+# To test (state 0137, 2026-12-26)
 
 How to check each open idea. The order of work is in PLAN.md; a confirmed item moves there or to DONE.md, numbers go to RESULTS.md. Checked and closed claims: `research/closed-claims.md`.
 Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path sits behind an env switch.
 
-## Two drafts per round (A34)
-- Price today: 22.0 ms for 2 tokens, 26.4 for 3 (target alone); ~22.7 against ~29.1 ms per round. With `p1` = first draft accepted and `p12` = both accepted: (1 + p1 + p12) / 29.1 has to beat (1 + p1) / 22.7, so `p12` > ~0.50 at `p1` = 0.76.
-- Heads on the rig: stock, v3 (`mtp-Qwen4-35B-A3B-chaintuned-v3`), A1 of the pilot. Same prompts for all: code, code with thinking, English, Russian, JSON.
-- Runs: 1 draft with the stock head (reference); always 2; 2 with `KG_MTP_P_NEXT` 0.75 and 0.85. Log per-round `(p1, H(q1), accepted_1, accepted_2)` and also simulate in `bench/mtpsim.py` an **EMA + hysteresis mode switch** (hold >= 16 rounds) to avoid per-step width flapping and graph evictions under `KG_GRAPH_MAX_INST=120`. The simulator already has both (`rate2`); update its round costs (`C1`, `C2`, `COST`) to 0136 first. Greedy texts must equal the reference up to argmax ties.
-- **Limits for the switch:** two drafts pay when `p12 > 0.28 x (1 + p1)` (29.1 / 22.7 - 1), so 0.49-0.55 by kind of text. The report's fixed 0.46 / 0.88 are wrong: English stays at two drafts and loses, code with thinking (`p1` ~0.87) never comes back.
-  Start with: drop at `EMA(p12) < 0.28 x (1 + EMA(p1)) - 0.02`, return at `EMA(p1) > ~0.83`, then sweep both. Once the second draft exists, verifying it pays from a joint `p1 x p2` of ~0.34 on.
-- Calculated from the v3 runs (RESULTS "Tuned head v3 per kind of text", t/s x ms per round, at the prices of 0136), always two drafts against one:
-
-| text | p1 | p12 | limit | two against one |
-|---|---|---|---|---|
-| code | 0.96 | 0.78 | 0.55 | +9 % |
-| code, thinking | 0.87 | 0.62 | 0.53 | +4 % |
-| English / with thinking | 0.78 / 0.74 | 0.46 / 0.40 | 0.50 / 0.49 | -2 / -4 % |
-| Russian / with thinking | 0.77 / 0.75 | 0.43 / 0.42 | 0.50 / 0.49 | -3 / -4 % |
-
-- If 2-draft rounds pay: also fuse the MoE router into `kepler_hc_site_q8r<3>` (`0115` fused only 2-token rounds; `est. -0.20 ms` per 3-token round).
-- **Stop** if no setting wins on code without losing more than 1 % on prose. Put the stock head back afterwards (`bench/mtp-tail.py restore`).
+## Two drafts per round (A34, built in 0137)
+- Two drafts pay when `p12 > 0.28 x (1 + p1)`, `p1` = first draft accepted, `p12` = both. The rule in 0137: `p1 x EMA(accept) > 0.70`, 0.60 while the last round had two.
+- **Cost of a change of the length:** `bench/ab252.sh` logs the time before the draft, in it and in the verification, grouped by the round before. If a certain width or number of catch-up rows is slow, look for graphs that are rebuilt or run eagerly there. Stop if the difference is below 1 ms per change.
+- Fuse the MoE router into `kepler_hc_site_q8r<3>` (`0115` did it for 2 tokens only; est. -0.20 ms per 3-token round). Limit: -0.1 ms measured, same texts.
+- Stock head back in place: `bench/mtp-tail.py restore`.
 
 ## Context of 256k, then 400k (A15; q8_0 K/V in VRAM + pinned RAM, owner approved)
 - **Host RAM, 16 GB in total (est.):**
@@ -43,12 +31,8 @@ Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path 
 - **Steps, each with a stop criterion:**
   - 2.0. Task benchmark (R5) at 32k and 98k: **done**, 35 of 36 right. Upstream `--kv-offload-dir` (U1) may give the same answer for 256k / 400k without own kernels.
   - 2a. Age of the selected cells: **done** (RESULTS, 2026-12-26). Newest cells + a cache of recently used old ones (64 rounds, ~40 MiB per card): ~0.2-0.4 ms per round at 256k (calculated). Prompts need a buffer of ~100 MiB per card at 256k, which is not in the VRAM budget above yet.
-  - **Design after 2a (not built):** compare two VRAM cache organizations in a simulator on the logged `ab241` cell lists (wrapped to 256k) before writing CUDA code:
-    1. Direct-mapped table of `W` (~58k) cell slots per layer (`slot = cell mod W`, cell index as tag). Risk: conflict thrashing when the active tail aliases onto initial sink tokens (`0..64`) or a hot passage.
-    2. **4-way set-associative pool-4 cache + pinned sinks** (`research/2026-12-26-report.md` §6.2): since QSA always selects 4-cell pools (`kpool = 4`), indexing ~14.5k pool slots shrinks the tag table 4x; 4 lanes of a warp check 4 ways in one step, and pinning the first 16-32 pools eliminates sink conflicts (bit-identical output). The report's -0.5..-1.5 ms per round is ~5-10 times too high: at 5.6 GB/s it needs 500-1500 missed cells per layer and round of ~2800 selected. 64 sink cells cost 0.06 ms. A rough simulation with made-up lists: 126 missed cells direct-mapped, 40 with 4 ways, ~0.1 ms apart. Decide on the real lists; take the simpler one if they are close.
-    New cells are written to RAM and cached on write-through; prompt batches copy missing cells of one layer into the 136 MiB staging buffer and run today's kernel.
+  - 2b. K/V in host RAM with a 4-way table of cells per layer: **done** at 100k (`bench/kvtier.diff`, RESULTS "256k, step 2b"). Prompt batches copy the whole layer over the table, in place of a separate buffer.
   - **VRAM at 256k, MiB per card (calculated from the 12094 peak at 100k):** fixed part 11288, indexer 166, draft K/V 154, scores and mask for 256 queries at a time 96, buffer for one layer 136. Up to the limit of 12150 that leaves **~310 for the slots = ~58k cells** in each of the 10 layers. It fits, with no reserve.
-  - 2b. K/V in RAM at today's `-c 102400`: output byte-identical, **stop if a round grows by more than 5 ms at 98k**.
   - 2c. **256k** (`-c 261888`): slice scores and mask, RAM limits from the table. Gates: needles at several depths, questions that need several passages (quality past 98k is untested), images, rollbacks past the hot tail, repeated prompts, RAM and VRAM peaks.
   - 2d. **400k** (`-c 409600`) only after 2c: lift the top-k limit, then the same gates.
 

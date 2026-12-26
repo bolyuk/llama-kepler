@@ -1,7 +1,7 @@
 #!/bin/bash
 # The full production test: build of the committed tree, prompt speed, server speed, repeated prompts, short turns, a 98k prompt, restored
 # checkpoints, aborted prompts, exact logits, chat turns, edits, images. Every check has a limit; the last line says PASS or FAIL.
-# On the rig: bash fulltest.sh [tree]   Helper scripts of bench/ are expected in $R. The server must be stopped, nothing else may use the cards.
+# On the rig: [MODEL=file] [NMAX=2] bash fulltest.sh [tree]   Helper scripts of bench/ are expected in $R. The server must be stopped, nothing else may use the cards.
 T=${1:-/opt/llm/llama.cpp-master}; C=/opt/llm/cuda-11.8; R=${R:-/opt/llm/tmp/reuse}; U=http://127.0.0.1:8099; L=/tmp/fulltest.log; O=/tmp/fulltest; mkdir -p $O
 cd $T || exit 1
 export PATH=$C/bin:$PATH CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -15,13 +15,13 @@ pgrep -f 'llama-(server|bench)' > /dev/null && { echo "another llama process is 
 git log --oneline | head -1
 cmake --build build-rig --target llama-server llama-bench -j 4 > $O/build.txt 2>&1 || { grep -E " error|rror:" $O/build.txt | head; FAILS=1; finish; }
 B="env GGML_CUDA_GRAPHS_PRE_VOLTA=1 KG_XR=0 KG_MTP_SKETCH=1 KG_Q8R_EXACT=0 LD_LIBRARY_PATH=$PWD/build-rig/bin:$C/targets/x86_64-linux/lib"
-M="-m /opt/llm/models/qwen4/Qwen4-35B-A3B-abliterated-Mix-33G.gguf -ot per_layer_token_embd=CPU -ngl 99 -fa 1 -sm tensor -ts 50/50 -ctk q8_0 -ctv q8_0"
+M="-m ${MODEL:-/opt/llm/models/qwen4/Qwen4-35B-A3B-abliterated-Mix-33G.gguf} -ot per_layer_token_embd=CPU -ngl 99 -fa 1 -sm tensor -ts 50/50 -ctk q8_0 -ctv q8_0"
 (while sleep 5; do nvidia-smi --query-gpu=temperature.gpu,memory.used --format=csv,noheader,nounits | tr -d ' '; done > $O/smi.txt) & mon=$!
 trap 'kill $mon $pid 2>/dev/null' EXIT
 $B build-rig/bin/llama-bench $M -p 4096 -n 0 -r 3 -b 2048 -ub 1024 2>/dev/null | grep pp > $O/pp.txt
 check "pp4096, t/s" "$(awk -F'|' '{split($(NF-1), a, " "); print a[1]}' $O/pp.txt)" 455 -
 $B build-rig/bin/llama-server $M -a q -c 102400 -ub 1024 --spec-draft-n-ubatch 256 -ctkd q8_0 -ctvd q8_0 -np 1 --no-reasoning-preserve --mmproj /opt/llm/models/qwen4/mmproj/mmproj-F16.gguf --no-mmproj-offload --image-max-tokens 1024 \
-  --spec-type draft-mtp --spec-draft-n-max 1 --host 127.0.0.1 --port 8099 > $L 2>&1 & pid=$!
+  --spec-type draft-mtp --spec-draft-n-max ${NMAX:-1} --host 127.0.0.1 --port 8099 > $L 2>&1 & pid=$!
 for i in $(seq 1 400); do curl -sf $U/health > /dev/null && break; kill -0 $pid 2>/dev/null || break; sleep 1; done
 run() { n=$1; shift; timeout 1800 python3 "$@" > $O/$n.txt 2>&1; }
 run head  $R/head_test.py $U head;       check "decode, t/s" "$(grep TOTAL $O/head.txt | grep -oE '[0-9.]+ t/s' | cut -d' ' -f1)" 75.5 -

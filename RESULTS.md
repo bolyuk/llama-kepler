@@ -2873,6 +2873,26 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **Code +6-7 %, prose a tie within 1 %**, with thinking +1-2 % on code. One draft: 22.2 ms per round, two: 28.8. In December (0105) the same head gave +2-5 % on code and cost 1-9 % elsewhere, because a round with two drafts was 8.3 ms longer; now it is 6.6.
 - One draft with these heads is as fast as the stock head: no loss from the swap.
 
+### 0137: lower limits and hysteresis for the second draft (A34, `bench/draftsim.py`, `bench/ab245.sh`, `bench/ab248.sh`, 2026-12-26)
+- 40 prompts x 700 tokens in 10 groups (`bench/draftlog.py`), rounds logged with always two drafts and replayed. The optimum is flat: limits 0.60-0.75 differ by 0.3 %. Taken: 0.70, and 0.60 while the last round already had two.
+- Measured, t/s (another build, q8_0 K/V; the head A1 against the stock head):
+
+| kind of text | stock, 1 draft | stock, up to 2 | v3, up to 2 | **A1, up to 2** |
+|---|---|---|---|---|
+| code | 83.7 | 82.8 | 91.0 | **91.4 (+9 %)** |
+| JSON, YAML | 83.6 | 83.9 | 90.1 | **89.5 (+7 %)** |
+| maths | 83.9 | 85.1 | 90.5 | **89.9 (+7 %)** |
+| text with code and tables | 80.6 | 78.2 | 84.2 | **85.1 (+6 %)** |
+| prose, 3 languages | 75.0 | 72.0 | 73.5 | **74.7 (-0.4 %)** |
+| code, thinking | 81.7 | 81.2 | 84.7 | **85.4 (+4 %)** |
+| JSON, thinking | 82.6 | 81.1 | 84.9 | **88.4 (+7 %)** |
+| maths, thinking | 82.3 | 82.9 | 85.2 | **85.4 (+4 %)** |
+| mixed, thinking | 80.3 | 77.9 | 81.5 | **81.4 (+1 %)** |
+| prose, thinking | 72.8 | 72.6 | 72.5 | **74.5 (+2 %)** |
+
+- **With A1 no kind of text loses more than noise, the mean of the groups is +5 %.** The stock head gains nothing from a second draft. The simulation had promised +2 % more: the rounds are 0.5-1 ms longer than calculated.
+- Dropping a weak second token before the verification (joint probability < 0.40): +0.5 % in the simulation, -0.7 % measured (within the noise): left out.
+
 ### 256k, step 1: the table of cells simulated on real lists (`bench/qdump.diff`, `bench/slotsim.cpp`, `bench/ab244.sh`, 2026-12-26)
 - All selected cells of a 96k code prompt + 1500 tokens and of 12 questions on 86k of documents, replayed. Missing cells per layer and call in decode (of ~3570 / 2820 selected), at more than 80k tokens:
 
@@ -2898,8 +2918,28 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 
 - Below the limit of +8 % on the K40m for the large shapes. Taking the better kernel per card and shape would save roughly 10-15 of 2165 ms per 1024 tokens (estimate) and needs x transposed as well. Closed.
 
+### 256k, step 2b: K/V in host RAM costs 1 % in decode and 4-5 % on prompts, same texts (`bench/kvtier.diff`, `bench/ab247.sh`, 2026-12-26)
+- `KG_KV_HOST=1`: K/V of the 10 attention layers in pinned RAM, written there by the same kernels; VRAM holds a 4-way table of cells per layer (`KG_KV_SLOT_MIB`). Two small kernels per layer look up the cells and fetch the missing ones over PCIe,
+  the attention kernel is unchanged. A cell only enters the table when it is used. Prompt batches copy the whole layer over the table first. All state lives in VRAM, so CUDA graphs replay it.
+- At `-c 102400`, one draft, lists of cells also at shallow depth (`KG_QSA_LISTS_DEC=0`):
+
+| | K/V in VRAM | table of 310 MiB | table of 122 MiB (~as at 256k) |
+|---|---|---|---|
+| code / English / Russian, t/s | 86.95 / 77.72 / 76.67 | 86.31 / 77.16 / 76.11 | 85.57 / 76.87 / 75.97 |
+| 1500 tokens after 24k / 96k, t/s | 78.87 / 88.88 | 78.38 / 88.04 | 78.05 / 87.02 |
+| prompt of 24k / 96k, t/s | 472 / 461 | 455 / 439 | 455 / 439 |
+| VRAM at the end, MiB | 12071 / 12085 | 11859 / 11873 | 11667 / 11681 |
+
+- **All 14 texts are identical.** ~0.2-0.5 ms per round instead of the limit of 5 ms. Step passed.
+- The prompts pay ~22 ms per 1024 tokens at 24k already, where the copy of the cells is only ~2 ms per layer, and ~100 at 96k: the writes of new cells to the RAM byte by byte and the copy. Not looked at closer yet.
+
 ### Closed: gate + up + SwiGLU in one prompt kernel (A37, 2026-12-26)
 - The SwiGLU launch takes 7.6 ms per 1024 tokens (profile of 0136), its buffers ~7 ms (calculated): 15 ms of 2165 at best, below the limit of 20.
+
+### Full test of 0137 with the head A1, up to two drafts (`bench/ab250.sh`, 2026-12-26): PASS
+- All 17 checks passed, 0 errors, at most 12094 of 12206 MiB, 76 C. Prompts 475 t/s (pp4096), a full 98k prompt 454 t/s, then 71.1 t/s; 15 new tokens in a chat 287 ms; edits 105 t/s at the slowest; 40 of 40 repeated prompts, 30 images.
+- **The six standard prompts of `bench/head_test.py` give 75.8 t/s, 2 % less than the stock head with one draft (77.1-77.3).** They are mostly prose: 1.34 drafts per round, 26.1 ms, 1.98 tokens. The +5 % of `ab248` is the mean of ten kinds of text, not of these prompts.
+- A second draft costs ~9-10 ms on prose with the adaptive length and 6.6 with always two. Rounds that follow a change of the length seem to be slower; `bench/ab252.sh` measures it.
 
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.

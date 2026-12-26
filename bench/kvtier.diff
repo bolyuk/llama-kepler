@@ -1,0 +1,475 @@
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index d5f7a9d83..924162010 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -64,6 +64,9 @@ extern "C" {
+     GGML_API size_t                         ggml_backend_buffer_get_alloc_size(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor);
+     GGML_API void                           ggml_backend_buffer_clear         (ggml_backend_buffer_t buffer, uint8_t value);
+     GGML_API bool                           ggml_backend_buffer_is_host       (ggml_backend_buffer_t buffer);
++    // the next buffers of this thread are attention caches of n_layer layers that may live in host RAM behind a table in VRAM (Kepler, 0 = off)
++    GGML_API void                           ggml_backend_set_kv_tier_hint     (int n_layer);
++    GGML_API int                            ggml_backend_get_kv_tier_hint     (void);
+     GGML_API void                           ggml_backend_buffer_set_usage     (ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage);
+     GGML_API enum ggml_backend_buffer_usage ggml_backend_buffer_get_usage     (ggml_backend_buffer_t buffer);
+     GGML_API ggml_backend_buffer_type_t     ggml_backend_buffer_get_type      (ggml_backend_buffer_t buffer);
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 560dc94d6..9890a6861 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -325,6 +325,16 @@ bool ggml_backend_buffer_is_host(ggml_backend_buffer_t buffer) {
+     return ggml_backend_buft_is_host(ggml_backend_buffer_get_type(buffer));
+ }
+ 
++static thread_local int kv_tier_hint = 0;
++
++void ggml_backend_set_kv_tier_hint(int n_layer) {
++    kv_tier_hint = n_layer;
++}
++
++int ggml_backend_get_kv_tier_hint(void) {
++    return kv_tier_hint;
++}
++
+ void ggml_backend_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage) {
+     GGML_ASSERT(buffer);
+     buffer->usage = usage;
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index b11a90287..6b01e578b 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1,3 +1,4 @@
++#include "kepler-kvtier.cuh"
+ #include "common.cuh"
+ #include "fattn-common.cuh"
+ #include "fattn-mma-f16.cuh"
+@@ -1129,6 +1130,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+ 
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
++    if (ggml_cuda_kv_tier_attn(ctx, dst)) {
++        return;
++    }
+     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+         case BEST_FATTN_KERNEL_NONE:
+             GGML_ABORT("fatal error");
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 28a2bd87e..c5a855b2b 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2,6 +2,7 @@
+ #include "ggml-impl.h"
+ #include "ggml-backend-impl.h"
+ 
++#include "ggml-cuda/kepler-kvtier.cuh"
+ #include "ggml-cuda/allreduce.cuh"
+ #include "ggml-cuda/common.cuh"
+ #include "ggml-cuda/kepler-gemv.cuh"
+@@ -1137,7 +1138,9 @@ struct ggml_backend_cuda_buffer_context {
+             CUDA_CHECK(cudaStreamDestroy(staged_stream));
+         }
+ #endif // GGML_USE_HIP
+-        CUDA_CHECK(cudaFree(dev_ptr));
++        if (!ggml_cuda_kv_tier_free(dev_ptr)) {
++            CUDA_CHECK(cudaFree(dev_ptr));
++        }
+     }
+ };
+ 
+@@ -1187,6 +1190,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
+ 
+     ggml_cuda_set_device(ctx->device);
+     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
++    ggml_cuda_kv_tier_written(tensor->data);
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+ 
+@@ -1194,6 +1198,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
++    ggml_cuda_kv_tier_written(tensor->data);
+ #ifdef GGML_USE_HIP
+     if (size >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
+             ctx->memcpy_host_to_device_staged(
+@@ -1223,6 +1228,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
++    ggml_cuda_kv_tier_written(tensor->data);
+ #ifdef GGML_USE_HIP
+     if (size*n_copies >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
+             ctx->memcpy_host_to_device_staged(
+@@ -1250,6 +1256,9 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer,
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
++    for (size_t i = 0; i < n_tensors; i++) {
++        ggml_cuda_kv_tier_written(tensors[i]->data);
++    }
+ 
+     if (!ggml_cuda_pinned_memory_disabled() &&
+             ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
+@@ -1297,6 +1306,7 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer,
+ }
+ 
+ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
++    ggml_cuda_kv_tier_written(dst->data);
+     if (ggml_backend_buffer_is_cuda(src->buffer)) {
+         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
+         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+@@ -1345,6 +1355,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer,
+     }
+ #endif
+ 
++    for (size_t i = 0; i < n_tensors; i++) {
++        ggml_cuda_kv_tier_written(dsts[i]->data);
++    }
+     ggml_cuda_set_device(dst_ctx->device);
+ 
+     for (size_t i = 0; i < n_tensors; i++) {
+@@ -1374,6 +1387,7 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
+ 
+     ggml_cuda_set_device(ctx->device);
+     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
++    ggml_cuda_kv_tier_written(ctx->dev_ptr);
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+ 
+@@ -1416,7 +1430,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
+     ggml_cuda_set_device(buft_ctx->device);
+ 
+     void * dev_ptr;
+-    cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
++    cudaError_t err = ggml_cuda_kv_tier_alloc(buft_ctx->device, size, &dev_ptr) ? cudaSuccess : ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+     if (err != cudaSuccess) {
+         // clear the error
+         (void)cudaGetLastError();
+@@ -2370,6 +2384,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+ 
+     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
++    ggml_cuda_kv_tier_written(tensor->data);
+ }
+ 
+ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+diff --git a/ggml/src/ggml-cuda/kepler-kvtier.cu b/ggml/src/ggml-cuda/kepler-kvtier.cu
+new file mode 100644
+index 000000000..60bbd91aa
+--- /dev/null
++++ b/ggml/src/ggml-cuda/kepler-kvtier.cu
+@@ -0,0 +1,257 @@
++#include "kepler-kvtier.cuh"
++#include "kepler-qsa.cuh"
++#include "fattn.cuh"
++#include "ggml-backend.h"
++
++#include <cstdlib>
++#include <mutex>
++#include <vector>
++
++// K/V of the attention layers in pinned host RAM (KG_KV_HOST=1), written there by the set_rows kernels as before. VRAM holds a table of
++// cells per layer: 4-way set-associative, set = cell mod sets, the least recently used of the 4 goes (bench/slotsim.cpp).
++// Decode: kt_lookup turns the cell lists into rows of the table, kt_fill reads the missing cells over PCIe into a stage area, where this
++// round reads them, and into the table for the next ones. The attention kernel stays the same, it gets other K/V pointers and lists.
++// All state lives in device memory, so the launches can be replayed as a CUDA graph.
++// Prompt batches read most of the cells: the whole layer is copied over the table, which starts empty afterwards.
++static constexpr int KT_ROW     = 272;  // bytes per cell for K and V each: one K/V head of 256 dims in q8_0
++static constexpr int KT_WAYS    = 4;
++static constexpr int KT_STAGE   = 8704; // rows of the stage area: 4 queries of up to 2175 cells
++static constexpr int KT_QUERIES = 4;
++static constexpr int KT_FILL    = 30;   // blocks of 256 threads that fill
++
++struct kt_state {
++    uint32_t lk_now, fl_now;                  // number of the call, written by lookup / fill
++    uint32_t miss_tot, miss_cur, miss_next;   // the list counter only grows, a call starts at miss_cur
++};
++
++struct kt_dev {
++    const char * host = nullptr;
++    size_t       host_size = 0;
++    int          device = 0, n_layer = 0, n_set = 0; // sets per layer
++    size_t       bytes = 0;                          // of the K and V tables with the stage area
++    char       * tab = nullptr;
++    int        * tag = nullptr;                      // [n_layer][n_set][4], -1: empty
++    uint32_t   * use = nullptr;                      // call of the last use
++    unsigned long long * claim = nullptr;            // per cell: call << 32 | entry of the miss list
++    int        * miss = nullptr, * out = nullptr;
++    kt_state   * st = nullptr;
++    size_t       n_cell = 0;
++    std::vector<const void *> layers;                // K of the layers seen by the attention
++    int    rows() const { return n_layer*n_set*KT_WAYS; }
++    char * tk()   const { return tab; }
++    char * tv()   const { return tab + (size_t) (rows() + KT_STAGE)*KT_ROW; }
++};
++
++static std::mutex            kt_mutex;
++static std::vector<kt_dev *> kt_devs;
++
++static kt_dev * kt_find(const void * ptr) {
++    for (kt_dev * d : kt_devs) {
++        if ((const char *) ptr >= d->host && (const char *) ptr < d->host + d->host_size) {
++            return d;
++        }
++    }
++    return nullptr;
++}
++
++static void kt_forget(kt_dev * d, cudaStream_t stream) {
++    CUDA_CHECK(cudaMemsetAsync(d->tag, 0xff, (size_t) d->rows()*sizeof(int), stream));
++}
++
++bool ggml_cuda_kv_tier_alloc(int device, size_t size, void ** ptr) {
++    const int n_layer = ggml_backend_get_kv_tier_hint();
++    if (n_layer <= 0) {
++        return false;
++    }
++    void * host;
++    if (cudaHostAlloc(&host, size, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
++        (void) cudaGetLastError();
++        GGML_LOG_ERROR("%s: no %.0f MiB of pinned memory\n", __func__, size/1048576.0);
++        return false;
++    }
++    kt_dev * d = new kt_dev;
++    d->host = (const char *) host; d->host_size = size; d->device = device; d->n_layer = n_layer;
++    d->n_cell = size/n_layer/(2*KT_ROW) + 256;
++    const size_t want = (size_t) (getenv("KG_KV_SLOT_MIB") ? atoi(getenv("KG_KV_SLOT_MIB")) : 310) << 20;
++    d->bytes = std::max(want, GGML_PAD(d->n_cell*2*KT_ROW + 4096, 4096)); // a whole layer has to fit for prompts
++    d->n_set = (int) ((d->bytes/(2*KT_ROW) - KT_STAGE)/n_layer/KT_WAYS);
++    GGML_ASSERT(d->n_set > 0);
++    void * p[7];
++    const size_t s[7] = { d->bytes, (size_t) d->rows()*4, (size_t) d->rows()*4, d->n_cell*8, KT_STAGE*4, (KT_STAGE + 64)*4, sizeof(kt_state) };
++    for (int i = 0; i < 7; ++i) {
++        if (cudaMalloc(&p[i], s[i]) != cudaSuccess) {
++            (void) cudaGetLastError();
++            GGML_LOG_ERROR("%s: no %.0f MiB of VRAM for the cell table\n", __func__, s[i]/1048576.0);
++            while (--i >= 0) { cudaFree(p[i]); }
++            cudaFreeHost(host); delete d;
++            return false;
++        }
++    }
++    d->tab = (char *) p[0]; d->tag = (int *) p[1]; d->use = (uint32_t *) p[2]; d->claim = (unsigned long long *) p[3];
++    d->miss = (int *) p[4]; d->out = (int *) p[5]; d->st = (kt_state *) p[6];
++    CUDA_CHECK(cudaMemset(d->use, 0, s[2])); CUDA_CHECK(cudaMemset(d->claim, 0, s[3])); CUDA_CHECK(cudaMemset(d->st, 0, s[6]));
++    kt_forget(d, cudaStreamPerThread); CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++    GGML_LOG_INFO("%s: device %d: %.0f MiB of K/V in host RAM, table of %.0f MiB in VRAM: %d cells in each of %d layers\n", __func__, device,
++        size/1048576.0, d->bytes/1048576.0, d->n_set*KT_WAYS, n_layer);
++    std::lock_guard<std::mutex> lock(kt_mutex);
++    kt_devs.push_back(d);
++    *ptr = host;
++    return true;
++}
++
++bool ggml_cuda_kv_tier_free(void * ptr) {
++    std::lock_guard<std::mutex> lock(kt_mutex);
++    for (size_t i = 0; i < kt_devs.size(); ++i) {
++        kt_dev * d = kt_devs[i];
++        if (d->host != ptr) { continue; }
++        for (void * p : { (void *) d->tab, (void *) d->tag, (void *) d->use, (void *) d->claim, (void *) d->miss, (void *) d->out, (void *) d->st }) {
++            CUDA_CHECK(cudaFree(p));
++        }
++        CUDA_CHECK(cudaFreeHost(ptr));
++        kt_devs.erase(kt_devs.begin() + i);
++        delete d;
++        return true;
++    }
++    return false;
++}
++
++void ggml_cuda_kv_tier_written(const void * ptr) {
++    if (kt_devs.empty()) { return; }
++    if (kt_dev * d = kt_find(ptr)) {
++        ggml_cuda_set_device(d->device);
++        kt_forget(d, cudaStreamPerThread);
++        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++    }
++}
++
++// new contents of cells: their old copies in the table are void
++template <typename idx_t>
++static __global__ void kt_void(const idx_t * __restrict__ idxs, int n, int * tag, uint32_t * use, int n_set) {
++    const int i = blockIdx.x*blockDim.x + threadIdx.x;
++    if (i >= n) { return; }
++    const int c = (int) idxs[i];
++    int * t = tag + (c % n_set)*KT_WAYS;
++    for (int w = 0; w < KT_WAYS; ++w) {
++        if (t[w] == c) { t[w] = -1; use[t + w - tag] = 0; }
++    }
++}
++
++// in: per query stride ints, the cells and in the last one their number. hits become rows of the table, misses go to the list
++static __global__ void kt_lookup(const int * __restrict__ in, int * __restrict__ out, const int * __restrict__ tag, uint32_t * use, unsigned long long * claim,
++        int * miss, kt_state * st, int stride, int n, int base, int n_set) {
++    const uint32_t now = st->fl_now + 1, start = st->miss_next;
++    if (blockIdx.x == 0 && threadIdx.x == 0) { st->lk_now = now; st->miss_cur = start; }
++    const int i = blockIdx.x*blockDim.x + threadIdx.x;
++    if (i >= n) { return; }
++    const int col = i % stride, num = in[i - col + stride - 1];
++    if (col == stride - 1) { out[i] = num; return; }
++    if (col >= num) { out[i] = 0; return; }
++    const int  c = in[i], s = (c % n_set)*KT_WAYS;
++    const int4 t = *(const int4 *) (tag + s);
++    const int  w = t.x == c ? 0 : t.y == c ? 1 : t.z == c ? 2 : t.w == c ? 3 : -1;
++    if (w >= 0) {
++        use[s + w] = now;
++        out[i] = base + s + w;
++        return;
++    }
++    const uint32_t m = atomicAdd(&st->miss_tot, 1u) - start;
++    miss[m] = i;
++    atomicMax(&claim[c], ((unsigned long long) now << 32) | m); // two queries miss the same cell: the higher entry reads it
++}
++
++static __global__ void kt_fill(const int * __restrict__ in, int * __restrict__ out, int * tag, uint32_t * use, const unsigned long long * __restrict__ claim,
++        const int * __restrict__ miss, kt_state * st, int base, int n_set, const char * hk, const char * hv, char * tk, char * tv, int stage) {
++    const uint32_t now = st->lk_now, n = st->miss_tot - st->miss_cur;
++    const int lane = threadIdx.x & 31;
++    if (blockIdx.x == 0 && threadIdx.x == 0) { st->fl_now = now; st->miss_next = st->miss_tot; }
++    for (uint32_t m = blockIdx.x*(blockDim.x/32) + threadIdx.x/32; m < n; m += gridDim.x*(blockDim.x/32)) {
++        const int i = miss[m], c = in[i];
++        const uint32_t own = (uint32_t) claim[c];
++        if (lane == 0) { out[i] = stage + own; }
++        if (own != m) { continue; }
++        uint4 k, v;
++        if (lane < KT_ROW/16) { k = ((const uint4 *) (hk + (size_t) c*KT_ROW))[lane]; v = ((const uint4 *) (hv + (size_t) c*KT_ROW))[lane]; }
++        int slot = -1;
++        if (lane == 0) {
++            const int s = (c % n_set)*KT_WAYS;
++            for (int tries = 0; tries < KT_WAYS && slot < 0; ++tries) {
++                int b = -1; uint32_t bu = 0, age = 0;
++                for (int w = 0; w < KT_WAYS; ++w) {
++                    const uint32_t u = ((volatile uint32_t *) use)[s + w];
++                    if (u != now && now - u > age) { age = now - u; bu = u; b = s + w; }
++                }
++                if (b < 0) { break; }                                  // all four are in use in this round: only the stage area
++                if (atomicCAS(&use[b], bu, now) == bu) { slot = b; tag[b] = c; }
++            }
++        }
++        slot = __shfl_sync(0xffffffffu, slot, 0);
++        if (lane < KT_ROW/16) {
++            const size_t r = (size_t) (stage + m)*KT_ROW;
++            ((uint4 *) (tk + r))[lane] = k; ((uint4 *) (tv + r))[lane] = v;
++            if (slot >= 0) {
++                const size_t q = (size_t) (base + slot)*KT_ROW;
++                ((uint4 *) (tk + q))[lane] = k; ((uint4 *) (tv + q))[lane] = v;
++            }
++        }
++    }
++}
++
++static int kt_layer(kt_dev * d, const void * k, bool add) {
++    for (size_t i = 0; i < d->layers.size(); ++i) {
++        if (d->layers[i] == k) { return (int) i; }
++    }
++    if (!add) { return -1; }
++    GGML_ASSERT((int) d->layers.size() < d->n_layer);
++    d->layers.push_back(k);
++    return (int) d->layers.size() - 1;
++}
++
++void ggml_cuda_kv_tier_set_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const ggml_tensor * idxs) {
++    if (kt_devs.empty()) { return; }
++    kt_dev * d = kt_find(dst->data);
++    if (!d) { return; }
++    const int il = kt_layer(d, dst->data, false); // V, or a layer that no attention has read yet: nothing in the table
++    if (il < 0) { return; }
++    GGML_ASSERT(ggml_is_contiguous(idxs) && (idxs->type == GGML_TYPE_I32 || idxs->type == GGML_TYPE_I64));
++    const int n = (int) ggml_nelements(idxs), off = il*d->n_set*KT_WAYS;
++    if (idxs->type == GGML_TYPE_I64) {
++        kt_void<int64_t><<<(n + 255)/256, std::min(n, 256), 0, ctx.stream()>>>((const int64_t *) idxs->data, n, d->tag + off, d->use + off, d->n_set);
++    } else {
++        kt_void<int32_t><<<(n + 255)/256, std::min(n, 256), 0, ctx.stream()>>>((const int32_t *) idxs->data, n, d->tag + off, d->use + off, d->n_set);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
++bool ggml_cuda_kv_tier_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    if (kt_devs.empty()) { return false; }
++    ggml_tensor * K = dst->src[1], * V = dst->src[2], * rows = dst->src[5];
++    kt_dev * d = kt_find(K->data);
++    if (!d) { return false; }
++    GGML_ASSERT(kt_find(V->data) == d && K->ne[3] == 1);
++
++    ggml_tensor k2 = *K, v2 = *V, r2, d2 = *dst;
++    d2.src[1] = &k2; d2.src[2] = &v2;
++    const int cc = ggml_cuda_info().devices[ctx.device].cc, il = kt_layer(d, K->data, true);
++    if (rows && !dst->src[3] && dst->src[0]->ne[3] <= KT_QUERIES && K->ne[2] == 1 && K->nb[1] == KT_ROW && V->nb[1] == KT_ROW &&
++        ggml_nelements(rows) <= KT_STAGE && ggml_is_contiguous(rows) && ggml_cuda_kepler_qsa_dec_supported(dst, cc)) {
++        const int stride = (int) rows->ne[0], n = (int) ggml_nelements(rows), base = il*d->n_set*KT_WAYS;
++        kt_lookup<<<(n + 255)/256, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, stride, n, base, d->n_set);
++        kt_fill<<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set,
++            (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++        CUDA_CHECK(cudaGetLastError());
++        r2 = *rows; r2.data = d->out; d2.src[5] = &r2;
++        k2.data = d->tk(); v2.data = d->tv();
++        ggml_cuda_kepler_qsa_dec(ctx, &d2);
++        return true;
++    }
++    // everything else reads the whole layer
++    GGML_ASSERT(ggml_is_contiguously_allocated(K) || K->nb[1]*K->ne[1] == ggml_nbytes(K));
++    const size_t nk = GGML_PAD(ggml_nbytes(K), 256), nv = ggml_nbytes(V);
++    GGML_ASSERT(nk + nv <= d->bytes);
++    kt_forget(d, ctx.stream());
++    CUDA_CHECK(cudaMemcpyAsync(d->tab, K->data, ggml_nbytes(K), cudaMemcpyHostToDevice, ctx.stream()));
++    CUDA_CHECK(cudaMemcpyAsync(d->tab + nk, V->data, nv, cudaMemcpyHostToDevice, ctx.stream()));
++    k2.data = d->tab; v2.data = d->tab + nk;
++    ggml_cuda_flash_attn_ext(ctx, &d2);
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/kepler-kvtier.cuh b/ggml/src/ggml-cuda/kepler-kvtier.cuh
+new file mode 100644
+index 000000000..6b1881c3c
+--- /dev/null
++++ b/ggml/src/ggml-cuda/kepler-kvtier.cuh
+@@ -0,0 +1,9 @@
++#pragma once
++#include "common.cuh"
++
++// Attention cache in pinned host RAM with a table of the used cells in VRAM, see kepler-kvtier.cu
++bool ggml_cuda_kv_tier_alloc(int device, size_t size, void ** ptr); // false: not wanted (no hint) or no memory
++bool ggml_cuda_kv_tier_free(void * ptr);                            // false: not one of these buffers
++void ggml_cuda_kv_tier_written(const void * ptr);                   // the host or a copy wrote into the buffer: forget the table
++void ggml_cuda_kv_tier_set_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const ggml_tensor * idxs);
++bool ggml_cuda_kv_tier_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst); // false: K/V are not in such a buffer
+diff --git a/ggml/src/ggml-cuda/set-rows.cu b/ggml/src/ggml-cuda/set-rows.cu
+index e4fb51619..db55cadae 100644
+--- a/ggml/src/ggml-cuda/set-rows.cu
++++ b/ggml/src/ggml-cuda/set-rows.cu
+@@ -1,3 +1,4 @@
++#include "kepler-kvtier.cuh"
+ #include "set-rows.cuh"
+ #include "cpy-utils.cuh"
+ 
+@@ -399,6 +400,8 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16 || (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16));
+     GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
+ 
++    ggml_cuda_kv_tier_set_rows(ctx, dst, src1);
++
+     if (src0->type == GGML_TYPE_F32) {
+         if (src1->type == GGML_TYPE_I64) {
+             set_rows_cuda<float, int64_t>(ctx, src0, src1, dst);
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 35e6cb484..d8dd3b6dd 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -276,6 +276,11 @@ llama_kv_cache::llama_kv_cache(
+         }
+     }
+ 
++    // KG_KV_HOST=1: K/V of the target in host RAM, the cells in use in VRAM (kepler-kvtier.cu). not for the caches of an indexer or a draft head
++    static const bool kv_host = getenv("KG_KV_HOST") && atoi(getenv("KG_KV_HOST")) != 0;
++    const bool tier = kv_host && offload && !*name_tag && n_stream == 1 && layers.size() > 1 && type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0;
++    ggml_backend_set_kv_tier_hint(tier ? (int) layers.size() : 0);
++
+     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
+     for (auto & [buft, ctx] : ctx_map) {
+         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+@@ -283,6 +288,8 @@ llama_kv_cache::llama_kv_cache(
+         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+     }
+ 
++    ggml_backend_set_kv_tier_hint(0);
++
+     {
+         const size_t memory_size_k = size_k_bytes();
+         const size_t memory_size_v = size_v_bytes();

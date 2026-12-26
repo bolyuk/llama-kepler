@@ -1,0 +1,63 @@
+From 9ed9ead031a1fc8f8423e7f88db63101b60ce2ef Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Sat, 26 Dec 2026 02:46:53 +0000
+Subject: [PATCH] speculative: second draft of the MTP head with hysteresis,
+ lower limits
+
+A round with two drafts costs 6-7 ms more than one with a single draft
+since the kernels for three tokens got faster (it was 8.3 ms), so the
+second draft pays earlier: limits 0.70, and 0.60 while the last round
+already had two (before: 0.85 for both). Only with --spec-draft-n-max 2.
+---
+ common/speculative.cpp | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index d71a290b7..e3957571b 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2263,8 +2263,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+     // how many tokens to draft (n_max > 1): the next one only pays when all of them get accepted often enough,
+     // which holds for code and not for prose. estimate = p(top-1) of the draft so far * recent acceptance of
+-    // the first token, go on while it is above KG_MTP_ADAPT (0 = always draft n_max tokens)
+-    float              adapt = 0.85f;
++    // the first token, go on while it is above KG_MTP_ADAPT (0 = always draft n_max tokens), or above KG_MTP_ADAPT_DOWN when the last round
++    // had more than one token: another width costs time. limits from bench/draftsim.py, flat around the optimum
++    float              adapt      = 0.70f;
++    float              adapt_down = 0.60f;
++    std::vector<bool>  wide;      // [n_seq] the last draft of the head had more than one token
+     std::vector<float> acc_ema;   // [n_seq] acceptance of the first drafted token, mean over about 16 rounds
+     std::vector<float> draft_p;   // [n_seq] the estimate for the current draft
+     std::vector<bool>  acc_wait;  // [n_seq] a draft of the head waits for its verdict
+@@ -2430,6 +2433,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         {
+             const char * e = getenv("KG_MTP_ADAPT");
+             adapt = e ? (float) atof(e) : adapt;
++            adapt_down = e ? adapt : adapt_down; // one limit for both directions, as before
++            e = getenv("KG_MTP_ADAPT_DOWN");
++            adapt_down = e ? (float) atof(e) : adapt_down;
++            wide.assign(n_seq, false);
+             acc_ema.assign(n_seq, 0.8f);
+             acc_wait.assign(n_seq, false);
+             draft_p.assign(n_seq, 0.0f);
+@@ -2967,7 +2974,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 acc_wait[seq_id] = true;
+                 draft_p[seq_id] = (result.size() > 1 ? draft_p[seq_id] : acc_ema[seq_id]) * cur_p->data[0].p;
+                 static const float p_next = getenv("KG_MTP_P_NEXT") ? (float) atof(getenv("KG_MTP_P_NEXT")) : 0.0f;
+-                if (params.n_max <= (int) result.size() || draft_p[seq_id] < adapt || cur_p->data[0].p < p_next) {
++                if (params.n_max <= (int) result.size() || draft_p[seq_id] < (wide[seq_id] ? adapt_down : adapt) || cur_p->data[0].p < p_next) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -3036,6 +3043,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         if (acc_wait[seq_id]) {
+             acc_wait[seq_id] = false;
++            wide[seq_id]     = verify_h_rows[seq_id] > 2;
+             acc_ema[seq_id] += ((n_accepted > 0 ? 1.0f : 0.0f) - acc_ema[seq_id]) / 16.0f;
+         }
+ 
+-- 
+2.39.5
+

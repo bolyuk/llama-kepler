@@ -1,4 +1,4 @@
-# llama-kepler in one page (state 2026-12-26, patches 0001-0136; production runs 0109)
+# llama-kepler in one page (state 2026-12-26, patches 0001-0137; production runs 0109)
 
 Compact context for reviewers with a small context window. Full numbers: RESULTS.md, open items: PLAN.md.
 
@@ -27,7 +27,7 @@ Compact context for reviewers with a small context window. Full numbers: RESULTS
 | back to an 86k chat with `--cache-disk` | - | 3 s (184 s without) |
 | context | 32k | 102400 (12094 of 12206 MiB per card) |
 
-All at 0136. A round with one draft takes 22.7 ms (2-token verify + draft, 1.76 tokens on average). On the K40m: hyper-connection sites with the exchange 6.9 ms, experts 5.0,
+All at 0136 with the stock head. 0137 adds a second draft for the retrained head A1: code, JSON, maths +4-9 %, prose about the same. A round with one draft takes 22.7 ms (2-token verify + draft, 1.76 tokens on average). On the K40m: hyper-connection sites with the exchange 6.9 ms, experts 5.0,
 dense q8 5.4, delta net 1.9, sparse attention ~1.5, draft head 1.7, lm_head 0.8. Only alternating A/Bs compare.
 
 ## What made the difference (patch -> effect)
