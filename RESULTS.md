@@ -2907,6 +2907,20 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - The draft and the host are not the reason (0.1 ms, and the same draft time in all rows). A second draft costs 6.7 ms when the length does not change.
 - Each graph takes ~1 MiB, and at 100k only ~110 MiB are free: `bench/ab255.sh` measures how many are needed once the pool mask is gone.
 
+### Negative: a third draft token; the limits for the second one are flat (`bench/ab264.sh`, 2026-12-26)
+- 0141, head A1, `bench/draftlog.py` (ten kinds of text), limit up / down for a further draft token:
+
+| most drafts, limits | mean, t/s | code | prose | ms per round, code |
+|---|---|---|---|---|
+| **2, 0.70 / 0.60** (default), two runs | 84.7, 85.1 | 91.7, 91.8 | 74.6, 75.3 | 30.1 |
+| 2, 0.60 / 0.50 | 85.1 | 91.8 | 74.9 | 30.2 |
+| 2, 0.75 / 0.65 | 84.8 | 91.8 | 75.1 | 30.0 |
+| 3, 0.70 / 0.60 | 80.7 | 86.1 | 72.6 | 38.4 |
+| 3, 0.80 / 0.70 | 81.3 | 86.5 | 73.6 | 37.0 |
+
+- **The third token loses 4-5 % and is worse on every kind of text.** On code it brings 0.55 tokens per round (2.76 -> 3.31) for 8.3 ms more, but a round with two drafts makes a token in 10.9 ms, so 8.3 ms would have to bring 0.76.
+- The limits stay: the three pairs differ by less than two equal runs.
+
 ### Negative: Strassen-Winograd on the prompt SGEMMs (A35, `bench/ab249.sh`, 2026-12-26)
 - cuBLAS 11.8, one level, only the time of the parts (no result computed), whole product against seven of quarter size:
 

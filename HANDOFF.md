@@ -5,7 +5,7 @@ DONE.md / RESULTS.md (closed items, all numbers and negatives). Owner rule: work
 between items; push after each finished item; everything (negatives too) goes into RESULTS.md.
 
 ## Rig state
-- **On since 2026-12-26 for A34 and A15** (PLAN.md); power it off when the list is done (owner). After a boot stop llama-server before any test. It starts by itself at every boot.
+- **Powered off on 2026-12-26 at 17:05 (owner: let it rest).** Open there: `ab265.sh`, 400k (A15). After a boot stop llama-server before any test. It starts by itself at every boot.
 - Production: **0141 with the draft head A1 and up to two drafts since 2026-12-26** (owner's OK), checked after the switch, then stopped: the owner does not need the server now. Full test: `fulltest.sh`.
 - gpu-rig (address and login: not in this public repo). Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0, K40c (reports cc 3.7, like GK210) CPU 00:01.1, both **PCIe Gen3 x8** since 2026-12-23 (before: x16 and Gen2 x4). Driver 470.256.02, CUDA 11.8.

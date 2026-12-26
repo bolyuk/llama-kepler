@@ -12,12 +12,12 @@ all closed rows and the old queue: PLAN-OLD.md. Work through the list without as
 ## A. No owner decision needed, in this order
 | # | item | state |
 |---|---|---|
-| A34 | **two drafts per round: works since 0137** with the head A1, +5 % on average over ten kinds of text (RESULTS) | 0139 keeps enough graphs for both lengths (+2.1 %). Open: sweep the limits again. The router inside `kepler_hc_site_q8r<3>` is neutral (RESULTS) |
+| A34 | **two drafts per round: done**, 0137 + 0139-0141, in production: 85 t/s on the mean of ten kinds of text | limits swept again, flat; a third draft token loses 4-5 %; the router inside `kepler_hc_site_q8r<3>` is neutral (RESULTS) |
 | A15 | **context of 256k: done, 0142** (full test passed, 35 of 36 answers right at 240k, prompts 411 t/s, then 68 t/s). Then 400k (owner approved) | open: two drafts at 256k; 400k needs ~4.6 GB of pinned host RAM (calculated from 2.9 at 256k), a smaller indexer cache or more slices |
 | A33 | new upstream base for the whole series | once, before A15 step 2c: 36 conflicts in 21 files on 2026-12-25 |
 | A35 | one level of Strassen-Winograd on the largest cuBLAS SGEMMs of prompts | **closed**: the seven products alone take 6-43 % longer than the whole one (RESULTS) |
 | A21 | `kepler_gemv_q8r_t2_multi` keeps the loop form that nvcc 11.8 compiled wrongly in 0109 | robustness only, no gain; the current build is bit-identical |
-| A5 | expert dedup for 3 tokens | open again: 3-token rounds are common on code since 0137. First count how many experts 3 tokens share |
+| A5 | expert dedup for 3 tokens | next: count the different experts of 3 neighbouring tokens (`bench/ab265.sh`, ready, not run). For 2 tokens the kernel lost 3 % |
 
 Report for `research/2026-12-26-prompt.md` saved in `research/2026-12-26-report.md`; closed directions recorded in `research/closed-claims.md`.
 The report was checked against the repo and its sources on 2026-12-26: corrections in `research/closed-claims.md`, its own ranking is outdated.

@@ -1,0 +1,23 @@
+diff --git a/tools/imatrix/imatrix.cpp b/tools/imatrix/imatrix.cpp
+index 7abd83ead..937eb704c 100644
+--- a/tools/imatrix/imatrix.cpp
++++ b/tools/imatrix/imatrix.cpp
+@@ -643,6 +643,18 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void *
+         const int64_t n_tokens = src1->ne[2];
+         const bool has_act = !e.activations.empty();
+ 
++        { // DIAG: different experts among 1-4 neighbouring tokens, once per layer and batch
++            static long long U[5] = {}, W[5] = {}; static int calls = 0;
++            if (wname.find("ffn_gate_exps") != std::string::npos) {
++                for (int g = 2; g <= 4; ++g) for (int64_t r0 = 0; r0 + g <= n_tokens; ++r0) {
++                    std::vector<uint8_t> s(n_as, 0); int u = 0;
++                    for (int64_t r = r0; r < r0 + g; ++r) for (int64_t i = 0; i < n_ids; ++i) { uint8_t & x = s[*(const int32_t *) (m_ids.data() + r*ids->nb[1] + i*ids->nb[0])]; u += !x; x = 1; }
++                    U[g] += u; W[g]++;
++                }
++                if (++calls % 40 == 0) fprintf(stderr, "EXU different of %d: 2 tokens %.2f, 3 tokens %.2f, 4 tokens %.2f\n", (int) n_ids, 1.0*U[2]/W[2], 1.0*U[3]/W[3], 1.0*U[4]/W[4]);
++            }
++        }
++
+         // single pass over the routing ids
+         std::vector<uint8_t> touched(n_as, 0);
+         for (int64_t idx = 0; idx < n_ids; ++idx) {
