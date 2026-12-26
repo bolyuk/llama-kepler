@@ -2893,6 +2893,20 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **With A1 no kind of text loses more than noise, the mean of the groups is +5 %.** The stock head gains nothing from a second draft. The simulation had promised +2 % more: the rounds are 0.5-1 ms longer than calculated.
 - Dropping a weak second token before the verification (joint probability < 0.40): +0.5 % in the simulation, -0.7 % measured (within the noise): left out.
 
+### A change between one and two drafts costs 1-2 ms: too few captured graphs are kept (`bench/ab252.sh`, `bench/roundtime.py`, 2026-12-26)
+- Time of a round by the rounds before it, ms (median / mean; 40 prompts x 700, head A1, rule of 0137). `KG_GRAPH_MAX_INST` = captured graphs kept per card (0076):
+
+| round | limit 120 (default) | limit 400 |
+|---|---|---|
+| 1 draft after 1 draft | 22.9 / 23.2 | 22.8 / 23.0 |
+| 1 draft after 2 drafts, both right | 24.0 / 25.2 | 23.2 / 24.2 |
+| 2 drafts after 1 draft | 30.1 / 30.7 | 29.3 / 30.2 |
+| 2 drafts after 2 drafts | 29.7 / 29.9 | 29.5 / 29.7 |
+
+- With both lengths in use, 120 are not enough: graphs of one length are dropped and captured again. With 400 the ten kinds of text gain 1.7 % on average (from -0.7 to +4.7 %; between two runs up to ~1 % is noise).
+- The draft and the host are not the reason (0.1 ms, and the same draft time in all rows). A second draft costs 6.7 ms when the length does not change.
+- Each graph takes ~1 MiB, and at 100k only ~110 MiB are free: `bench/ab255.sh` measures how many are needed once the pool mask is gone.
+
 ### 256k, step 1: the table of cells simulated on real lists (`bench/qdump.diff`, `bench/slotsim.cpp`, `bench/ab244.sh`, 2026-12-26)
 - All selected cells of a 96k code prompt + 1500 tokens and of 12 questions on 86k of documents, replayed. Missing cells per layer and call in decode (of ~3570 / 2820 selected), at more than 80k tokens:
 
