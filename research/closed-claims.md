@@ -1,6 +1,14 @@
 # Claims of older reports and reviews, all checked or closed (moved out of TOTEST.md on 2026-12-26)
 Numbers: RESULTS.md. "PLAN" here means PLAN-OLD.md.
 
+## Closed by 2026-12-26 deep research (post-0136, `research/2026-12-26-report.md`) — do not reopen
+| idea | why closed |
+|---|---|
+| Linux software OC > 875 MHz on Tesla K40 (driver 470, no VBIOS flash) | `nvidia-smi -ac`/`-lgc` are bounded by VBIOS table (875 MHz max); `nvmlDeviceSetGpcClkVfOffset` is unsupported on 470/Kepler; Coolbits requires an X11 display output and does not work on headless 3D controllers (`10DE:1024`). Only Windows Afterburner/NvAPI offset exists. |
+| Algebraic HC reformulation reducing `hc_down`/`hc_up` matrix passes | Qwen4 HC has group RMSNorm, SiLU/sigmoid, and an attention/GDN/MoE sublayer between `hc_pre` and `hc_post`, preventing linear collapse (unlike DeepSeek 4x4 Sinkhorn mHC). Memory-traffic fusion is already done in 0105/0109/0115. |
+| 2D / 1.5D tensor parallel or exact AllReduce overlap at `P = 2`, batch 1-2 | 2D/1.5D TP requires >= 4 GPUs and degenerates to 1D at `P = 2`; `AllGather` cannot replace `AllReduce` on row-parallel outputs before RMSNorm; FlashOverlap/NanoFlow/AsyncTP need independent request nanobatches or large GEMMs. 2-token SP inside `hc_site` saves ~2.7 us AR + ~8-12 us compute but adds +7.4 us AllGather + ~2 us barrier (`0..-0.15 ms/round` ceiling, high regression risk like `hcsplit.cu`). |
+| Out-of-place 1-level Strassen SGEMM on `6144/2048 x 1024 x 2048` | 15 quarter-matrix FP32 additions move ~294 MiB (~1.1-1.5 ms at 200 GB/s), exceeding the 0.95 ms ideal 1/8 FLOP saving on `6144x1024x2048` (plus lower cuBLAS efficiency at `N = 512`). Only A35 30-min bench left to confirm or close. |
+
 ## Closed by 2026-12-24 deep research (post-0109) — do not reopen
 | idea | why closed |
 |---|---|

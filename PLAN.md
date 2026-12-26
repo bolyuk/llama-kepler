@@ -11,14 +11,16 @@ all closed rows and the old queue: PLAN-OLD.md. Work through the list without as
 ## A. No owner decision needed, in this order
 | # | item | state |
 |---|---|---|
-| A34 | **two drafts per round again.** The retrained heads v3 and A1 were rejected at 24.2 against 32.5 ms per round (0105); now it is 22.7 against ~29.1, so both drafts have to be accepted in ~50 % of the rounds instead of ~67 %. The stock head stays out: ~35 % (0112) | measure v3 and A1 on 0136, always 2 and with the limits `KG_MTP_P_NEXT` 0.75 / 0.85. Calculated from the A1 numbers of 0105: code ~+10 %, prose ~-4..-5 % with always 2; the limit has to keep prose at a tie. No quality risk |
-| A15 | **context of 256k**, then 400k (owner approved) | TOTEST "Context of 256k". Next: simulate the slot table on logged cell lists, then 2b |
+| A34 | **two drafts per round again.** The retrained heads v3 and A1 were rejected at 24.2 against 32.5 ms per round (0105); now it is 22.7 against ~29.1, so both drafts have to be accepted in ~50 % of the rounds instead of ~67 %. The stock head stays out: ~35 % (0112) | measure v3 and A1 on 0136, always 2, `KG_MTP_P_NEXT` 0.75/0.85, and simulate an inertial EMA + hysteresis mode switch (hold >= 16 rounds) in `bench/mtpsim.py`. If 2 drafts pay, fuse router into `kepler_hc_site_q8r<3>` (est. -0.20 ms/3-tok round). No quality risk |
+| A15 | **context of 256k**, then 400k (owner approved) | TOTEST "Context of 256k". Next: simulate direct-mapped (`58k` cells) vs 4-way set-associative pool-4 (`14.5k` pools) + pinned sinks on logged `ab241` cell lists, then 2b |
 | A33 | new upstream base for the whole series | once, before A15 step 2c: 36 conflicts in 21 files on 2026-12-25 |
-| A35 | one level of Strassen-Winograd on the largest cuBLAS SGEMMs of prompts | est. -60 of 2165 ms per 1024 tokens (~3 %); needs temporary VRAM and a check of the float error; bench first |
+| A36 | bench ready-made KeplerAs SASS SGEMM (`kepleras`) on prompt shapes (`6144/4096/2048 x 1024 x 2048`) | est. -60..-95 of 2165 ms/1024 (+3-4.5 % prompts) and check K40c 19 % dip at 2048x2048; 1-2 h bench, stop < +8 % on K40m |
+| A37 | fuse `gate + up + SwiGLU` in `kepler_mmid_gemm` (prompts) | est. -30..-60 ms/1024 (+1.5-3 % prompts), 64 gate + 64 up rows on one shared `Bs` tile in 24 KB smem; prototype in `bench/mm6/` |
+| A35 | one level of Strassen-Winograd on the largest cuBLAS SGEMMs of prompts | revised est.: plain out-of-place likely loses (~294 MiB additions > 0.95 ms FLOP saving; ~15-25 ms ceiling even fused with q8 unpack); quick 30-min bench to confirm or close |
 | A21 | `kepler_gemv_q8r_t2_multi` keeps the loop form that nvcc 11.8 compiled wrongly in 0109 | robustness only, no gain; the current build is bit-identical |
 | A5 | expert dedup for 3 tokens | only if A34 makes 3-token rounds common |
 
-New ideas come in with the report for `research/2026-12-26-prompt.md`.
+Report for `research/2026-12-26-prompt.md` saved in `research/2026-12-26-report.md`; closed directions recorded in `research/closed-claims.md`.
 
 ## B. Owner's word needed
 | item | state |
@@ -32,7 +34,7 @@ New ideas come in with the report for `research/2026-12-26-prompt.md`.
 **Changes the quality:**
 | item | state |
 |---|---|
-| A9 V cache in q5_0 (or q4_0 + FWHT), K stays q8_0 | KLD + dNLL + 98k needle; est. 160-180 MiB per card, -0.1..-0.2 ms at 95k |
+| A9 V cache in q5_0 or q4_0, K stays q8_0 | KLD + dNLL + 36 tasks (`bench/tasks.py`, 32k/98k) + unpack bench; exact est.: `q5_0` ~104 MiB/card (+21 % 256k slots), `q4_0` ~139 MiB/card (+31 % slots, cheaper unpack), -0.05..-0.15 ms/round, -30..-40 ms/1024 at 256k |
 | A12 gate/up iq4_xs from BF16 in a sign + 3-bit codebook, or FWHT-256 + Q4_1 | quality of one converted group first, no kernel; est. -0.35..-0.6 ms per round |
 | A17 LaRoSA / TEAL: skip small activations of the experts | KLD first; probably fails like skipping weak experts did |
 | A13 one cell list for both verify tokens | low: high risk, est. -0.5 ms at 95k |
@@ -57,7 +59,8 @@ Newer than the text below: raise the **core only**, keep GDDR5 at 3004 MHz (no V
         HP OEM BIOS. Open `k40c_orig.rom` in KBT v1.27 and verify all tables + checksum parse cleanly before modifying
         K40c (abort K40c VBIOS edit on any parsing anomaly!). Put GPUs into P08 (`nvidia-smi -ac 324,324`) before flashing.
       - **UV/OC without voltage bump (700 W PSU safe):** keep P00 voltage in stock BC04 corridor (`925-950 mV`), raise
-        GPC + SYS + XBAR + L2C clocks synchronously (`875 -> 1000-1050 MHz`, up to `1100 MHz` if silicon permits) and
-        GDDR5 `3150-3250 MHz` (`+5-8 %`, strictly `<= +10 %`).
+        GPC + SYS + XBAR + L2C clocks synchronously (`875 -> 950 -> 1000-1025 MHz`, up to `1050 MHz` if silicon permits)
+        while keeping **GDDR5 fixed at `3004 MHz`** (`XBAR`/`L2C` track core ~0.90x). If `k40c_orig.rom` shows any KBT
+        v1.27 parsing anomaly, **flash K40m only** (`est. ~82-84 t/s`, zero risk to rare K40c).
       - **Power & thermal limits:** 700 W PSU (`pp512` draws `210-222 W/card` stock -> cap VBIOS PL `<= 245-250 W`,
         runtime `nvidia-smi -pl 240`), keep **`T < 70 C`**, verify zero `SW Power Cap / HW Slowdown` and byte-identical MD5.

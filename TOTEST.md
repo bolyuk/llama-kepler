@@ -6,7 +6,8 @@ Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path 
 ## Two drafts per round (A34)
 - Price today: 22.0 ms for 2 tokens, 26.4 for 3 (target alone); ~22.7 against ~29.1 ms per round. With `p1` = first draft accepted and `p12` = both accepted: (1 + p1 + p12) / 29.1 has to beat (1 + p1) / 22.7, so `p12` > ~0.50 at `p1` = 0.76.
 - Heads on the rig: stock, v3 (`mtp-Qwen4-35B-A3B-chaintuned-v3`), A1 of the pilot. Same prompts for all: code, code with thinking, English, Russian, JSON.
-- Runs: 1 draft with the stock head (reference); always 2; 2 with `KG_MTP_P_NEXT` 0.75 and 0.85. Greedy texts must equal the reference up to argmax ties.
+- Runs: 1 draft with the stock head (reference); always 2; 2 with `KG_MTP_P_NEXT` 0.75 and 0.85. Log per-round `(p1, H(q1), accepted_1, accepted_2)` and also simulate in `bench/mtpsim.py` an **inertial EMA + hysteresis mode switch** (e.g. drop 2 -> 1 at `EMA(p12) < 0.46`, return 1 -> 2 at `EMA(p1) > 0.88`, hold >= 16 rounds) to avoid per-step width flapping and graph evictions under `KG_GRAPH_MAX_INST=120`. Greedy texts must equal the reference up to argmax ties.
+- If 2-draft rounds pay: also fuse the MoE router into `kepler_hc_site_q8r<3>` (`0115` fused only 2-token rounds; `est. -0.20 ms` per 3-token round).
 - **Stop** if no setting wins on code without losing more than 1 % on prose. Put the stock head back afterwards (`bench/mtp-tail.py restore`).
 
 ## Context of 256k, then 400k (A15; q8_0 K/V in VRAM + pinned RAM, owner approved)
@@ -31,22 +32,32 @@ Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path 
 - **Steps, each with a stop criterion:**
   - 2.0. Task benchmark (R5) at 32k and 98k: **done**, 35 of 36 right. Upstream `--kv-offload-dir` (U1) may give the same answer for 256k / 400k without own kernels.
   - 2a. Age of the selected cells: **done** (RESULTS, 2026-12-26). Newest cells + a cache of recently used old ones (64 rounds, ~40 MiB per card): ~0.2-0.4 ms per round at 256k (calculated). Prompts need a buffer of ~100 MiB per card at 256k, which is not in the VRAM budget above yet.
-  - **Design after 2a (not built):** per layer one table of W slots in VRAM, slot = cell mod W, with the cell number as tag. New cells are written to RAM and to their slot; a decode query that finds another tag reads the cell from pinned RAM and
-    puts it into the slot. So the newest cells and the repeated old ones share one structure, without a separate LRU. Open: conflicts between a new and an old cell on the same slot; simulate W on the logged lists first.
-    Prompt batches: copy the missing cells of one layer into a buffer, run the kernel of today on it.
+  - **Design after 2a (not built):** compare two VRAM cache organizations in a simulator on the logged `ab241` cell lists (wrapped to 256k) before writing CUDA code:
+    1. Direct-mapped table of `W` (~58k) cell slots per layer (`slot = cell mod W`, cell index as tag). Risk: conflict thrashing when the active tail aliases onto initial sink tokens (`0..64`) or a hot passage.
+    2. **4-way set-associative pool-4 cache + pinned sinks** (`research/2026-12-26-report.md` §6.2): since QSA always selects 4-cell pools (`kpool = 4`), indexing ~14.5k pool slots shrinks the tag table 4x; 4 lanes of a warp check 4 ways in one step, and pinning the first 16-32 pools eliminates sink conflicts (`est. -0.5..-1.5 ms/round` saved vs direct-mapped thrashing at 256k, bit-identical output).
+    New cells are written to RAM and cached on write-through; prompt batches copy missing cells of one layer into the 136 MiB staging buffer and run today's kernel.
   - **VRAM at 256k, MiB per card (calculated from the 12094 peak at 100k):** fixed part 11288, indexer 166, draft K/V 154, scores and mask for 256 queries at a time 96, buffer for one layer 136. Up to the limit of 12150 that leaves **~310 for the slots = ~58k cells** in each of the 10 layers. It fits, with no reserve.
   - 2b. K/V in RAM at today's `-c 102400`: output byte-identical, **stop if a round grows by more than 5 ms at 98k**.
   - 2c. **256k** (`-c 261888`): slice scores and mask, RAM limits from the table. Gates: needles at several depths, questions that need several passages (quality past 98k is untested), images, rollbacks past the hot tail, repeated prompts, RAM and VRAM peaks.
   - 2d. **400k** (`-c 409600`) only after 2c: lift the top-k limit, then the same gates.
 
 ## Prompts: Strassen-Winograd (A35)
-- Shapes: 6144 x 1024 x 2048 (3.3-4.0 TFLOPS), 2048 x 1024 x 2048 (2.7-3.4), 4096 x 1024 x 2048 (3.3-3.9). One level saves 1/8 of the products and adds 15 additions of quarter matrices.
-- First: a bench with random data, time and error against plain SGEMM. **Stop below 5 % on the largest shape.** Then VRAM: the temporaries must fit into the scratch that is there.
+- Shapes: 6144 x 1024 x 2048 (3.3-4.0 TFLOPS), 2048 x 1024 x 2048 (2.7-3.4), 4096 x 1024 x 2048 (3.3-3.9). One level saves 1/8 of the products (`0.95 ms` ideal on 6144x1024x2048) and adds 15 additions of quarter matrices (`~294 MiB` FP32 traffic -> `~1.1-1.5 ms` at 200 GB/s, `est.`, so plain out-of-place Strassen likely loses; even fusing A-additions into `q8->F32` unpack leaves `~15-25 ms/1024` ceiling).
+- First: 30-min bench with random data, time and error against plain SGEMM. **Stop below 5 % on the largest shape.** Then VRAM: the temporaries must fit into the scratch that is there.
+
+## Prompts: ready-made KeplerAs SASS SGEMM (A36)
+- `cuBLAS 11.8` reaches 55-79 % of the 5.04 TFLOPS peak (875 MHz) on `6144/4096/2048 x 1024 x 2048`, with an extra 19 % dip on the K40c at `2048 x 2048`. The PPoPP'17 KeplerAs SASS SGEMM (88 % of peak on K20m) is already on the rig (`kepleras`).
+- First: 1-2 h microbench of the ready-made cubin via `cuModuleLoad` against `cublasSgemm op N` (0099) on both cards (`est. -60..-95 ms/1024` if it hits 82-87 % peak). **Stop below +8 % on the K40m.** Bit-identical within FP32 `1e-6`.
+
+## Prompts: fused `gate + up + SwiGLU` in `kepler_mmid_gemm` (A37)
+- `gate` and `up` currently run as two `MUL_MAT_ID` launches, gathering the same `x` vectors twice (`~2.68 GB` random reads) and writing/reading `~1.34 GB` of intermediate buffers before SwiGLU (`est. -30..-60 ms/1024`, +1.5-3 % prompts).
+- Prototype in `bench/mm6/`: half the warps compute 64 `gate` rows and half compute 64 `up` rows on one shared `Bs` (`x`) tile inside the same 24 KB smem (`2 blocks/SM` on K40m). **Stop** if occupancy drops or gain < 20 ms/1024.
+- Optional follow-up (lower priority): reuse unpacked weights across 2-4 tiles for the ~30 hot experts (`est. -15..-30 ms/1024`; unpack is ~6-10 % of `mmid`, watch tail wave imbalance).
 
 ## Change the quality (owner's word first)
 | idea | first check | risk, expected gain |
 |---|---|---|
-| **Mixed KV `K=q8_0, V=q5_0` (or `V=q4_0+FWHT`)** (report #4; basalt Qwen4 `k8v5` ΔKLD `+0.00024` vs int8) | paired KLD + ΔNLL + 98k needle for `-ctk q8_0 -ctv q5_0` (needs owner word on quality) | low (`V` is ~26x less sensitive than `K` on Qwen4); frees ~160-180 MiB/card (**~121-125k context in VRAM**) + **-0.10..-0.20 ms/round** at 95k |
+| **Mixed KV `K=q8_0, V=q5_0` or `V=q4_0`** (A9; basalt Qwen4 `k8v5` ΔKLD `+0.00024` vs int8, unverified on our build) | paired KLD + ΔNLL + 36 multi-passage tasks (`bench/tasks.py`, 32k/98k) for `-ctk q8_0 -ctv q5_0` and `-ctv q4_0`, plus V unpack bench in `bench/qd1/` (needs owner word on quality) | low (`V` is less sensitive than `K`); exact math from `544 B/cell` (`272 K + 272 V`, `591 MiB` at 100k): `V=q5_0` (`448 B`) frees **`~104 MiB/card`** (+21.4 % 256k cache slots `58k -> ~70k`, `-0.5/-0.8 GiB` pinned RAM); `V=q4_0` (`416 B`) frees **`~139 MiB/card`** (+30.8 % slots `~76k`, `-0.7/-1.1 GiB` RAM) and unpacks cheaper than `q5_0` on Kepler; `-0.05..-0.15 ms/round`, `-30..-40 ms/1024` prompt at 256k (`est.`) |
 | **Symmetric 16-level `sign + 3-bit LUT` codebook for 24 `iq4_xs` gate/up layers** (report #7; 1 `PRMT` lookup + sign bit, no `select`, no `x` rotation) or **FWHT-256 + Q4_1** | Colab: requantize one group (`gate/up 16-23`) from BF16 into `{+-m0..+-m7}` and `FWHT-256 + Q4_1`, measure paired median/99%-trimmed KLD + ΔNLL (frozen + free routing) before any CUDA kernel | quality risk (check ΔNLL per 2026-12-24 §6.3); **-0.35..-0.60 ms/round** at **0 MB** extra VRAM |
 | **one cell list for both verify tokens** (Q9-1, report #10 — **deprioritized**) | KLD + ΔNLL on 98k-depth text + multi-turn needle; close immediately if above noise floor | **high quality risk**: token 1 loses 25-39 % of top-2050 cells (up to 50 % worst layer) and *SparseRepairer* shows inherited KV corruption; ceiling only -0.50..-0.63 ms at 95k (~0.1 ms short) |
 | GDN state in FP16 with stochastic rounding | long-text KLD | quality drift; ~-0.25 ms per token (estimate) |
@@ -69,7 +80,7 @@ Upstream since our base (1c67757a4 -> 54fa06524, 2026-12-25): 397 commits in 11 
 | U4 | 6d44fea7e, e24105dc9, 1d113fe07 | DFlash2, see R7 | acceptance first |
 
 ## Hardware settings (owner only, very last)
-- **Core clock by VBIOS:** 875 -> 950 -> 1000 -> 1025-1050 MHz within the stock 925-950 mV, power limit <= 240-245 W, GDDR5 stays at 3004 MHz. est. +10-18 %: 77.3 -> ~85-91 t/s. Exchanges and reads over PCIe do not scale with it. Checklist in PLAN.md.
+- **Core clock by VBIOS:** 875 -> 950 -> 1000 -> 1025-1050 MHz within the stock 925-950 mV, power limit <= 240-245 W, GDDR5 stays at 3004 MHz (`XBAR`/`L2C` scale ~0.90x with core clock; no Linux driver 470 software OC >875 MHz exists). Both cards: `est. -2.5..-3.0 ms/round` (`~87-89 t/s`, +13-15 %) and `-260..-310 ms/1024` prompts. **Safe fallback if `k40c_orig.rom` (rare cc 3.7 / GK210) does not parse cleanly in KBT v1.27:** leave K40c untouched and flash **K40m only** (`est. -1.2..-1.7 ms/round` -> `~82-84 t/s` and `-150..-200 ms/1024` prompts, since K40m sets the pace on both phases). Exchanges and reads over PCIe do not scale with core clock. Checklist in PLAN.md.
 - **PCIe, read on 2026-12-24:** both cards MaxReadReq 512, relaxed ordering and ExtTag already on, ASPM off, MaxPayload 256 (K40m) and 128 (K40c, limit of its root port). Left: MaxReadReq 4096 and StreamMemOps, est. at most -0.05..-0.15 ms per round.
 
 ## Facts to keep
