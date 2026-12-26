@@ -2972,6 +2972,13 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - No error, 12096 of 12206 MiB at most, 71 C after the answers. Host: 2.6 GB used by processes, ~10 GB available.
 - `-ub 512` because of the VRAM; at 100k `-ub 1024` is ~20 % faster on prompts. Still open: images, rollbacks and repeated prompts at this size.
 
+### 256k with `-ub 1024`: prompts 27 % faster, then a crash (`bench/ab254.sh`, 2026-12-26)
+- New: the new cells are quantized in VRAM and written to the RAM 16 bytes per thread; the scores in slices (0138) make room for `-ub 1024`; the K/V of the next attention layer are copied while the layers in between run.
+- `-c 102400`, K/V in host RAM: prompts **455 -> 467 t/s at 24k, 439 -> 453 at 96k** (469 / 461 with K/V in VRAM). All 14 texts identical. The copy ahead gave nothing here (467 / 453 without it, too).
+- `-c 261888`: a prompt of 179092 tokens at **439 t/s** instead of 345 with `-ub 512`; 474 t/s up to 50k, ~406 between 147k and 172k. At most 12000 MiB.
+- **Crash at the second question:** "capturing stream has unjoined work". A prompt batch without outputs skips the last attention, so its copy ahead was still open when a decode graph was captured. Now such a copy is waited for before a capture or a replay; checked in `bench/ab257.sh`.
+- Short chats lost 5 % in this test because the dense kernel (below 4096 cells) copies the whole layer in every round. With K/V in host RAM the cell lists are now used at any depth, as in `ab247`.
+
 ### Closed: gate + up + SwiGLU in one prompt kernel (A37, 2026-12-26)
 - The SwiGLU launch takes 7.6 ms per 1024 tokens (profile of 0136), its buffers ~7 ms (calculated): 15 ms of 2165 at best, below the limit of 20.
 

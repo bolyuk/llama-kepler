@@ -83,7 +83,7 @@ index b11a90287..6b01e578b 100644
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 28a2bd87e..c5a855b2b 100644
+index 28a2bd87e..2a16cc48f 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -2,6 +2,7 @@
@@ -182,12 +182,22 @@ index 28a2bd87e..c5a855b2b 100644
  }
  
  static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+@@ -3084,6 +3099,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     if (use_cuda_graph && cuda_graph_update_required) {
+         ggml_cuda_graph_limit_instances(cuda_ctx, graph_key);
+     }
++    if (use_cuda_graph) {
++        ggml_cuda_kv_tier_join(*cuda_ctx);
++    }
+ #endif // USE_CUDA_GRAPH
+ 
+     if (use_cuda_graph) {
 diff --git a/ggml/src/ggml-cuda/kepler-kvtier.cu b/ggml/src/ggml-cuda/kepler-kvtier.cu
 new file mode 100644
-index 000000000..b18459984
+index 000000000..54701089d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/kepler-kvtier.cu
-@@ -0,0 +1,326 @@
+@@ -0,0 +1,335 @@
 +#include "kepler-kvtier.cuh"
 +#include "kepler-qsa.cuh"
 +#include "fattn.cuh"
@@ -328,6 +338,17 @@ index 000000000..b18459984
 +        CUDA_CHECK(cudaStreamSynchronize(d->ahead)); d->next = -1;
 +        kt_forget(d, cudaStreamPerThread);
 +        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++    }
++}
++
++// The copy ahead of a prompt batch that stopped before its last attention layer (no outputs) may still write over the table. A captured
++// graph has no place to wait for it, so it is called before a capture or a replay
++void ggml_cuda_kv_tier_join(ggml_backend_cuda_context & ctx) {
++    for (kt_dev * d : kt_devs) {
++        if (d->device == ctx.device && d->next >= 0) {
++            CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), d->ev_copy, 0));
++            d->next = -1;
++        }
 +    }
 +}
 +
@@ -474,11 +495,7 @@ index 000000000..b18459984
 +    const int cc = ggml_cuda_info().devices[ctx.device].cc, il = kt_layer(d, K->data, V->data);
 +    if (rows && !dst->src[3] && dst->src[0]->ne[3] <= KT_QUERIES && K->ne[2] == 1 && K->nb[1] == KT_ROW && V->nb[1] == KT_ROW &&
 +        ggml_nelements(rows) <= KT_STAGE && ggml_is_contiguous(rows) && ggml_cuda_kepler_qsa_dec_supported(dst, cc)) {
-+        if (d->next >= 0) { // a prompt batch stopped before its last attention layer
-+            CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), d->ev_copy, 0));
-+            kt_forget(d, ctx.stream());
-+            d->next = -1;
-+        }
++        ggml_cuda_kv_tier_join(ctx);
 +        const int stride = (int) rows->ne[0], n = (int) ggml_nelements(rows), base = il*d->n_set*KT_WAYS;
 +        kt_lookup<<<(n + 255)/256, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, stride, n, base, d->n_set);
 +        kt_fill<<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set,
@@ -504,7 +521,9 @@ index 000000000..b18459984
 +    ggml_cuda_flash_attn_ext(ctx, &d2);
 +    // not past the last layer: the next batch may be a decode batch, which uses the table
 +    static const bool ahead = !getenv("KG_KV_AHEAD") || atoi(getenv("KG_KV_AHEAD")) != 0;
-+    if (ahead && dst->src[0]->ne[3] > KT_QUERIES && il + 1 < (int) d->layers.size()) {
++    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
++    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
++    if (ahead && capture == cudaStreamCaptureStatusNone && dst->src[0]->ne[3] > KT_QUERIES && il + 1 < (int) d->layers.size()) {
 +        d->next = il + 1;
 +        CUDA_CHECK(cudaEventRecord(d->ev_attn, ctx.stream()));
 +        CUDA_CHECK(cudaStreamWaitEvent(d->ahead, d->ev_attn, 0));
@@ -516,10 +535,10 @@ index 000000000..b18459984
 +}
 diff --git a/ggml/src/ggml-cuda/kepler-kvtier.cuh b/ggml/src/ggml-cuda/kepler-kvtier.cuh
 new file mode 100644
-index 000000000..7b9729a84
+index 000000000..18691cf00
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/kepler-kvtier.cuh
-@@ -0,0 +1,9 @@
+@@ -0,0 +1,10 @@
 +#pragma once
 +#include "common.cuh"
 +
@@ -528,6 +547,7 @@ index 000000000..7b9729a84
 +bool ggml_cuda_kv_tier_free(void * ptr);                            // false: not one of these buffers
 +void ggml_cuda_kv_tier_written(const void * ptr);                   // the host or a copy wrote into the buffer: forget the table
 +bool ggml_cuda_kv_tier_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst); // false: not one of these buffers
++void ggml_cuda_kv_tier_join(ggml_backend_cuda_context & ctx);       // before a captured graph starts
 +bool ggml_cuda_kv_tier_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst); // false: K/V are not in such a buffer
 diff --git a/ggml/src/ggml-cuda/kepler-qsa.cu b/ggml/src/ggml-cuda/kepler-qsa.cu
 index ac4f84adc..5e71eb22a 100644
@@ -849,7 +869,7 @@ index 874fa3b97..b2f40d097 100644
      uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
      kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index f6c592eeb..86392c4a0 100644
+index f6c592eeb..5e93ad0b7 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -924,6 +924,7 @@ public:
@@ -871,7 +891,7 @@ index f6c592eeb..86392c4a0 100644
  
      // Kepler: one compact cell list per token and no mask at all (the mask over the cache is 1 MiB per 1k cells with 512 tokens).
      // KG_QSA_LISTS=0: the mask. With only a few times more cells than the selection the dense kernel over the mask is faster. The limits
-@@ -974,6 +979,16 @@ public:
+@@ -974,8 +979,20 @@ public:
          static const bool on = !getenv("KG_QSA_LISTS") || atoi(getenv("KG_QSA_LISTS")) != 0;
          return on;
      }
@@ -886,9 +906,14 @@ index f6c592eeb..86392c4a0 100644
 +        return !table && lists && counts_enabled() && mctx->kpool_in_place();
 +    }
      static float limit(uint32_t n_tokens) {
-         static const float dec = getenv("KG_QSA_LISTS_DEC") ? atof(getenv("KG_QSA_LISTS_DEC")) : 1.9f;
+-        static const float dec = getenv("KG_QSA_LISTS_DEC") ? atof(getenv("KG_QSA_LISTS_DEC")) : 1.9f;
++        // K/V in host RAM: only the lists use the table of cells, the dense kernel copies the whole layer
++        static const bool  host = getenv("KG_KV_HOST") && atoi(getenv("KG_KV_HOST")) != 0;
++        static const float dec = getenv("KG_QSA_LISTS_DEC") ? atof(getenv("KG_QSA_LISTS_DEC")) : host ? 0.0f : 1.9f;
          static const float mid = getenv("KG_QSA_LISTS_MID") ? atof(getenv("KG_QSA_LISTS_MID")) : 4.0f;
-@@ -997,8 +1012,16 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+         static const float pp  = getenv("KG_QSA_LISTS_PP")  ? atof(getenv("KG_QSA_LISTS_PP"))  : 1.9f;
+         return n_tokens <= 4 ? dec : n_tokens < 256 ? mid : pp;
+@@ -997,8 +1014,16 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
  
      inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
      inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
@@ -907,7 +932,7 @@ index f6c592eeb..86392c4a0 100644
      inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
      ggml_set_input(inp->pool_cells);
      ggml_set_input(inp->pool_idxs);
-@@ -1015,12 +1038,21 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+@@ -1015,12 +1040,21 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
          ggml_build_forward_expand(gf, inp->tail_idxs);
      }
  
@@ -933,7 +958,7 @@ index f6c592eeb..86392c4a0 100644
  
      inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
      ggml_set_input(inp->new_pool_idxs);
-@@ -1084,7 +1116,8 @@ static ggml_tensor * qsa_top_k_rows(
+@@ -1084,7 +1118,8 @@ static ggml_tensor * qsa_top_k_rows(
      GGML_ASSERT(blocks->type == GGML_TYPE_I32 && extra->type == GGML_TYPE_I32);
      GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
      GGML_ASSERT(extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]);
@@ -943,7 +968,7 @@ index f6c592eeb..86392c4a0 100644
      GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
      // a group marks its rows in the bits of one 32-bit word per pick
      // n_group 0: compact lists that end with their length, for ggml_flash_attn_ext_rows without a mask
-@@ -1226,10 +1259,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1226,10 +1261,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
      // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
      // which is the lightning indexer with every head weight set to that scale
      ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
@@ -977,7 +1002,7 @@ index f6c592eeb..86392c4a0 100644
      ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
      cb(top_k, "indexer_top_k", il);
  
-@@ -1238,15 +1293,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1238,15 +1295,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
  
      // keep the cells of the live picked pools and the tail, -inf elsewhere
      // all retained cells are in the token's sequence, so the kq_mask is not needed
