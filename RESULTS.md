@@ -2907,6 +2907,20 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - The draft and the host are not the reason (0.1 ms, and the same draft time in all rows). A second draft costs 6.7 ms when the length does not change.
 - Each graph takes ~1 MiB, and at 100k only ~110 MiB are free: `bench/ab255.sh` measures how many are needed once the pool mask is gone.
 
+### Negative: Strassen-Winograd on the prompt SGEMMs (A35, `bench/ab249.sh`, 2026-12-26)
+- cuBLAS 11.8, one level, only the time of the parts (no result computed), whole product against seven of quarter size:
+
+| rows x tokens x K | K40m whole / 7 parts, ms | K40c whole / 7 parts, ms |
+|---|---|---|
+| 6144 x 1024 x 2048 | 7.44 / 7.89 (+6 %) | 6.81 / 7.54 (+11 %) |
+| 4096 x 1024 x 2048 | 5.18 / 6.63 (+28 %) | 4.72 / 6.15 (+30 %) |
+| 2048 x 1024 x 2048 | 2.62 / 3.76 (+43 %) | 2.65 / 3.15 (+19 %) |
+
+- The smaller products run at a lower rate than the 12.5 % that Strassen saves, before a single addition (another 0.5-1.3 ms). Closed.
+
+### Deployed: 0141 with the head A1 and up to two drafts (2026-12-26)
+- The service after the switch: 77.4 t/s on the six standard prompts, 3 of 3 equal texts on three prompts, 13 repeated prompts answered (0109 could abort there), images answered, no error, no restart, 11998 MiB per card. All libraries come from the frozen copy.
+
 ### 0142: contexts of 256k, full test passed (`KG_KV_HOST=1`, `BIG=1 bench/fulltest.sh`, `bench/ab263.sh`, 2026-12-26): PASS
 - K/V of the attention layers in host RAM, a table of the used cells in VRAM. Against the version of `ab257`: no copy ahead, points of two outside reviews (order of writes and resets, layer known from the address, minimum size of the table).
 

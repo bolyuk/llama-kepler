@@ -6,7 +6,7 @@ all closed rows and the old queue: PLAN-OLD.md. Work through the list without as
 ## Status (2026-12-26, patches up to 0142)
 - 77.3 t/s, 22.7 ms per round; prompts 473 t/s, a full 98k prompt 453 t/s, then 69-73 t/s; edits and copies 106-115 t/s; back to an 86k chat in 3 s.
 - 0137 with the head A1 and up to two drafts: code, JSON, maths +4-9 %, prose -0.4..+2 %, but -2 % on the six standard prompts (RESULTS).
-- 0136 (stock head, one draft) and 0137 (A1, two) passed the full test (`bench/fulltest.sh`). Production still runs 0109, which can abort on a repeated prompt; the deployment waits for the owner's word.
+- Production runs 0141 with the head A1 and up to two drafts since 2026-12-26 (`bench/fulltest.sh` passed); 0142 (256k) passed as well, as an option.
 - Where a round goes (profile of 0136, RESULTS): hyper-connection sites with the exchange 6.9 ms, experts 5.0, dense q8 5.4, delta net 1.9, draft head 1.7.
 
 ## A. No owner decision needed, in this order
@@ -15,7 +15,7 @@ all closed rows and the old queue: PLAN-OLD.md. Work through the list without as
 | A34 | **two drafts per round: works since 0137** with the head A1, +5 % on average over ten kinds of text (RESULTS) | 0139 keeps enough graphs for both lengths (+2.1 %). Open: sweep the limits again. The router inside `kepler_hc_site_q8r<3>` is neutral (RESULTS) |
 | A15 | **context of 256k: done, 0142** (full test passed, 35 of 36 answers right at 240k, prompts 411 t/s, then 68 t/s). Then 400k (owner approved) | open: two drafts at 256k; 400k needs ~4.6 GB of pinned host RAM (calculated from 2.9 at 256k), a smaller indexer cache or more slices |
 | A33 | new upstream base for the whole series | once, before A15 step 2c: 36 conflicts in 21 files on 2026-12-25 |
-| A35 | one level of Strassen-Winograd on the largest cuBLAS SGEMMs of prompts | revised est.: plain out-of-place likely loses (~294 MiB additions > 0.95 ms FLOP saving; ~15-25 ms ceiling even fused with q8 unpack); quick 30-min bench to confirm or close |
+| A35 | one level of Strassen-Winograd on the largest cuBLAS SGEMMs of prompts | **closed**: the seven products alone take 6-43 % longer than the whole one (RESULTS) |
 | A21 | `kepler_gemv_q8r_t2_multi` keeps the loop form that nvcc 11.8 compiled wrongly in 0109 | robustness only, no gain; the current build is bit-identical |
 | A5 | expert dedup for 3 tokens | open again: 3-token rounds are common on code since 0137. First count how many experts 3 tokens share |
 
@@ -25,7 +25,7 @@ The report was checked against the repo and its sources on 2026-12-26: correctio
 ## B. Owner's word needed
 | item | state |
 |---|---|
-| Deployment of 0137 (A1 with `--spec-draft-n-max 2`, or the stock head with 1) | back up 0109, `--spec-draft-n-ubatch 256`; optional `--cache-ram 512 --cache-disk DIR --cache-disk-max-size 20480` (the files are the chats in plain text) |
+| Optional for the server: `--cache-ram 512 --cache-disk DIR --cache-disk-max-size 20480` | the files are the chats in plain text |
 | VBIOS: core clock 875 -> 1000-1050 MHz, memory stays at 3004 | the largest single lever, est. +10-18 %; checklist below; owner only, very last |
 | PCIe: MaxReadReq 4096, StreamMemOps | est. at most -0.05..-0.15 ms per round |
 | CI in Jenkins without a GPU: `git am`, compile, spillgate, documented defaults against the code | TOTEST R9; change of the homelab |

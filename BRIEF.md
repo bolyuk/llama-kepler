@@ -1,4 +1,4 @@
-# llama-kepler in one page (state 2026-12-26, patches 0001-0142; production runs 0109)
+# llama-kepler in one page (state 2026-12-26, patches 0001-0142; production runs 0141)
 
 Compact context for reviewers with a small context window. Full numbers: RESULTS.md, open items: PLAN.md.
 

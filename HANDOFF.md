@@ -5,8 +5,8 @@ DONE.md / RESULTS.md (closed items, all numbers and negatives). Owner rule: work
 between items; push after each finished item; everything (negatives too) goes into RESULTS.md.
 
 ## Rig state
-- **On since 2026-12-26 for A34 and A15** (PLAN.md); power it off when the list is done (owner). After a boot stop llama-server (0109) before any test. It starts by itself at every boot.
-- Production binaries: **0109, which can abort on a repeated prompt (fixed in 0111)**. 0115 passed the full test (`ab187.sh`), 0117 too (`ab193.sh`); 0122 too (`ab205.sh`), 0127 too (`ab216.sh`), 0130 too (`ab226.sh`), 0131 too (`ab231.sh`), 0132, 0136 and 0137 too (`fulltest.sh`); the deployment waits (the owner does not need the server now).
+- **On since 2026-12-26 for A34 and A15** (PLAN.md); power it off when the list is done (owner). After a boot stop llama-server before any test. It starts by itself at every boot.
+- Production: **0141 with the draft head A1 and up to two drafts since 2026-12-26** (owner's OK), checked after the switch, then stopped: the owner does not need the server now. Full test: `fulltest.sh`.
 - gpu-rig (address and login: not in this public repo). Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0, K40c (reports cc 3.7, like GK210) CPU 00:01.1, both **PCIe Gen3 x8** since 2026-12-23 (before: x16 and Gen2 x4). Driver 470.256.02, CUDA 11.8.
 - Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0142 (check `git status` first, tests apply diffs there). The old q8r_exact
@@ -14,27 +14,31 @@ between items; push after each finished item; everything (negatives too) goes in
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
   /health): frozen binaries in `/opt/llm/serve/bin` (`/opt/llm/serve/VERSION`), env adds `KG_Q8R_EXACT=0`, port 8080,
-  alias `qwen4-35b-a3b`, `-c 102400 -np 1` (drop-in, below), MTP n-max 1. Holds ~11.6-12.1 GB VRAM per card -> **`sudo systemctl stop
-  llama-server` before any benchmark**, start it again afterwards. Started 2026-12-22 23:30 for the owner to test. Frozen binaries = 0109 since 2026-12-24, running; it was stopped during the work on 2026-12-23 (owner: not needed while we work). Update = stop, copy
+  alias `qwen4-35b-a3b`, `-c 102400 -np 1` (drop-in, below), MTP n-max 2. Holds ~11.6-12.1 GB VRAM per card -> **`sudo systemctl stop
+  llama-server` before any benchmark**, start it again afterwards. Update = stop, copy
   `llama-server` + `lib*.so*` from build-rig/bin into /opt/llm/serve/bin, start.
 - **Image input** since 2026-12-22 (owner asked): drop-in `/etc/systemd/system/llama-server.service.d/mmproj.conf` repeats the whole
   launch line (change both) + `--mmproj /opt/llm/models/qwen4/mmproj/mmproj-F16.gguf --no-mmproj-offload --image-max-tokens 1024`.
   The projector runs on the CPU, the cards have ~300 MiB left. 512x384: 11 s, 1024 tokens (1600x1200): 69 s before the answer. Text and
   MTP keep their speed (72.7 / 75.9 t/s). build-rig has AVX + F16C on since 2026-12-23, so a
   plain copy of its libraries is fine.
-- **Context 102400 since 2026-12-23 05:50** (same drop-in) with `-ub 1024 --spec-draft-n-ubatch 128 -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0`, frozen binaries
-  0109 (backups: `bin.bak-20261224-0104`, `bin.bak-20261224-0091`, `bin.bak-20261223-0088` with `/opt/llm/serve/mmproj.conf.bak-100k-ub512`, `bin.bak-20261223-0081` with `mmproj.conf.bak-40k`).
-  98k-token prompt 276 s (355 t/s), then 69 t/s (0109, deployed 2026-12-24, old binaries in `/opt/llm/serve/bin.bak-20261224-0104`); 12063 of 12206 MiB at most, do not raise `-c`. F16 instead of q8_0 K/V fits up to about 60k (not measured since 0088).
+- **Context 102400 since 2026-12-23 05:50** (same drop-in) with `-ub 1024 --spec-draft-n-ubatch 256 -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0`, frozen binaries
+  0141 (backups: `bin.bak-20261226-0109` with `mmproj.conf.bak-20261226-0109` and the model `...-Mix-33G.gguf`, `bin.bak-20261224-0104`, `bin.bak-20261224-0091`, `bin.bak-20261223-0088` with `/opt/llm/serve/mmproj.conf.bak-100k-ub512`, `bin.bak-20261223-0081` with `mmproj.conf.bak-40k`).
+  98k-token prompt 215 s (456 t/s), then 72 t/s; 12065 of 12206 MiB at most, do not raise `-c`. F16 instead of q8_0 K/V fits up to about 60k (not measured since 0088).
+- **Back to 0109:** stop, `bin` and drop-in <- the backups of 20261226, daemon-reload, start. The model with the head A1 is `Qwen4-35B-A3B-abliterated-Mix-33G-headA1.gguf`; `tmp-Mix-head.gguf` is a link to it for the test scripts, do not delete the target.
 - **Back to 40k:** stop, `bin` <- the backup, drop-in <- the backup, daemon-reload, start (the old binaries also run without the q8_0 flags only).
 - gpu-watchdog (82 C kill, 90 C / nvidia-smi failure power-off) and gpu-fan run as units. Since 2026-12-23 (owner's OK) the watchdog also sends SIGKILL to
   what survives SIGTERM for 10 s, takes every process that uses a card, and restarts llama-server.service when `/slots` gives no answer for 180 s with a
   busy card or 900 s otherwise. It does not watch servers on other ports. The address for its alerts is no longer in `tools/gpu-watchdog.sh`:
   **set `RELAY` in the unit before that file is installed again**, without it no alert is sent (the installed copy still has it). Source `tools/gpu-watchdog.sh`, old one `/usr/local/sbin/gpu-watchdog.sh.bak-20261223`.
 
-## Current numbers (0136 with the stock head, 2026-12-26, not deployed yet; 0137 with the head A1: RESULTS)
+## Numbers with the stock head and one draft (0136, 2026-12-26)
 Server MTP 77.3 t/s, 22.7 ms per round (78.0 with the 16 candidates of before); a 98k prompt takes 217 s (452 t/s), then 69-73 t/s (depends on the text); at most 12092 of 12206 MiB with `--spec-draft-n-ubatch 256`, 72 C.
 
-## Production numbers (0109, 2026-12-24)
+## Production numbers (0141, head A1, up to two drafts, 2026-12-26)
+Server MTP 77.2 t/s on the six standard prompts, 85 on the mean of ten kinds of text; a 98k prompt 456 t/s, then 72.4 t/s; a turn of 15 new tokens 289 ms; at most 12065 of 12206 MiB, 76 C.
+
+## Before (0109, 2026-12-24)
 Server MTP 74.4 t/s, 23.5 ms per round (`bench/head_test.py`, 6 prompts); after a 98k prompt 68.9 t/s, that prompt 276 s; at most 12063 of 12206 MiB, 73 C.
 
 ## Old baseline (0070 on the Xeon, 2026-12-21, `bench/hwab.sh`, log `/opt/llm/tmp/hwab.log`)
