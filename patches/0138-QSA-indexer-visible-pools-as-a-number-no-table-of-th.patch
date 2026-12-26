@@ -1,3 +1,31 @@
+From ce4b8431d66c10bcb064ad4c178b00209da6fabc Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Sat, 26 Dec 2026 06:19:28 +0000
+Subject: [PATCH] QSA indexer: visible pools as a number, no table of the pool
+ cells, scores of prompt batches in slices
+
+With one sequence and the compact indexer cache a token sees the first n pools, so ggml_lightning_indexer takes n (I32) in
+place of a mask of n_pool values per token (50 MiB per 100k cells and 1024 tokens). KG_QSA_COUNTS=0: the mask.
+
+While every token lies in the cell of its rank, pool p has the cells 4p..4p+3: the table with the cells of all pools is not
+filled and uploaded for every evaluation any more. After a gap in the cells the graph is built with the table again.
+KG_QSA_TABLE=1: always the table.
+
+Prompt batches score and select 256 tokens at a time (KG_QSA_SLICE, 0 = the whole batch): at 256k cells the scores of 1024
+tokens take 256 MiB.
+
+2x K40, -c 102400: decode after a 96k prompt 88.5 -> 89.9 t/s, after 24k 78.6 -> 79.2, 65 MiB less per card, same texts.
+---
+ ggml/src/ggml-cpu/ops.cpp               |  5 +-
+ ggml/src/ggml-cuda/kepler-qsa.cu        |  8 ++-
+ ggml/src/ggml-cuda/lightning-indexer.cu |  8 ++-
+ ggml/src/ggml-cuda/top-k-mask.cu        |  6 +-
+ ggml/src/ggml.c                         |  5 +-
+ src/llama-memory-hybrid-idx.cpp         | 56 +++++++++++++++--
+ src/llama-memory-hybrid-idx.h           |  2 +
+ src/models/qwen4exp.cpp                 | 80 +++++++++++++++++++------
+ 8 files changed, 134 insertions(+), 36 deletions(-)
+
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
 index 8f2174dfb..9dfcc4f0c 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
@@ -447,3 +475,6 @@ index f6c592eeb..86392c4a0 100644
      if (inp_kpool->n_group > 0) {
          GGML_ASSERT(sel_rows != nullptr);
          GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+-- 
+2.39.5
+

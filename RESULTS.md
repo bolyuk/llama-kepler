@@ -2907,6 +2907,19 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - The draft and the host are not the reason (0.1 ms, and the same draft time in all rows). A second draft costs 6.7 ms when the length does not change.
 - Each graph takes ~1 MiB, and at 100k only ~110 MiB are free: `bench/ab255.sh` measures how many are needed once the pool mask is gone.
 
+### 0138: no mask and no table for the indexer: +1.6 % in decode at 96k, 65 MiB free (`bench/ab253.sh`, 2026-12-26)
+- With one sequence the pools a token sees are the first n, so n replaces the mask; and while every token lies in the cell of its rank, pool p has the cells 4p..4p+3, so the table of all pools is not filled and uploaded in every round (in two contexts, target and draft head).
+
+| `-c 102400`, one draft, stock head | before (two runs) | number, no mask | + slices of 256 | + no table |
+|---|---|---|---|---|
+| code / English / Russian, t/s | 85.9 / 77.7 / 77.4 | 86.4 / 78.1 / 77.8 | 86.1 / 77.9 / 77.7 | 86.2 / 78.0 / 77.7 |
+| 1500 tokens after 24k / 96k, t/s | 78.6 / 88.5 | 78.9 / 89.0 | 78.8 / 88.9 | **79.2 / 89.9** |
+| prompt of 24k / 96k, t/s | 470 / 461 | 469 / 461 | 466 / 458 | 469 / 461 |
+| VRAM at the end, MiB | 12077 / 12086 | 12008 / 12020 | 12008 / 12020 | 12019 / 12023 |
+
+- All 14 texts are identical in all five runs. **The prompts gain nothing:** the estimate of 1 % for filling and uploading the mask was wrong.
+- The slices free nothing at 100k (the peak is elsewhere); they are for 256k, where the scores of 1024 tokens take 256 MiB. Speed: a tie.
+
 ### 256k, step 1: the table of cells simulated on real lists (`bench/qdump.diff`, `bench/slotsim.cpp`, `bench/ab244.sh`, 2026-12-26)
 - All selected cells of a 96k code prompt + 1500 tokens and of 12 questions on 86k of documents, replayed. Missing cells per layer and call in decode (of ~3570 / 2820 selected), at more than 80k tokens:
 

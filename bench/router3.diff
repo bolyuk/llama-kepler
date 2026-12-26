@@ -1,0 +1,98 @@
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index b4a2f6636..e1eda323e 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2616,7 +2616,8 @@ static int ggml_cuda_try_fuse_hc_site(ggml_backend_cuda_context * cuda_ctx, ggml
+     // the MoE layers: the router follows and reads the output, one kernel for both
+     static const bool with_router = !getenv("KG_SITE_ROUTER") || atoi(getenv("KG_SITE_ROUTER")) != 0;
+     const int  i_router = next(i_pre);
+-    const bool router   = with_router && s.x->ne[1] == 2 && i_router < cgraph->n_nodes && cgraph->nodes[i_router]->op == GGML_OP_MUL_MAT &&
++    static const int max_tokens = getenv("KG_SITE_ROUTER_N") ? atoi(getenv("KG_SITE_ROUTER_N")) : 3;
++    const bool router   = with_router && s.x->ne[1] >= 2 && s.x->ne[1] <= std::min(max_tokens, 3) && i_router < cgraph->n_nodes && cgraph->nodes[i_router]->op == GGML_OP_MUL_MAT &&
+         cgraph->nodes[i_router]->src[1]->data == s.pre->data && cgraph->nodes[i_router]->src[0]->ne[1] == 256;
+     if (!ggml_cuda_kepler_hc_site(*cuda_ctx, s, ar, router)) {
+         return 0;
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 04958dcd9..0097f8bab 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -6409,7 +6409,7 @@ bool ggml_cuda_kepler_router_f16_topk8(ggml_backend_cuda_context & ctx, const gg
+ //   1  all blocks: rows of hc_down + scale + silu, as kepler_gemv_q8r_t2<16, 2, 1, ...>
+ //   2  all blocks: hc_up + HC_PRE, as kepler_gemv_q8r_hc_pre_t2; the first rows are loaded before the wait
+ // Bit-identical to the three kernels. The whole grid must be resident at once (MINB blocks per SMX by __launch_bounds__), else
+-// the waits never end. ROUTER (MoE layers, 2 tokens): router + top-8 as phase 3, bench/hc/mksiter.py. 2 tokens fit into 63 registers (MINB 2), 3 and 4 need ~120: MINB 1, of which cc 3.7 holds two. The last block out resets the counters, so a replayed CUDA graph starts clean.
++// the waits never end. ROUTER (MoE layers, 2 or 3 tokens): router + top-8 as phase 3, bench/hc/mksiter.py. 2 tokens fit into 63 registers (MINB 2), 3 and 4 need ~120: MINB 1, of which cc 3.7 holds two. The last block out resets the counters, so a replayed CUDA graph starts clean.
+ struct kg_hc_site_args {
+     float       * x;
+     const float * residual, * inject, * gamma;
+@@ -6727,19 +6727,23 @@ static __global__ void __launch_bounds__(512, MINB) kepler_hc_site_q8r(const kg_
+     }
+     if constexpr (ROUTER) {
+         // phase 3: router. Half a block takes RT rows over all of K, as kepler_router_f16_topk8_xreg_kernel, so the sums are the same.
+-        // Unit NU is the shexp gate row. The first weights are loaded before the wait
++        // Unit NU is the shexp gate row. The first weights are loaded before the wait. 2 tokens: the grid takes all units at once,
++        // 3 tokens: the K40m has half the blocks and needs two rounds
+         constexpr int E = 256, RT = 5, V = RT*NC, VQ = kg_p2<V>::v, SQ = 32/VQ, NU = (E + RT - 1)/RT;
+         __shared__ float rr[16][VQ];
+         __shared__ bool  is_last;
+-        const int  hb2 = tid >> 8, th = tid & 255, u = bi*2 + hb2;
+-        const bool gate = u == NU;
++        const int  hb2 = tid >> 8, th = tid & 255, u0 = bi*2 + hb2;
+         uint4 q5[RT];
+-        if (u <= NU) {
++        const auto load5 = [&](const int u) {
++            const bool gate = u == NU;
+             const uint4 * wp = gate ? (const uint4 *) a.wsh + 2*th : a.W16 + (uint32_t) (u*RT*E + th);
+ #pragma unroll
+             for (int j = 0; j < RT; ++j) {
+                 q5[j] = __ldg(wp + (gate ? (j & 1) : u*RT + j < E ? j*E : 0));
+             }
++        };
++        if (u0 <= NU) {
++            load5(u0);
+         }
+         __threadfence();
+         __syncthreads();
+@@ -6749,6 +6753,16 @@ static __global__ void __launch_bounds__(512, MINB) kepler_hc_site_q8r(const kg_
+         }
+         __syncthreads();
+         {
++            const int rounds = NC == 2 ? 1 : (NU + 2*(int) gridDim.x)/(2*(int) gridDim.x);
++            for (int rd = 0; rd < rounds; ++rd) {
++            const int  u = u0 + rd*2*(int) gridDim.x;
++            const bool gate = u == NU;
++            if (NC != 2 && rd > 0) {
++                __syncthreads(); // rr is still read
++                if (u <= NU) {
++                    load5(u);
++                }
++            }
+             if (u <= NU) {
+                 float4 x0[NC], x1[NC];
+ #pragma unroll
+@@ -6821,6 +6835,7 @@ static __global__ void __launch_bounds__(512, MINB) kepler_hc_site_q8r(const kg_
+                     a.g_shexp[c] = 1.0f / (1.0f + expf(-v));
+                 }
+             }
++            }
+             __threadfence();
+             __syncthreads();
+             if (tid == 0) {
+@@ -6858,7 +6873,7 @@ static void kg_hc_site_launch(ggml_backend_cuda_context & ctx, const kg_hc_site_
+         auto kf = router ? kepler_hc_site_q8r<2, 2, true> : kepler_hc_site_q8r<2, 2>;
+         kf<<<2*dev.nsm, 512, 0, ctx.stream()>>>(a);
+     } else {
+-        auto kf = nt == 3 ? kepler_hc_site_q8r<3, 1> : kepler_hc_site_q8r<4, 1>;
++        auto kf = nt == 3 ? (router ? kepler_hc_site_q8r<3, 1, true> : kepler_hc_site_q8r<3, 1>) : kepler_hc_site_q8r<4, 1>;
+         kf<<<(dev.cc == 370 ? 2 : 1)*dev.nsm, 512, 0, ctx.stream()>>>(a);
+     }
+     CUDA_CHECK(cudaGetLastError());
+@@ -6887,7 +6902,7 @@ static bool kg_hc_site_router(ggml_backend_cuda_context & ctx, const ggml_tensor
+     if (!p.active) {
+         return false;
+     }
+-    if (p.nt != 2 || 4*ggml_cuda_info().devices[ctx.device].nsm < 53 || x->ne[1] != 2 || x->data != p.a.pre || (int64_t) (x->nb[1]/sizeof(float)) != p.a.s_pre_tok || wsh == nullptr) {
++    if ((p.nt != 2 && p.nt != 3) || (p.nt == 2 && 4*ggml_cuda_info().devices[ctx.device].nsm < 53) || x->ne[1] != p.nt || x->data != p.a.pre || (int64_t) (x->nb[1]/sizeof(float)) != p.a.s_pre_tok || wsh == nullptr) {
+         ggml_cuda_kepler_hc_site_flush(ctx);
+         return false;
+     }
