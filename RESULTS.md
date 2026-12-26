@@ -2907,6 +2907,16 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - The draft and the host are not the reason (0.1 ms, and the same draft time in all rows). A second draft costs 6.7 ms when the length does not change.
 - Each graph takes ~1 MiB, and at 100k only ~110 MiB are free: `bench/ab255.sh` measures how many are needed once the pool mask is gone.
 
+### Neutral: router inside the site kernel for 3 tokens (`bench/router3.diff`, `bench/ab260.sh`, 2026-12-26)
+- Repeat of `ab256` with a build check, 0140 + 0141, head A1, up to two drafts, two runs each: mean of ten kinds of text **85.4 t/s with two tokens only, 85.5 with three**; rounds of 3 tokens at most 0.1 ms shorter, estimated were 0.2. That is the noise between equal runs. Not integrated.
+- All 12 texts of `bench/grouptest.py` are the same in the four runs. In `ab256` they differed between runs, so this also confirms 0140 with two drafts.
+
+### 0141: fixes from an outside review of the repo (`bench/ab262.sh`, 2026-12-26)
+- The rule for the second draft token starts every request in the same state; of two exactly equal logits the lower id wins (the device writes the largest ones in the order its blocks finish); an F16 mask of two pools is no longer read as a pool count (cannot happen with this model); `KG_QSA_INDEX=0` turns off the pool counts as well; a deferred AllReduce that no graph consumed runs before one that is not deferred.
+- Speed: 84.8 t/s against 85.0, noise. Texts reproducible with one and two drafts.
+- Not explained: with two drafts the very first request after the start drafts one token less than its repeats (207 / 208, same text, same number accepted). The reset of the rule did not change that.
+- Checked and not a bug: `GGML_ASSERT(!counts || by_order ...)` cannot fail here, `by_order` is constant for this model and nobody passes a `sel_mask`.
+
 ### 0140: greedy texts are reproducible, the cards no longer switch kernels (`bench/ab258.sh`, `ab259.sh`, `ab261.sh`, 2026-12-26)
 - Three prompts, ten times each on one running server, T = 0 (`bench/sametext.py`). Equal texts of ten, prompts 1 / 2 / 3:
 
@@ -2922,7 +2932,7 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **Cause:** a round that is evaluated or captured (not replayed) launched the pending AllReduce of the *other* card at once, because this card may block the host while its reduction waits for the peer. The other card then ran the plain kernels instead of the fused one. Both are right, but they round differently, and a near tie in the text can flip. Which rounds are captured depends on the requests before.
 - **Fix:** only the data and the flags of the peer's reduction are sent; it stays pending and is fused as always. The first try (`ab259`) changed nothing: a second flush at the end of every evaluated graph had the same effect.
 - The other card no longer captures its graphs twice. That does not show in the speed.
-- Left over: with up to two drafts the number of drafts on prompt 1 still differs between repeats (texts equal). The rule for the second draft starts with the state of the request before; `bench/ab262.sh` tests a reset.
+- Left over: with up to two drafts the first request after the start drafts one or two tokens less than its repeats (texts equal), see 0141.
 
 ### 256k repaired: 180k and 240k prompts in a row, images, rollbacks, no crash (`bench/ab257.sh`, 2026-12-26)
 - `-c 261888 -ub 1024`, one draft with the stock head, images loaded, K/V of the target in host RAM. The crash of `ab254` did not come back: 24 questions at 180k / 240k, 2 aborted requests, restored checkpoints with equal texts, 40 varied and 13 repeated prompts, 30 images. No error, at most 12102 of 12206 MiB, 72 C, ~9 GB of host RAM available.

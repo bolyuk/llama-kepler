@@ -1,0 +1,102 @@
+From 738b00e0c1c33be7c49c04297abb9be1497d338f Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Sat, 26 Dec 2026 12:32:59 +0000
+Subject: [PATCH 141/142] fixes from a review: state between requests, equal
+ logits, masks of two pools
+
+- speculative: the rule for the second draft token starts every request in
+  the same state instead of the one the request before left
+- sampling: the device writes the largest logits in the order its blocks
+  finish. They are sorted by id now, so of two equal ones the lower id wins,
+  as with the whole row
+- cuda: an F16 mask of two pools has the row size of a pool count and was
+  read as one. It goes to the general kernel
+- KG_QSA_INDEX=0 also turns off the pool counts, which only that kernel takes
+- cuda: a deferred AllReduce that no graph has consumed runs before one that
+  is not deferred
+---
+ common/sampling.cpp              | 4 +++-
+ common/speculative.cpp           | 3 +++
+ ggml/src/ggml-cuda/allreduce.cu  | 3 +++
+ ggml/src/ggml-cuda/kepler-qsa.cu | 2 +-
+ src/models/qwen4exp.cpp          | 5 +++--
+ 5 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 719123972..fbb0e54e4 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -260,9 +260,11 @@ struct common_sampler {
+                     }
+                     if (n_top > prefilter_k) {
+                         std::nth_element(cur.begin(), cur.begin() + (prefilter_k - 1), cur.end(),
+-                            [](const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; });
++                            [](const llama_token_data & a, const llama_token_data & b) { return a.logit != b.logit ? a.logit > b.logit : a.id < b.id; });
+                         cur.resize(prefilter_k);
+                     }
++                    // the device writes them in the order its blocks finish: of two equal logits the lower id wins, as with the whole row
++                    std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) { return a.id < b.id; });
+                     cur_p = { cur.data(), cur.size(), -1, false };
+                     return;
+                 }
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index e3957571b..7afe20fe0 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2494,6 +2494,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+         // reset here rather than per round, or two identical requests differ
+         common_sampler_reset(smpls[seq_id].get());
++        acc_ema[seq_id]  = 0.8f;
++        wide[seq_id]     = false;
++        acc_wait[seq_id] = false;
+ 
+         const int32_t N = (int32_t) prompt.size();
+         if (N <= 0) {
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index 94bb85e15..009f2619d 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -1200,6 +1200,9 @@ bool ggml_cuda_ar_allreduce(
+         return true;
+     }
+ 
++    // a deferred one that no graph has consumed goes first, or the tokens of the two cards run apart
++    ggml_cuda_ar_flush_pending_except(-1);
++
+     static const int bfp = getenv("KG_AR_BFP") == nullptr ? 1 : atoi(getenv("KG_AR_BFP"));
+     if (bfp != 0 && p->dt_enabled && use_copy_engine && !use_bf16 && input_type == GGML_TYPE_F32 && ne % (4*KG_AR_BFP_BLOCK) == 0 &&
+             input_nbytes >= 2*p->copy_threshold && kg_ar_bfp_bytes(ne, 2) <= p->copy_bytes &&
+diff --git a/ggml/src/ggml-cuda/kepler-qsa.cu b/ggml/src/ggml-cuda/kepler-qsa.cu
+index 5e71eb22a..bf2cd1272 100644
+--- a/ggml/src/ggml-cuda/kepler-qsa.cu
++++ b/ggml/src/ggml-cuda/kepler-qsa.cu
+@@ -660,7 +660,7 @@ bool ggml_cuda_kepler_qsa_index_supported(const ggml_tensor * dst, int cc) {
+     const ggml_tensor * w = dst->src[2];
+     const ggml_tensor * m = dst->src[3];
+     return on && GGML_CUDA_CC_IS_NVIDIA(cc) && cc < 500 && k->type == GGML_TYPE_F16 && q->ne[0] == KI_D && q->ne[1] == KI_NH &&
+-        (q->ne[2] >= 64 || (dec && q->ne[2] <= 4) || m->type == GGML_TYPE_I32) && (m->type == GGML_TYPE_F16 || m->nb[1] == 4) && q->ne[3] == 1 && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && k->nb[2] % 8 == 0 &&
++        (q->ne[2] >= 64 || (dec && q->ne[2] <= 4) || m->type == GGML_TYPE_I32) && (m->type == GGML_TYPE_I32 ? m->nb[1] == 4 : m->type == GGML_TYPE_F16 && m->nb[1] != 4) && q->ne[3] == 1 && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && k->nb[2] % 8 == 0 &&
+         (uintptr_t) q->data % 16 == 0 && (uintptr_t) k->data % 8 == 0 && m->ne[1] >= q->ne[2] && w->ne[1] >= q->ne[2];
+ }
+ 
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 86392c4a0..9e7d03aeb 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -979,9 +979,10 @@ public:
+         static const bool on = !getenv("KG_QSA_LISTS") || atoi(getenv("KG_QSA_LISTS")) != 0;
+         return on;
+     }
+-    // KG_QSA_COUNTS=0: the mask of the pools
++    // KG_QSA_COUNTS=0: the mask of the pools. Only the Kepler kernels take the counts, so on newer cards it has to be 0
+     static bool counts_enabled() {
+-        static const bool on = !getenv("KG_QSA_COUNTS") || atoi(getenv("KG_QSA_COUNTS")) != 0;
++        static const bool on = (!getenv("KG_QSA_COUNTS") || atoi(getenv("KG_QSA_COUNTS")) != 0) &&
++                               (!getenv("KG_QSA_INDEX")  || atoi(getenv("KG_QSA_INDEX"))  != 0);
+         return on;
+     }
+     // pool p has the cells kpool*p, ...: no table of the cells, 16 bytes per pool and evaluation. KG_QSA_TABLE=1: always the table
+-- 
+2.39.5
+
