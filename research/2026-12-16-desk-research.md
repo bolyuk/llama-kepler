@@ -1,3 +1,6 @@
+> Historical (state of patch 0041, 47 t/s). Not a list of open work. Outcome: A closed, B closed (all 8 experts matter), C closed (no P2P), D done (0090-0130), E done (0131, 0136), F partly done (0046), G open but changes the quality (PLAN),
+> H used for 0105-0115, I closed, J done, K closed (2026-12-26), L done (Xeon, 16 GB).
+
 # Research: what is left to try (2026-12-16)
 
 Desk research on top of PLAN.md / RESULTS.md at patch 0041 (server MTP 47-49.6 t/s, tensor 50/50). No rig

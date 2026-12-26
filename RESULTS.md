@@ -559,7 +559,7 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - llama-bench tg128 tensor 50/50: 41.27 / 41.47 -> 41.71 / 41.83 t/s (+1.0 %). CLI MTP: 47.82-47.95 -> 47.90-48.10
   (+0.3 %, verify passes are 2 tokens, the tail CTA is serial). Output byte-identical (MTP run, 258 tokens).
 - AllReduce, re-read before this: arbench says the flag round trip is 7.7 us and the rest of ~28 us is the K40c reading
-  over its x4 PCH link; no software lever left before the slot move (RESEARCH.md C for after it).
+  over its x4 PCH link; no software lever left before the slot move (`research/2026-12-16-desk-research.md` C for after it).
 
 ### Max context (server, tensor 50/50, MTP n-max 1, f16 KV, `bench/ctxtry.sh`)
 - `-c 65536`: loads, first request dies with CUBLAS_STATUS_ALLOC_FAILED. `-c 57344`: loads (12166 of 12206 MiB per card),
@@ -568,7 +568,7 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 - `-c 32768` (the owner server) keeps ~0.5 GB per card free. `llama_params_fit` is not implemented for tensor split,
   so there is no automatic fit: an oversized `-c` fails at runtime, not at load.
 
-### Verify-pass expert overlap (RESEARCH.md A; temporary `KG_DUMP_IDS` dump, device 0, graphs off, `bench/kgi_an.py`)
+### Verify-pass expert overlap (`research/2026-12-16-desk-research.md` A; temporary `KG_DUMP_IDS` dump, device 0, graphs off, `bench/kgi_an.py`)
 - MTP n-max 1 verify passes carry 2 tokens -> 16 (expert, token) channels per MoE layer. Measured union of the two
   tokens' top-8 over all 41 MoE layers (incl. the MTP layer 40), 256-token answers:
   EN 12.65, RU 11.70, code 13.02 of 16 -> 3.0-4.3 experts shared (19-27 % of the expert weight decodes are repeats).
@@ -2731,6 +2731,7 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - Where they go (K40m): experts +1.8 ms (24 + 16 layers of gate / up / down, linear in the tokens), dense weights and hyper-connections +1.4, router +0.2, attention +0.2, the rest small. Every kernel of the 3-token round is the variant for 3 columns, none falls back to a slow path.
 - A round with 2 drafts is then ~22.7 + 4.4 + ~2 for the second draft pass = **~29 ms, as measured before (29.4-30.4)**. The break-even of 28 ms cannot be reached by removing a slow path; it would take cheaper experts.
 - So a second draft pays only with a better head (calculated, 29.1 against 22.7 ms per round): with acceptances of 0.76 and 0.68 it is a tie (78.3 against 77.5 t/s), with 0.80 and 0.75 it gives +4 % over one draft with the same head. **A head trained for the first token only (`K_train` = 1) is the better goal:** 0.76 -> 0.80 is +2.3 % with one draft and needs no second token.
+- (2026-12-26: training for the first token is closed; the same prices are the reason to measure v3 and A1 with two drafts again, PLAN A34.)
 
 ### 0132: exact lm_head for requests that need the whole row (A26, `bench/ab234.sh`, 2026-12-25)
 - The sketch keeps the largest logits exact and estimates the rest. `top_k` <= 0, logprobs, mirostat and other samplers that look past the largest logits got the estimates. `llama-server` now asks for exact rows for such requests and only for them (`llama_set_exact_logits`).
@@ -2831,6 +2832,28 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **Not tested:** the first token alone (A1 and A2 trained two steps with weights 1 / 0.7 and started from v3), and features of more layers. So this is no proof, but the 0.78-0.82 of TOTEST has no support: it came from a report, not from a measurement.
 - What it could pay: +0.5 points, more than any head reached, is **+0.3 % t/s** (0.005 of 1.76 tokens per round). The +2.3 % need +4 points. Not worth the Colab units; the dumps are gone and would have to be made again.
 - Would reopen it: the entropy of the target's top 20 on the same positions well below 0.78, or a published gain on the first token of a native MTP head from extra layers.
+
+### Profile of 0136 (`bench/ab242.sh`, 2026-12-26)
+- Wall time, captured graphs, target alone: 18.93 ms for 1 token, 22.16 for 2.
+- **A round with one draft**, kernel time in ms (it contains the waiting for the other card, so the columns are no sum of work):
+
+| part | K40m | K40c |
+|---|---|---|
+| hyper-connection sites with exchange, norm, router | 6.93 (78 launches) | 6.16, as separate kernels |
+| experts: gate + up / down | 3.09 / 1.90 | 4.66 together |
+| q8 groups on one input | 2.72 | 2.55 |
+| other dense q8 | 2.66 | 2.48 |
+| delta net / its convolution state | 1.56 / 0.36 | 1.22 / 0.36 |
+| lm_head sketch + rescoring | 0.81 | 0.80 |
+| attention kernel, short context | 0.60 | 0.39 |
+| draft head | 1.65 | 1.29 |
+| target, sum / launches | 23.44 / 639 | 21.51 / 926 |
+
+- 2 tokens at depth 81920, graphs off: kernel sum 26.79 / 24.34 ms.
+- **Prompt, ms per 1024 tokens at depth 4k-8k** (wall ~2165), K40m / K40c: experts 628 / 538, cuBLAS ~732 / ~696, sparse attention 226 / 155, delta net 52 / 53, q8 to float 36 / 37, exchange ~31, all other kernels below 20 each.
+- cuBLAS by shape, GFLOP/s: 6144 x 1024 x 2048 3323-3963, 4096 x 1024 x 2048 3314-3920, 2048 x 1024 x 2048 2747-3422, 256 x 512 x 8192 1868-2161, 256 x 1024 x 2048 1500-2640.
+- What follows: the hyper-connection sites are now the largest part, ahead of the experts.
+- **The break-even of a second draft moved** (calculated): ~29.1 against 22.7 ms per round, so it pays when both drafts are accepted in more than ~50 % of the rounds. It was ~67 % when the heads v3 and A1 were rejected (0105: 24.2 against 32.5 ms), so these two have to be measured again (PLAN A34). The stock head stays out: ~35 %, from 68.9 t/s at 30.4 ms (0112).
 
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.

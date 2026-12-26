@@ -1,3 +1,5 @@
+> Superseded by `2026-12-26-prompt.md`. Kept for the record: numbers and open questions here are old.
+
 # Research questions, 2026-12-24 (state: patches 0001-0109)
 
 For a deep-research run. Background: `BRIEF.md` (one page), numbers and negatives: `RESULTS.md`. Hardware: Tesla K40m (GK110B, cc 3.5) and K40c (cc 3.7),

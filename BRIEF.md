@@ -1,4 +1,4 @@
-# llama-kepler in one page (state 2026-12-25, patches 0001-0136; production runs 0109)
+# llama-kepler in one page (state 2026-12-26, patches 0001-0136; production runs 0109)
 
 Compact context for reviewers with a small context window. Full numbers: RESULTS.md, open items: PLAN.md.
 
@@ -13,20 +13,22 @@ Compact context for reviewers with a small context window. Full numbers: RESULTS
   hyper-connections (hc_pre / hc_post), 256 experts top-8 + 1 shared, expert GEMV K=2048 N=512, MTP head = 1 layer (nextn).
   `per_layer_token_embd` (n-gram embedding, ~20B params) is kept on the CPU, read from the mmap (does not fit VRAM).
 - Run: `-sm tensor -ts 50/50 -ngl 99 -fa 1 -ot per_layer_token_embd=CPU`, `GGML_CUDA_GRAPHS_PRE_VOLTA=1` (CUDA graphs on Kepler), MTP
-  `--spec-type draft-mtp --spec-draft-n-max 1`, `KG_MTP_SKETCH=1 KG_Q8R_EXACT=0`; long context `-c 102400 -ub 1024 --spec-draft-n-ubatch 128`
+  `--spec-type draft-mtp --spec-draft-n-max 1`, `KG_MTP_SKETCH=1 KG_Q8R_EXACT=0`; long context `-c 102400 -ub 1024 --spec-draft-n-ubatch 256`
   with q8_0 K/V for model and draft.
 
 ## Numbers
 | t/s | start (2026-12-15) | now |
 |---|---|---|
-| server, MTP, short context | 28 (without MTP) | ~78.0 (0115) |
-| server, MTP, code edits and copies (suffix drafts) | - | 105-112 (0117) |
-| server, MTP, after a 24k prompt | - | ~75 (0124) |
-| server, MTP, after a 98k prompt | - | ~71 (0127) |
-| prefill, pp4096 at depth 0 / 32k, `-ub 1024` | 143 (pp512) | ~450 (0121); pp8192 ~450, 98k prompt 423 (0127) |
-| context | 32k | 102400 (12.06 of 12.2 GB per card) |
+| server, MTP, short context | 28 (without MTP) | 77.3 |
+| server, MTP, code edits and copies (suffix drafts) | - | 106-115 |
+| server, MTP, after a 98k prompt | - | 69-73 |
+| prompts, 4k / a full 98k prompt, `-ub 1024` | 143 (pp512) | 473 / 453 |
+| 15 new tokens in a chat, time to the answer | - | 0.28 s |
+| back to an 86k chat with `--cache-disk` | - | 3 s (184 s without) |
+| context | 32k | 102400 (12094 of 12206 MiB per card) |
 
-A round with one draft takes ~23.5 ms (2-token verify + draft, 1.75 tokens on average). Only alternating A/Bs compare.
+All at 0136. A round with one draft takes 22.7 ms (2-token verify + draft, 1.76 tokens on average). On the K40m: hyper-connection sites with the exchange 6.9 ms, experts 5.0,
+dense q8 5.4, delta net 1.9, sparse attention ~1.5, draft head 1.7, lm_head 0.8. Only alternating A/Bs compare.
 
 ## What made the difference (patch -> effect)
 - Own Kepler GEMVs (q4_K/q5_K/iq4_xs/q6_K) + q8_0 repacked per row (q8r, 0029): 29 -> 35 t/s.
@@ -49,8 +51,11 @@ A round with one draft takes ~23.5 ms (2-token verify + draft, 1.75 tokens on av
 - ptxas 10.2 (-1.2 %), sm_35+37 fat build, MoE on two streams, router+top-k fusion, uneven lm_head split, ngram-mod
   and DFlash2 drafters (acceptance too low on the abliterated target; 3-4 token verify costs 1.5-2x a 2-token pass).
 - 0047 (MoE tail as the shexp down epilogue) alone: tg +1.1 % but MTP -0.6..-1.3 %. Fixed in 0065 and on by default since then (`KG_MOE_TAIL_EPI=0` = off).
+- Closed in December after 0109: a head trained for the first token (at or below the stock head), suffix tree over earlier answers (+0.1 %), skipping weak attention cells (there are none),
+  one list of cells as a union, int8 / BF16 wire for decode, partial results written to host memory by the producer kernels, write-combined memory, `cublasGemmEx` (does not run on Kepler), a cubic instead of the iq4_xs codebook.
 
-## Open (PLAN.md, "What is open")
-1. Draft head tuned on our own target: closed, no trained head beats the stock head on the first token (RESULTS, 2026-12-26).
-2. Prefill: the cuBLAS SGEMMs of the dense weights are a third of the time (RESULTS); hc_post + norm in one kernel (less to win since 0101).
-3. A round costs 0.5-1.5 ms more after a change of the draft length (RESULTS, 0098).
+## Open (PLAN.md)
+1. Two drafts per round: the third token became cheaper since the retrained heads v3 and A1 were rejected; measure them again (A34).
+2. Context of 256k with K/V in RAM and VRAM as the cache (A15).
+3. Core clock by VBIOS, est. +10-18 %, owner only.
+4. Changes of the quality: 5-bit V cache, cheaper 4-bit codebook for the experts. Owner's word.

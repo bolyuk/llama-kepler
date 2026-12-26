@@ -1,0 +1,65 @@
+# Claims of older reports and reviews, all checked or closed (moved out of TOTEST.md on 2026-12-26)
+Numbers: RESULTS.md. "PLAN" here means PLAN-OLD.md.
+
+## Closed by 2026-12-24 deep research (post-0109) — do not reopen
+| idea | why closed |
+|---|---|
+| Lossless `iq4_xs` nibble recode removing `select` `PRMT` | Proven impossible by exhaustive search: `kvalues_iq4nl` has no constant pair diff/sum/XOR; exact-rounding polynomial needs deg 4 (costlier than 2x`PRMT`+`select`). Use lossy requant from BF16 (`sign + 3-bit LUT` above) instead. |
+| GK110 SIMD video insns (`vadd4`, `vmin4`, `vabsdiff4`) | 32 ops/clk/SMX (3x slower than `LOP`/`PRMT`, 5x slower than `FFMA`), no `dp4a`/`vmad4`. |
+| Packing 2 narrow products into one `FFMA` or `DFMA` (1/3 rate) | Mathematically inseparable with FP32 `x`; quantized `x_int` leaves only 3 bits in FP32 and `DFMA` (64/clk -> 128 muls/clk) is slower than plain `FFMA` (153-168/clk) at 2x accumulator regs. |
+| Full-layer persistent megakernel on Kepler (no cooperative launch) | `K40m` (64K regs/SMX, 15 SMX): scheduler blocks cost >= 6.7 % SMX each, max-phase reg budget kills occupancy and blows cold I-cache (`0081`). Limit fusion to small reg-matched islands (e.g. `hc_site + router` <= 64 regs, <= 0.25 ms). |
+| Hand-written SASS SGEMM for prefill | `cuBLAS 11.8` already hits 3.34-3.75 TFLOPS (66-74 % peak) after `0099`/`0100`; CUDA C++ cannot beat it, and dual-ISA (`sm_35`+`sm_37`) SASS would save only ~5-6 % prefill / 0 ms decode for huge effort. |
+| Zero-shot Sync-Point Drop (skipping ARs) / DTP / Ladder Residual | Skipping AR before Qwen4's HC + MoE router desyncs top-8 expert selection across cards; DTP/Ladder require retraining. |
+| Eval note (§6.1-6.3, *Displacement Is Not Direction* + `arXiv:2610.20826`) | Keep in mind for all future quant gates: KLD is `O(\|dz\|^2)` while `ΔNLL` has a first-order `O(\|dz\|)` directional term (explains `gate/up 32-39` KLD +0.0006 vs ΔNLL +0.0044); always log paired median + 99%-trimmed KLD + ΔNLL alongside a flipped-bit noise control. |
+
+## v6 claims (`research/2026-12-23-report-post-0091.md`, written against 0091)
+Checked against our code and RESULTS on 2026-12-23. "Measure" = the named check comes before any kernel work.
+
+| claim | our check | status |
+|---|---|---|
+| Q6-A smaller AllReduce wire for the prefill, -246 ms per 1024 tokens | right direction; the ceiling of half size is ~190 ms (RESULTS) | **done**: 0092, int16 +5.4 %; its claim that int8 per 32 values beats FP16 is refuted (KLD 0.0089 vs 0.0069) |
+| Q9-2 MTP head only on the end of a long prompt | the head runs over the whole prompt in ubatches of 128; the draft never needs all of it | **works with the start kept**: first 1024 + last 4096 tokens, prompts -6.6 % time, same generation speed (RESULTS) |
+| Q5-A union of the cell lists of neighbouring queries | its premise (75 % of the time is K/V decoding) does not fit our count: ~4.5-6 bytes of shared memory per FMA is the limit | **closed 2026-12-23**: 1.4 / 1.9 / 2.7, no gain (RESULTS) |
+| Q4-A hot experts: decode once + SGEMM | the experts are skewed enough (59-67 % of the pairs in full tiles of 64), but cuBLAS is not faster than our kernel there | **closed**, RESULTS |
+| Q9-4 hot experts in Q4_K (~47 MiB) | top 50 cover 76-82 % of the second half of the same text | at most ~1.5 % per round and two formats in one tensor: not planned |
+| Q9-3 hc_post + norm in one prefill kernel, -40..-60 ms | measured: -0.14 ms per call where the buffers allow it, 398.0 vs 399.1 t/s in the model | **closed**, neutral (ab159) |
+| Q9-1 one cell list for all verify tokens | changes the result, needs a KLD run | **open** |
+| Q9-5 integer divisions in hot kernels | found in hc_post of prompt batches | **done**, 0101, +4.0 % |
+| Q8a GDRCopy with two relay threads | a half-size wire cut the AllReduce alone 29.4 -> 17.8 us and gave +0.3 % end to end on decode; also needs a kernel module | low priority |
+| Q7 | low return | not planned |
+| Q1, Q3, Q8b, Q8c | the report found nothing, same as we did | closed |
+
+## From the code review of 2026-12-23 (another session, reading only)
+| finding | status |
+|---|---|
+| prefilter off with grammars | **done**, 0096 |
+| suffix window 32768 | **done**, 0097 |
+| suffix drafts off with probabilistic drafting | true; probabilistic is within noise of greedy (RESULTS), left alone |
+| `kg_ar_dt_exchange` waits without a limit; the watchdog sends SIGTERM only | **done** in the watchdog, 2026-12-23: SIGKILL after 10 s, hang detection over `/slots`. Tested with a frozen server: restarted. The wait itself is unchanged |
+| does 0067 still need the reset of the graph cache on prefill | left in (2026-12-24): it is a correctness fix (garbage and wrong acceptance without it) and costs one graph capture per prompt |
+| `KG_HC_FUSE_DEPS` back in, so texts do not depend on the memory layout there | left out (2026-12-24): neutral in speed, no wrong results without it |
+| int16 wire turns NaN into 0 | **fixed**, 0104 |
+| window of the draft head after a step back of more than 4096 tokens: it only has the first 1024 and the new ones | true from reading, left alone: the head then sees the first 1024 and the new tokens. Even 2048 instead of 4096 costs only 0.4 t/s (RESULTS), the state of the missing tokens would need a new prefill |
+| gates used one 16k chunk of code | true; use code + prose + Russian and an error over chunks. Floor: 0.0043 mean, 0.00044 median on our mix2k text (RESULTS, "Noise floor") |
+| no joint KLD of decode kernels, sketch and the rest of the production settings | **done** 2026-12-23: kernels at the noise floor, q8_0 K/V is the only measurable part (RESULTS) |
+| head after suffix drafts: 5+ tokens to catch up on, no cached graph, ~8 ms | split into fours: no gain (RESULTS), closed |
+
+## Closed items of the older reports (v4 of 2026-12-21, v5 of 2026-12-21)
+| item | result |
+|---|---|
+| q8r_exact (old 0071) | negative, dropped |
+| n-gram embedding resident in RAM | +0-2.5 % on new text only, RAM is needed elsewhere |
+| texture unit for q8 decode; BC4 experts | 8-10 % slower; format rejected by driver 470 |
+| expert dedup in the verify pass | ~0.6 % at best with x in registers, not integrated |
+| tuned MTP heads (v3, Dec-7, A1), 2 drafts | 1 draft with the stock head stays fastest over all prompt types; 2 drafts pay on code without thinking only. Next attempt: PLAN item 26 |
+| gate on the top-1 probability (`KG_MTP_P_NEXT`) | in the tree, opt-in |
+| dense_i8, 5/6-bit dense | quality |
+| 0x4B000000 decode for iq4_xs; pre-unpacked q4_K scales | no I2F there since 0021; 0107 unpacks four scales at once instead, no extra memory |
+| time budget by hand | replaced by real profiles (kprof3 works again; last one after 0107) |
+| hyper-connection bridge kernel | done as 0105 + 0109, ~+1.7 % together (the report expected more) |
+| fewer launches around the sparse attention | neutral (`bench/qsa-glue.diff`) |
+| IQ4_XS -> Q4_K for 24 gate/up layers | measured: ~-2 % ms per round, needs 237 MiB per card, owner decides |
+| K/V in q8_0, `-ub 1024`, prefix cache over turns | done (0083, 0091 settings, RESULTS) |
+| Xeon, both cards on Gen3 x8 | done 2026-12-21 / 2026-12-23 |
+| shape autotuner, sm_37 code, DFlash2 | closed for this model and these cards (RESULTS, PLAN 11 and 20); DFlash2: acceptance to be measured again, R7 |
+| DFloat11 / NeuZip, W4A4 / q8_1 activations | rejected: our weights are not BF16; no dp4a on GK110 |

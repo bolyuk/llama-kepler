@@ -157,6 +157,7 @@ Documented with full numbers in [`BRIEF.md`](BRIEF.md) and [`RESULTS.md`](RESULT
 | [`BRIEF.md`](BRIEF.md) | One-page architecture, results, and negative-results summary. |
 | [`RESULTS.md`](RESULTS.md) | Full chronological log of every benchmark, KLD check, and rejected experiment. |
 | [`PLAN.md`](PLAN.md) | Active engineering roadmap and open optimization items. |
+| [`PLAN-OLD.md`](PLAN-OLD.md) | Closed plan rows and the old queue (history). |
 | [`DONE.md`](DONE.md) | Completed and closed queue items with measurements. |
 | [`TOTEST.md`](TOTEST.md) | Unverified hypotheses and first-check criteria. |
 

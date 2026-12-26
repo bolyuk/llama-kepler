@@ -1,11 +1,11 @@
-# Handoff (2026-12-24)
+# Handoff (2026-12-26)
 
 Read in this order: this file -> TOTEST.md (pending checks, nothing there is verified yet) -> PLAN.md (open work) ->
 DONE.md / RESULTS.md (closed items, all numbers and negatives). Owner rule: work through the queue without asking
 between items; push after each finished item; everything (negatives too) goes into RESULTS.md.
 
 ## Rig state
-- **Off since 2026-12-26 ~01:00 CET** (all speed work that needs no decision of the owner is done). After a boot stop llama-server (0109) before any test. It starts by itself at every boot.
+- **On since 2026-12-26 for A34 and A15** (PLAN.md); power it off when the list is done (owner). After a boot stop llama-server (0109) before any test. It starts by itself at every boot.
 - Production binaries: **0109, which can abort on a repeated prompt (fixed in 0111)**. 0115 passed the full test (`ab187.sh`), 0117 too (`ab193.sh`); 0122 too (`ab205.sh`), 0127 too (`ab216.sh`), 0130 too (`ab226.sh`), 0131 too (`ab231.sh`), 0132 and 0136 too (`fulltest.sh`); the deployment waits (the owner does not need the server now).
 - gpu-rig (address and login: not in this public repo). Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0, K40c (reports cc 3.7, like GK210) CPU 00:01.1, both **PCIe Gen3 x8** since 2026-12-23 (before: x16 and Gen2 x4). Driver 470.256.02, CUDA 11.8.
@@ -31,7 +31,7 @@ between items; push after each finished item; everything (negatives too) goes in
   busy card or 900 s otherwise. It does not watch servers on other ports. The address for its alerts is no longer in `tools/gpu-watchdog.sh`:
   **set `RELAY` in the unit before that file is installed again**, without it no alert is sent (the installed copy still has it). Source `tools/gpu-watchdog.sh`, old one `/usr/local/sbin/gpu-watchdog.sh.bak-20261223`.
 
-## Current numbers (0136, 2026-12-25, not deployed yet)
+## Current numbers (0136, 2026-12-26, not deployed yet)
 Server MTP 77.3 t/s, 22.7 ms per round (78.0 with the 16 candidates of before); a 98k prompt takes 217 s (452 t/s), then 69-73 t/s (depends on the text); at most 12092 of 12206 MiB with `--spec-draft-n-ubatch 256`, 72 C.
 
 ## Production numbers (0109, 2026-12-24)
@@ -50,7 +50,7 @@ server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55,
   (~80 MiB left). v3 with 2 drafts is still 2.4-3.4 % behind on it: closed.
 
 ## Next, in order
-1. PLAN.md, "What is open", part A from the top. Part B waits for the owner's word.
+1. PLAN.md, part A from the top. Part B waits for the owner's word.
 2. TOTEST.md holds the check for each item. Estimates there come from a report that did not measure: check against the code and RESULTS first.
 3. Compare KLD with the noise floor of the text (RESULTS, "Noise floor"): below ~0.005 a mean says nothing on our text; use the median too.
 
