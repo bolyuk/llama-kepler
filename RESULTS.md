@@ -2907,6 +2907,18 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - The draft and the host are not the reason (0.1 ms, and the same draft time in all rows). A second draft costs 6.7 ms when the length does not change.
 - Each graph takes ~1 MiB, and at 100k only ~110 MiB are free: `bench/ab255.sh` measures how many are needed once the pool mask is gone.
 
+### 0139: 200 captured graphs per card instead of 120: +2.1 % with up to two drafts (`bench/ab255.sh`, 2026-12-26)
+- 0138, head A1, `-c 102400`, 40 prompts x 700, mean of ten kinds of text:
+
+| graphs kept | t/s | captures on the K40m | most VRAM, MiB |
+|---|---|---|---|
+| 120 | 82.9 | 72577 | 12007 |
+| 160 | 84.4 | 16111 | 12039 |
+| **200** | **84.7** | 11108 | 12058 |
+| 400 | 85.0 | 6852 | 12185 |
+
+- Prose 73.3 -> 74.2, maths 89.1 -> 91.2, JSON with thinking 85.5 -> 88.9. 400 would leave 20 MiB, so 200.
+
 ### 0138: no mask and no table for the indexer: +1.6 % in decode at 96k, 65 MiB free (`bench/ab253.sh`, 2026-12-26)
 - With one sequence the pools a token sees are the first n, so n replaces the mask; and while every token lies in the cell of its rank, pool p has the cells 4p..4p+3, so the table of all pools is not filled and uploaded in every round (in two contexts, target and draft head).
 

@@ -1,0 +1,34 @@
+From d25697c2b3ee99ba7fb97b3c3b40f76c9ecf7a30 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Sat, 26 Dec 2026 07:48:43 +0000
+Subject: [PATCH] cuda: keep 200 captured graphs per device instead of 120
+
+Rounds with one and with two drafts use different graphs. With 120 the graphs of one length were dropped and captured again at
+every change: 72577 captures in 80 requests, 11108 with 200. Ten kinds of text with up to two drafts: +2.1 % on average, 50 MiB
+more per card.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 28a2bd87e..d3e6f80eb 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2971,11 +2971,12 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+ #ifdef USE_CUDA_GRAPH
+ // Every captured executable takes ~1 MiB of device memory outside of the ggml buffers. The driver keeps the memory of a
+ // destroyed one for the next (it is not returned to the device), so the peak count decides, and a failed
+-// cudaGraphInstantiate is fatal. Before a capture, drop the least recently used graphs above KG_GRAPH_MAX_INST (default 120, 0 = no limit).
++// cudaGraphInstantiate is fatal. Before a capture, drop the least recently used graphs above KG_GRAPH_MAX_INST (default 200, 0 = no limit; 120
++// are too few when rounds with one and two drafts alternate).
+ static void ggml_cuda_graph_limit_instances(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
+     static const size_t max_instances = [] {
+         const char * env = getenv("KG_GRAPH_MAX_INST");
+-        return (size_t) (env != nullptr ? std::max(0, atoi(env)) : 120);
++        return (size_t) (env != nullptr ? std::max(0, atoi(env)) : 200);
+     }();
+     static const bool log = getenv("KG_GRAPH_MEM_LOG") && atoi(getenv("KG_GRAPH_MEM_LOG")) != 0;
+     if (max_instances == 0 && !log) {
+-- 
+2.39.5
+
