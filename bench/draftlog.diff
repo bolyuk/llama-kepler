@@ -1,0 +1,32 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index d71a290b7..6f864b69d 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2265,6 +2265,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     // which holds for code and not for prose. estimate = p(top-1) of the draft so far * recent acceptance of
+     // the first token, go on while it is above KG_MTP_ADAPT (0 = always draft n_max tokens)
+     float              adapt = 0.85f;
++    float lg_p[2] = {}; int lg_n = 0; int64_t lg_t = 0; // log only
+     std::vector<float> acc_ema;   // [n_seq] acceptance of the first drafted token, mean over about 16 rounds
+     std::vector<float> draft_p;   // [n_seq] the estimate for the current draft
+     std::vector<bool>  acc_wait;  // [n_seq] a draft of the head waits for its verdict
+@@ -2966,6 +2967,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+                 acc_wait[seq_id] = true;
+                 draft_p[seq_id] = (result.size() > 1 ? draft_p[seq_id] : acc_ema[seq_id]) * cur_p->data[0].p;
++                if (result.size() <= 2) { lg_p[result.size() - 1] = cur_p->data[0].p; } lg_n = result.size(); // log only
+                 static const float p_next = getenv("KG_MTP_P_NEXT") ? (float) atof(getenv("KG_MTP_P_NEXT")) : 0.0f;
+                 if (params.n_max <= (int) result.size() || draft_p[seq_id] < adapt || cur_p->data[0].p < p_next) {
+                     drafting[seq_id] = false;
+@@ -3034,6 +3036,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             return;
+         }
+ 
++        { // log only: MTPR drafted accepted p1 p2 us, drafted = 0 for a suffix draft
++            const int64_t now = ggml_time_us();
++            fprintf(stderr, "MTPR %d %d %.4f %.4f %d\n", acc_wait[seq_id] ? lg_n : 0, (int) n_accepted, lg_p[0], lg_n > 1 ? lg_p[1] : 0.0f, (int) (now - lg_t));
++            lg_t = now;
++        }
+         if (acc_wait[seq_id]) {
+             acc_wait[seq_id] = false;
+             acc_ema[seq_id] += ((n_accepted > 0 ? 1.0f : 0.0f) - acc_ema[seq_id]) / 16.0f;

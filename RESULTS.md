@@ -2855,6 +2855,52 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - What follows: the hyper-connection sites are now the largest part, ahead of the experts.
 - **The break-even of a second draft moved** (calculated): ~29.1 against 22.7 ms per round, so it pays when both drafts are accepted in more than ~50 % of the rounds. It was ~67 % when the heads v3 and A1 were rejected (0105: 24.2 against 32.5 ms), so these two have to be measured again (PLAN A34). The stock head stays out: ~35 %, from 68.9 t/s at 30.4 ms (0112).
 
+### Two drafts per round pay now with a retrained head (A34, `bench/ab243.sh`, state 0136, 2026-12-26)
+- t/s, 24 prompts x 512 tokens, greedy. `KG_MTP_ADAPT` = limit of (probability of the first draft) x (recent acceptance) for the second draft, 0 = always two:
+
+| head, drafts | code | English | Russian | code, thinking | English, th. | Russian, th. |
+|---|---|---|---|---|---|---|
+| stock, 1 (first / last run) | 88.4 / 88.0 | 79.4 / 79.2 | 77.8 / 77.4 | 83.1 | 78.7 | 77.3 |
+| A1, 1 | 88.1 | 78.9 | 78.4 | | | |
+| A1, 2 always | 95.5 | 74.2 | 75.8 | | | |
+| A1, 2, limit 0.75 | 94.4 | 77.9 | 77.6 | | | |
+| A1, 2, limit 0.85 | 94.2 | 78.7 | 78.5 | 85.2 | 77.5 | 77.8 |
+| v3, 1 | 87.6 | 78.9 | 77.6 | | | |
+| v3, 2 always | 95.4 | 75.0 | 73.2 | | | |
+| v3, 2, limit 0.75 | 94.2 | 79.4 | 78.1 | | | |
+| v3, 2, limit 0.85 | 93.8 | 78.7 | 77.9 | 84.2 | 77.9 | 78.1 |
+
+- **Code +6-7 %, prose a tie within 1 %**, with thinking +1-2 % on code. One draft: 22.2 ms per round, two: 28.8. In December (0105) the same head gave +2-5 % on code and cost 1-9 % elsewhere, because a round with two drafts was 8.3 ms longer; now it is 6.6.
+- One draft with these heads is as fast as the stock head: no loss from the swap.
+
+### 256k, step 1: the table of cells simulated on real lists (`bench/qdump.diff`, `bench/slotsim.cpp`, `bench/ab244.sh`, 2026-12-26)
+- All selected cells of a 96k code prompt + 1500 tokens and of 12 questions on 86k of documents, replayed. Missing cells per layer and call in decode (of ~3570 / 2820 selected), at more than 80k tokens:
+
+| slots per layer | direct, code / doc | 4-way, code / doc | newest cells + LRU part, code / doc |
+|---|---|---|---|
+| 24576 (like ~58k at 256k) | 523 / 557 | **301 / 293** | 337 / 335 |
+| 32768 | 366 / 420 | 168 / 193 | 171 / 317 |
+| 57344 | 87 / 181 | 35 / 55 | 54 / 68 |
+
+- 4-way is the choice: half the misses of a direct-mapped table. At 544 bytes per cell and 5.6 GB/s 300 cells are ~0.3 ms per round over 10 layers (calculated), direct-mapped ~0.55.
+- Prompts miss 50-70 % of the cells at this ratio: the whole layer goes over PCIe per batch, no table.
+
+### Negative: the ready-made KeplerAs SGEMM kernels on our shapes (A36, `bench/kas/kasbench.cpp`, `bench/ab246.sh`, 2026-12-26)
+- PPoPP'17 kernels against the best of the four cuBLAS forms, change of speed on K40m / K40c. The results are equal bit for bit.
+
+| shape | cuBLAS, GFLOP/s | 192 x 192 tiles | 128 x 128 tiles |
+|---|---|---|---|
+| 6144 x 1024 x 2048 | 3415 / 3729 | -12.5 / -10.1 % | **+2.5** / -1.9 % |
+| 4096 x 1024 x 2048 | 3282 / 3582 | -12.2 / -13.2 % | **+4.1** / -0.6 % |
+| 2048 x 1024 x 2048 | 3254 / 3138 | -19.6 / -16.6 % | -2.9 / **+10.1** % |
+| 256 x 1024 x 2048 | 1701 / 1688 | -4.9 / -0.8 % | +14.1 / +14.1 % |
+| 3072 x 3072 x 3072 | 3388 / 3638 | -3.9 / +7.2 % | -2.5 / -3.8 % |
+
+- Below the limit of +8 % on the K40m for the large shapes. Taking the better kernel per card and shape would save roughly 10-15 of 2165 ms per 1024 tokens (estimate) and needs x transposed as well. Closed.
+
+### Closed: gate + up + SwiGLU in one prompt kernel (A37, 2026-12-26)
+- The SwiGLU launch takes 7.6 ms per 1024 tokens (profile of 0136), its buffers ~7 ms (calculated): 15 ms of 2165 at best, below the limit of 20.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

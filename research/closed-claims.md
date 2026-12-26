@@ -89,3 +89,9 @@ Checked against our code and RESULTS on 2026-12-23. "Measure" = the named check 
 | Xeon, both cards on Gen3 x8 | done 2026-12-21 / 2026-12-23 |
 | shape autotuner, sm_37 code, DFlash2 | closed for this model and these cards (RESULTS, PLAN 11 and 20); DFlash2: acceptance to be measured again, R7 |
 | DFloat11 / NeuZip, W4A4 / q8_1 activations | rejected: our weights are not BF16; no dp4a on GK110 |
+
+## Measured after the report of 2026-12-26
+| item | result |
+|---|---|
+| A36 ready-made KeplerAs SGEMM | -12 % (192 x 192), +2.5..+4 % on the K40m only (128 x 128): closed (RESULTS) |
+| A37 gate + up + SwiGLU in one prompt kernel | at most 15 of 2165 ms: closed (RESULTS) |

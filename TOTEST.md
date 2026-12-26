@@ -56,18 +56,6 @@ Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path 
 - Shapes: 6144 x 1024 x 2048 (3.3-4.0 TFLOPS), 2048 x 1024 x 2048 (2.7-3.4), 4096 x 1024 x 2048 (3.3-3.9). One level saves 1/8 of the products (`0.95 ms` ideal on 6144x1024x2048) and adds 15 additions of quarter matrices (`~294 MiB` FP32 traffic -> `~1.1-1.5 ms` at 200 GB/s, `est.`, so plain out-of-place Strassen likely loses; even fusing A-additions into `q8->F32` unpack leaves `~15-25 ms/1024` ceiling).
 - First: 30-min bench with random data, time and error against plain SGEMM. **Stop below 5 % on the largest shape.** Then VRAM: the temporaries must fit into the scratch that is there.
 
-## Prompts: ready-made KeplerAs SASS SGEMM (A36)
-- `cuBLAS 11.8` reaches 55-79 % of the 5.04 TFLOPS peak (875 MHz) on `6144/4096/2048 x 1024 x 2048`, with an extra 19 % dip on the K40c at `2048 x 2048`. The PPoPP'17 KeplerAs SASS SGEMM (88 % of peak on K20m) is already on the rig (`kepleras`).
-- First: 1-2 h microbench of the ready-made cubin via `cuModuleLoad` against `cublasSgemm op N` (0099) on both cards (the report's -60..-95 ms/1024 needs 82-87 % of the peak). **Stop below +8 % on the K40m.** Bit-identical within FP32 `1e-6`.
-
-- What the source says (`SGEMM/TN/12x12/ppopp_time.txt`, K20m, cubes): 768: 1687 GFLOPS, **slower** than cuBLAS 7.0 (2013); 1536: 2934; 12288: 3103 (88 % of the peak, +15 %). Tiles are 192 x 192, so 1024 columns run as 1152: **12.5 % waste at 6144 rows, 16 % at 4096 and 2048**.
-  Try the 128 x 128 variant (`8x8`) too, it fits our shapes without waste. Only TN has a ready cubin; NN, NT and TT need KeplerAs.
-
-## Prompts: fused `gate + up + SwiGLU` in `kepler_mmid_gemm` (A37)
-- `gate` and `up` currently run as two `MUL_MAT_ID` launches, gathering the same `x` vectors twice (`~2.68 GB` random reads) and writing/reading `~1.34 GB` of intermediate buffers before SwiGLU. **The fused layout below does not remove the double gather:** a block covers 128 rows and gathers x itself, so 256 gate + 256 up rows are 4 blocks per tile now and 4 with 64 + 64 rows. What is left: 1.34 GB of buffers = ~7 ms at 200 GB/s, plus the SwiGLU launch (< 20 ms in the profile): est. -10..-25 ms/1024 at best, not -30..-60.
-- **First: the time of the SwiGLU launch in the profile.** Together with the ~7 ms below 20 ms: close. Prototype in `bench/mm6/`: half the warps compute 64 `gate` rows and half compute 64 `up` rows on one shared `Bs` (`x`) tile inside the same 24 KB smem (`2 blocks/SM` on K40m). **Stop** if occupancy drops or gain < 20 ms/1024.
-- Optional follow-up (lower priority): reuse unpacked weights across 2-4 tiles for the ~30 hot experts (`est. -15..-30 ms/1024`; unpack is ~6-10 % of `mmid`, watch tail wave imbalance).
-
 ## Change the quality (owner's word first)
 | idea | first check | risk, expected gain |
 |---|---|---|
