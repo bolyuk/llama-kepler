@@ -13,7 +13,7 @@ all closed rows and the old queue: PLAN-OLD.md. Work through the list without as
 | # | item | state |
 |---|---|---|
 | A34 | **two drafts per round: done**, 0137 + 0139-0141, in production: 85 t/s on the mean of ten kinds of text | limits swept again, flat; a third draft token loses 4-5 %; the router inside `kepler_hc_site_q8r<3>` is neutral (RESULTS) |
-| A15 | **context of 256k: done, 0142** (full test passed, 35 of 36 answers right at 240k, prompts 411 t/s, then 68 t/s). Then 400k (owner approved) | open: two drafts at 256k; 400k needs ~4.6 GB of pinned host RAM (calculated from 2.9 at 256k), a smaller indexer cache or more slices |
+| A15 | **context of 256k: done, 0142** (full test passed, 35 of 36 answers right at 240k, prompts 411 t/s, then 68 t/s). Then 400k (owner approved) | open: two drafts at 256k; 400k: code written, not run (`bench/draftctx.diff`, `bench/topk400.diff`, test `bench/ab266.sh`, sizes in TOTEST 2d) |
 | A33 | new upstream base for the whole series | once, before A15 step 2c: 36 conflicts in 21 files on 2026-12-25 |
 | A35 | one level of Strassen-Winograd on the largest cuBLAS SGEMMs of prompts | **closed**: the seven products alone take 6-43 % longer than the whole one (RESULTS) |
 | A21 | `kepler_gemv_q8r_t2_multi` keeps the loop form that nvcc 11.8 compiled wrongly in 0109 | robustness only, no gain; the current build is bit-identical |

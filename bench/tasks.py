@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Task benchmark with exact grading (A29): code, reasoning, Russian, tool calls, questions over several passages at 32k and 98k.
-usage: tasks.py <url> <out.json> [part ...]      parts: code reason russian tools long32 long98 (default: these), long180 long250 more250 (24 other questions at 240k; need -c 261888)
+usage: tasks.py <url> <out.json> [part ...]      parts: code reason russian tools long32 long98 (default: these), long180 long250 more250 (24 other questions at 240k; need -c 261888), long400 (needs -c 409600)
        tasks.py cmp <a.json> <b.json>            paired comparison: what only one of the two runs solved, exact McNemar test
 Every task is made here from fixed seeds, nothing is downloaded. Greedy, thinking on. The score alone says little, compare runs in pairs."""
 import datetime, itertools, json, math, os, random, re, subprocess, sys, tempfile, time, urllib.request
@@ -197,7 +197,7 @@ def tasks(parts):
             yield 'more', f"{('order', 'machine', 'dates', 'count', 'shop', 'string', 'order-ru', 'shop-ru', 'kin-ru')[i % 9]}{i // 9}", {"messages": [{"role": "user", "content": q + (FIN if i % 9 < 6 else FIN_RU)}]}, lambda m, a=a: grade_final(m.get('content') or '', a)
     if 'tools' in parts:
         for i, (q, n, a) in enumerate(ASK): yield 'tools', f"{n or 'none'}{i}", {"messages": [{"role": "user", "content": q}], "tools": TOOLS}, lambda m, n=n, a=a: grade_tool(m, n, a)
-    for part, words, seeds in (('long32', 23500, (1, 2)), ('long98', 71000, (3,)), ('long180', 148000, (4,)), ('long250', 200000, (5,)), ('more250', 200000, (6, 7))):
+    for part, words, seeds in (('long32', 23500, (1, 2)), ('long98', 71000, (3,)), ('long180', 148000, (4,)), ('long250', 200000, (5,)), ('more250', 200000, (6, 7)), ('long400', 318000, (8,))):
         if part in parts:
             for s in seeds:
                 doc, qs = long_doc(random.Random(s), words)

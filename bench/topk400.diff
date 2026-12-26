@@ -1,0 +1,66 @@
+From 4aa7d5ba5e05084a673dbfc49838cfe71634da13 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Sat, 26 Dec 2026 16:08:43 +0000
+Subject: [PATCH 144/144] cuda: one-block top-k for up to 131072 columns
+
+400k tokens are 102400 pools. Above 65536 columns the sample has 4096 of them
+instead of 2048, otherwise 3 % of the rows would keep more columns than fit
+and take the slow path (simulated).
+---
+ ggml/src/ggml-cuda/top-k.cu | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index b343c4ac8..2bdc1184e 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -514,7 +514,7 @@ static __device__ __forceinline__ void top_k_select_smem(const uint32_t * keys,
+     }
+ }
+ 
+-// Rows from 3072 columns on (QSA indexer above ~12k context): one block per row. A sample of at most 2048 columns gives a value
++// Rows from 3072 columns on (QSA indexer above ~12k context): one block per row. A sample of at most 2048 (4096) columns gives a value
+ // that is almost surely a little below the k-th largest, one pass over the row keeps the columns at or above it, and the exact selection
+ // runs on these ~900. Fewer than k or more than 2048 of them (many ties): the row takes the passes over global memory, so the result is
+ // always exact and the same as k_top_k_r16_oneblock. Benchmark: bench/topkdec.cu
+@@ -524,8 +524,7 @@ static __global__ void k_top_k_sampled(const float * __restrict__ src, int * __r
+     constexpr int nwarps     = BLOCK_SIZE / warp_size;
+     constexpr int CAP        = 2048;
+     constexpr int PER        = 8;    // columns per thread and tile
+-    __shared__ uint32_t     keys[CAP];
+-    __shared__ int          cols[CAP];
++    __shared__ uint32_t     keys[2*CAP]; // the sample, then the kept columns with their numbers behind them
+     __shared__ top_k_select st;
+     __shared__ int          wg[nwarps], wt[nwarps];
+ 
+@@ -536,7 +535,9 @@ static __global__ void k_top_k_sampled(const float * __restrict__ src, int * __r
+     int * row_dst = dst + (int64_t) blockIdx.x * k;
+ 
+     // lower bound: the expected rank of the k-th value in the sample plus 4 standard deviations
+-    const int step    = max(8, (ncols + CAP - 1) / CAP);
++    // wider rows need a larger sample, else the bound gets so loose that more than CAP columns pass (2 % of rows at 102400)
++    const int most    = ncols <= 65536 ? CAP : 2*CAP;
++    const int step    = max(8, (ncols + most - 1) / most);
+     const int nsample = ncols / step;
+     const int expect  = k / step;
+     const int srank   = min(nsample, expect + 4 * (int) ceilf(sqrtf((float) expect)) + 4);
+@@ -548,6 +549,7 @@ static __global__ void k_top_k_sampled(const float * __restrict__ src, int * __r
+     const uint32_t low = st.prefix;
+ 
+     // the columns at or above it, in ascending order
++    int * cols = (int *) keys + CAP;
+     int n = 0;
+     for (int tile = 0; tile < ncols; tile += BLOCK_SIZE * PER) {
+         const int c0 = tile + tid * PER;
+@@ -741,7 +743,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+         return;
+     }
+     static const bool kg_topk_wide = [] { const char * e = getenv("KG_TOPK_WIDE"); return e == nullptr || atoi(e) != 0; }();
+-    if (kg_topk == 3 && kg_topk_wide && ncols <= 65536 && GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc) &&
++    if (kg_topk == 3 && kg_topk_wide && ncols <= 131072 && GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc) &&
+             !turing_mma_available(ggml_cuda_info().devices[device].cc)) {
+         if (sampled) {
+             k_top_k_sampled<<<nrows, 512, 0, stream>>>(src0_d, dst_d, ncols, k);
+-- 
+2.39.5
+

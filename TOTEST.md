@@ -34,7 +34,11 @@ Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path 
   - 2b. K/V in host RAM with a 4-way table of cells per layer: **done** at 100k (`patches/0142`, RESULTS "256k, step 2b"). Prompt batches copy the whole layer over the table, in place of a separate buffer.
   - **VRAM at 256k, MiB per card (calculated from the 12094 peak at 100k):** fixed part 11288, indexer 166, draft K/V 154, scores and mask for 256 queries at a time 96, buffer for one layer 136. Up to the limit of 12150 that leaves **~310 for the slots = ~58k cells** in each of the 10 layers. It fits, with no reserve.
   - 2c. **256k** (`-c 261888`): slice scores and mask, RAM limits from the table. Gates: needles at several depths, questions that need several passages (quality past 98k is untested), images, rollbacks past the hot tail, repeated prompts, RAM and VRAM peaks.
-  - 2d. **400k** (`-c 409600`) only after 2c: lift the top-k limit, then the same gates.
+  - 2d. **400k** (`-c 409600`, the model is trained for 1M): code written on 2026-12-26 on top of 0142, compiled only in part (no CUDA here), **not run**; test `bench/ab266.sh`.
+    - `bench/draftctx.diff`, `KG_MTP_CTX=32768`: the draft head gets only the first 1024 and the last 4096 tokens of a prompt, but its cache is as large as that of the target. A full small cache is cut back to its start. Frees (calculated) ~40 MiB per card at 100k, ~130 at 256k, ~215 at 400k.
+    - `bench/topk400.diff`: one-block top-k up to 131072 pools. With the old sample 3 % of the rows would take the slow path at 102400 pools, with 4096 values 0.005 % (`bench/topksim.py`, simulated).
+    - VRAM at 400k against the 12058 MiB of 256k (calculated): indexer +90, scores +36, draft cache -132, so ~12050 with the same 300 MiB table. Pinned host RAM 4.2 GiB. If the peak is too high: `KG_QSA_SLICE=128` frees another ~50.
+    - Gates: 12 questions at ~390k tokens (`tasks.py long400`), no error, at most 12150 MiB; the small draft cache costs at most 0.5 % t/s at 100k.
 
 ## Prompts: Strassen-Winograd (A35)
 - Shapes: 6144 x 1024 x 2048 (3.3-4.0 TFLOPS), 2048 x 1024 x 2048 (2.7-3.4), 4096 x 1024 x 2048 (3.3-3.9). One level saves 1/8 of the products (`0.95 ms` ideal on 6144x1024x2048) and adds 15 additions of quarter matrices (`~294 MiB` FP32 traffic -> `~1.1-1.5 ms` at 200 GB/s, `est.`, so plain out-of-place Strassen likely loses; even fusing A-additions into `q8->F32` unpack leaves `~15-25 ms/1024` ceiling).
