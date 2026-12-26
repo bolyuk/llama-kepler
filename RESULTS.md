@@ -2907,6 +2907,23 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - The draft and the host are not the reason (0.1 ms, and the same draft time in all rows). A second draft costs 6.7 ms when the length does not change.
 - Each graph takes ~1 MiB, and at 100k only ~110 MiB are free: `bench/ab255.sh` measures how many are needed once the pool mask is gone.
 
+### 256k repaired: 180k and 240k prompts in a row, images, rollbacks, no crash (`bench/ab257.sh`, 2026-12-26)
+- `-c 261888 -ub 1024`, one draft with the stock head, images loaded, K/V of the target in host RAM. The crash of `ab254` did not come back: 24 questions at 180k / 240k, 2 aborted requests, restored checkpoints with equal texts, 40 varied and 13 repeated prompts, 30 images. No error, at most 12102 of 12206 MiB, 72 C, ~9 GB of host RAM available.
+
+| tokens in the prompt | right | prompt, t/s (`-ub 512` before) | answers, t/s |
+|---|---|---|---|
+| 179092 | 12 of 12 | 424 (345) | 66-75 |
+| 241956 | **11 of 12** | 405 (334), 10 min | 68-74 |
+
+- The wrong answer: one warehouse read as 42 crates instead of 60, 42 being the number of two others; the other questions got the 60 right. `-ub 512` had 12 of 12. One of 12 does not show whether it is chance or `-ub 1024`; more questions at this depth are needed.
+- **Negative: copying the next layer ahead.** Prompt of 180000 tokens at 417 t/s with it, 427 without, decode equal (72.4 t/s), same text. It goes.
+- Short chats 85.7 / 76.7 / 75.7 t/s (code / English / Russian): the loss of `ab254` is gone.
+- All 12 texts of `bench/grouptest.py` equal those of `ab247`, with K/V in VRAM and in host RAM. They differ from the usual set at 100k because K/V in host RAM use the cell lists at any depth, and the list kernel rounds differently from the dense one below 4096 cells.
+
+### Invalid as a router test, but a finding: texts with up to two drafts are not reproducible (`bench/ab256.sh`, 2026-12-26)
+- The router for 3 tokens did not compile and all four runs used the same binary (0137, 400 graphs). Speed noise between equal runs: ~0.3 %.
+- **The greedy texts of `bench/grouptest.py` differ between these equal runs** with up to two drafts. The rounds of `bench/draftlog.py` were identical in all four. `bench/ab258.sh` repeats three prompts ten times in nine variants to find the part that is not deterministic. No build with two drafts goes into service before this is explained.
+
 ### 0139: 200 captured graphs per card instead of 120: +2.1 % with up to two drafts (`bench/ab255.sh`, 2026-12-26)
 - 0138, head A1, `-c 102400`, 40 prompts x 700, mean of ten kinds of text:
 

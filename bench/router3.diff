@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index b4a2f6636..e1eda323e 100644
+index b4a2f6636..d1c7ef0cc 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
 @@ -2616,7 +2616,8 @@ static int ggml_cuda_try_fuse_hc_site(ggml_backend_cuda_context * cuda_ctx, ggml
@@ -7,8 +7,8 @@ index b4a2f6636..e1eda323e 100644
      static const bool with_router = !getenv("KG_SITE_ROUTER") || atoi(getenv("KG_SITE_ROUTER")) != 0;
      const int  i_router = next(i_pre);
 -    const bool router   = with_router && s.x->ne[1] == 2 && i_router < cgraph->n_nodes && cgraph->nodes[i_router]->op == GGML_OP_MUL_MAT &&
-+    static const int max_tokens = getenv("KG_SITE_ROUTER_N") ? atoi(getenv("KG_SITE_ROUTER_N")) : 3;
-+    const bool router   = with_router && s.x->ne[1] >= 2 && s.x->ne[1] <= std::min(max_tokens, 3) && i_router < cgraph->n_nodes && cgraph->nodes[i_router]->op == GGML_OP_MUL_MAT &&
++    static const int router_n = getenv("KG_SITE_ROUTER_N") ? atoi(getenv("KG_SITE_ROUTER_N")) : 3;
++    const bool router   = with_router && s.x->ne[1] >= 2 && s.x->ne[1] <= std::min(router_n, 3) && i_router < cgraph->n_nodes && cgraph->nodes[i_router]->op == GGML_OP_MUL_MAT &&
          cgraph->nodes[i_router]->src[1]->data == s.pre->data && cgraph->nodes[i_router]->src[0]->ne[1] == 256;
      if (!ggml_cuda_kepler_hc_site(*cuda_ctx, s, ar, router)) {
          return 0;
