@@ -128,7 +128,11 @@ Most optimizations are enabled by default and can be A/B-tested or disabled indi
 | `KG_MTP_SAM` | `1` | Zero-GPU Suffix Automaton drafter alongside 1-step MTP (`0068`, `0097`). `KG_MTP_SAM_MIN` sets min match length (default `12`). |
 | `KG_LOGITS_TOPM` | `64` | Per-card GPU top-M logits transfer for verify (`0054`). Set `0` to copy full rows. |
 | `KG_GRAPH_CACHE` | `1` | Per-`n_tokens` decode graph cache (`0058`). |
-| `KG_GRAPH_MAX_INST` | `120` | Max cached `cudaGraphExec_t` per device (`0076`; `0` = unlimited). |
+| `KG_GRAPH_MAX_INST` | `200` | Max cached `cudaGraphExec_t` per device (`0076`; 120 before `0139`; `0` = unlimited). |
+| `KG_MTP_ADAPT` / `KG_MTP_ADAPT_DOWN` | `0.70` / `0.60` | With `--spec-draft-n-max 2`: probability from which the MTP head drafts a second token, and below which it stops again (`0098`, `0137`). `KG_MTP_ADAPT=0` = always two. |
+| `KG_QSA_COUNTS` | `1` | The sparse attention indexer gets the number of visible pools instead of a mask (`0138`). Only the Kepler kernels take it: set `0` on newer cards. |
+| `KG_QSA_TABLE` | `0` | `1` = always build the table of pool cells, also when the cells are in order (`0138`). |
+| `KG_QSA_SLICE` | `256` | Tokens of a prompt batch that are scored at once (`0138`). `0` = all. |
 
 ---
 
@@ -142,7 +146,7 @@ Documented with full numbers in [`BRIEF.md`](BRIEF.md) and [`RESULTS.md`](RESULT
 - **CPU-relay AllReduce / GDRCopy / wider vectors:** slower or neutral vs in-kernel host-staging polling on 8 KB decode payloads.
 - **Requantizing `q8_0` dense layers to K-quants:** slower on Kepler because integer unpacking costs ~3× the FMAs.
 - **F16 / BF16 decode AllReduce wire:** BF16 failed KLD (`0.026`); FP16 was KLD-clean but only `+0.3–0.5%` end-to-end because K40m is on the critical path.
-- **Multi-step drafters (`DFlash2`, `ngram-mod`, multi-step tuned MTP heads):** acceptance too low on the target model; 3–4 token verify on Kepler costs 1.5–2× a 2-token pass.
+- **Multi-step drafters (`DFlash2`, `ngram-mod`, three or more tokens from an MTP head):** acceptance too low on the target model; 3–4 token verify on Kepler costs 1.5–2× a 2-token pass. A second draft token does pay with a tuned head, but only where the head is sure (`0137`, `0139`).
 
 ---
 

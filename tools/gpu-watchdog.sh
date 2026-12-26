@@ -16,7 +16,7 @@ HANG_POLL=${HANG_POLL:-15}
 UNIT=${UNIT:-llama-server.service}
 SLOTS=${SLOTS:-http://127.0.0.1:8080/slots}
 LOG=${LOG:-/opt/llm/gpu-watchdog.log}
-# Matrix + ntfy via the Grafana-webhook relay on CT125 (best effort, 5 s max) -> the owner learns why the box vanished.
+# Matrix + ntfy via the Grafana webhook relay (best effort, 5 s max) -> the owner learns why the box vanished.
 # Set RELAY in the unit; empty = no alerts, only the log.
 RELAY=${RELAY:-}
 # matched against the path of the executable, not the command line: `journalctl -u llama-server` must survive

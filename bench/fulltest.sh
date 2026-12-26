@@ -1,11 +1,13 @@
 #!/bin/bash
 # The full production test: build of the committed tree, prompt speed, server speed, repeated prompts, short turns, a 98k prompt, restored
 # checkpoints, aborted prompts, exact logits, chat turns, edits, images. Every check has a limit; the last line says PASS or FAIL.
-# On the rig: [MODEL=file] [NMAX=2] bash fulltest.sh [tree]   Helper scripts of bench/ are expected in $R. The server must be stopped, nothing else may use the cards.
+# On the rig: [MODEL=file] [NMAX=2] [BIG=1: 256k, K/V in host RAM, a 240k prompt] bash fulltest.sh [tree]   Helper scripts of bench/ are expected in $R. The server must be stopped, nothing else may use the cards.
 T=${1:-/opt/llm/llama.cpp-master}; C=/opt/llm/cuda-11.8; R=${R:-/opt/llm/tmp/reuse}; U=http://127.0.0.1:8099; L=/tmp/fulltest.log; O=/tmp/fulltest; mkdir -p $O
 cd $T || exit 1
 export PATH=$C/bin:$PATH CUDA_DEVICE_ORDER=PCI_BUS_ID
-FAILS=0
+FAILS=0; CTX=102400; LONG=98000; LIM="75.5 435 66"; X=
+[ -n "$BIG" ] && { CTX=261888; LONG=240000; LIM="74 390 60"; X="KG_KV_HOST=1 KG_KV_SLOT_MIB=300"; }
+read MIN_DEC MIN_PP MIN_DEEP <<< "$LIM"
 check() { # name, value, min or -, max or -
   if awk -v v="$2" -v a="$3" -v b="$4" 'BEGIN { exit !(v ~ /^-?[0-9.]+$/ && (a == "-" || v >= a) && (b == "-" || v <= b)) }'; then s=ok; else s=FAILED; FAILS=$((FAILS+1)); fi
   printf '%-7s %-34s %s (limits %s .. %s)\n' "$s" "$1" "${2:-none}" "$3" "$4"; }
@@ -20,16 +22,16 @@ M="-m ${MODEL:-/opt/llm/models/qwen4/Qwen4-35B-A3B-abliterated-Mix-33G.gguf} -ot
 trap 'kill $mon $pid 2>/dev/null' EXIT
 $B build-rig/bin/llama-bench $M -p 4096 -n 0 -r 3 -b 2048 -ub 1024 2>/dev/null | grep pp > $O/pp.txt
 check "pp4096, t/s" "$(awk -F'|' '{split($(NF-1), a, " "); print a[1]}' $O/pp.txt)" 455 -
-$B build-rig/bin/llama-server $M -a q -c 102400 -ub 1024 --spec-draft-n-ubatch 256 -ctkd q8_0 -ctvd q8_0 -np 1 --no-reasoning-preserve --mmproj /opt/llm/models/qwen4/mmproj/mmproj-F16.gguf --no-mmproj-offload --image-max-tokens 1024 \
+$B $X build-rig/bin/llama-server $M -a q -c $CTX -ub 1024 --spec-draft-n-ubatch 256 -ctkd q8_0 -ctvd q8_0 -np 1 --no-reasoning-preserve --mmproj /opt/llm/models/qwen4/mmproj/mmproj-F16.gguf --no-mmproj-offload --image-max-tokens 1024 \
   --spec-type draft-mtp --spec-draft-n-max ${NMAX:-1} --host 127.0.0.1 --port 8099 > $L 2>&1 & pid=$!
 for i in $(seq 1 400); do curl -sf $U/health > /dev/null && break; kill -0 $pid 2>/dev/null || break; sleep 1; done
 run() { n=$1; shift; timeout 1800 python3 "$@" > $O/$n.txt 2>&1; }
-run head  $R/head_test.py $U head;       check "decode, t/s" "$(grep TOTAL $O/head.txt | grep -oE '[0-9.]+ t/s' | cut -d' ' -f1)" 75.5 -
+run head  $R/head_test.py $U head;       check "decode, t/s" "$(grep TOTAL $O/head.txt | grep -oE '[0-9.]+ t/s' | cut -d' ' -f1)" $MIN_DEC -
 run crash $R/crash2.py $U;               check "repeated prompts answered" "$(grep -c ' t/s ' $O/crash.txt)" 13 13
 run turn  $R/turnfix.py $U 3000;         check "turn of 15 new tokens, ms" "$(sed -n 2p $O/turn.txt | grep -oE 'prompt [0-9]+' | cut -d' ' -f2)" - 350
-run long  $R/longtest.py 98000 $U;       check "98k prompt, t/s" "$(grep -oE '\([0-9]+ t/s\)' $O/long.txt | tr -dc '0-9')" 435 -
+run long  $R/longtest.py $LONG $U;       check "long prompt ($LONG), t/s" "$(grep -oE '\([0-9]+ t/s\)' $O/long.txt | tr -dc '0-9')" $MIN_PP -
                                          check "needle found" "$(grep -c 'found: True' $O/long.txt)" 1 1
-                                         check "decode after 98k, t/s" "$(grep -oE 'at [0-9.]+ t/s' $O/long.txt | head -1 | cut -d' ' -f2)" 66 -
+                                         check "decode after it, t/s" "$(grep -oE 'at [0-9.]+ t/s' $O/long.txt | head -1 | cut -d' ' -f2)" $MIN_DEEP -
 run ckpt  $R/ckpt.py $U;                 check "restored checkpoints, same text" "$(grep -E 'changed last|back two' $O/ckpt.txt | sed -n '1p;4p' | awk '{print $NF}' | sort -u | wc -l)" 1 1
 run abort $R/cancel.py $U;               check "aborted prompts, same text" "$(grep -c 'texts equal' $O/abort.txt)" 1 1
 run exact $R/exact.py $U;                check "logprobs reported" "$(grep -c '(75) last -' $O/exact.txt)" 1 1

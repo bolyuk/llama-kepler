@@ -152,6 +152,8 @@ Closed items moved out of PLAN.md (open work stays there). Numbers and negatives
 - 2026-12-25: **0128** last block of the target skipped where the draft head reads nothing (24k-50k prompts +2..3 %).
 - 2026-12-25: **0129** hyper-connections of a prompt split over the cards by tokens (+3 %, 98k prompt 453 t/s).
 - 2026-12-25: **0130** lm_head sketch with 64 candidates as documented (A23), joint KLD again (A24), wait for the target before deferred draft rows (A25), n_kv steps of 4096.
+- 2026-12-26: **0137** second draft token with the tuned head A1 where the head is sure, **0138** the indexer needs no mask and no table of pool cells (+1.6 % in decode at 96k),
+  **0139** 200 captured graphs per card (+2.1 % with up to two drafts). 0137 passed the full test. For 0131-0136 see `patches/` and RESULTS.
 - 2026-12-24: **0107** expert kernels with x in registers and a shorter decode: 24.8 -> 24.0 ms per round, 70.9 -> 72.6 t/s. **0106** sync for draft decodes that nobody reads.
 - 2026-12-24: **0105** one launch per hyper-connection site (AllReduce + hc_post + norm + hc_down + hc_up + hc_pre), 2-token batches: 70.1 -> 70.8 t/s, identical texts.
   Negative the same night: hc chain split between the cards, MTP head A1 (RESULTS).

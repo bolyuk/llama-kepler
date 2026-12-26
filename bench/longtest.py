@@ -2,7 +2,7 @@ import hashlib, json, sys, time, urllib.request, glob
 U = sys.argv[2] if len(sys.argv) > 2 else "http://127.0.0.1:8080"
 def post(p, b, t=1500): return json.load(urllib.request.urlopen(urllib.request.Request(U + p, json.dumps(b).encode(), {"Content-Type": "application/json"}), timeout=t))
 target = int(sys.argv[1])
-src = "".join(open(f, errors="replace").read() for f in sorted(glob.glob("/opt/llm/llama.cpp-master/src/llama-*.cpp"))[:12])
+F = sorted(glob.glob("/opt/llm/llama.cpp-master/src/llama-*.cpp")); src = "".join(open(f, errors="replace").read() for f in (F if target > 100000 else F[:12]))
 toks = post("/tokenize", {"content": src[:target*6]})["tokens"][:target]
 txt = post("/detokenize", {"tokens": toks})["content"]
 mid = len(txt)//3
