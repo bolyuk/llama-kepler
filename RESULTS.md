@@ -2931,7 +2931,19 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 | VRAM at the end, MiB | 12071 / 12085 | 11859 / 11873 | 11667 / 11681 |
 
 - **All 14 texts are identical.** ~0.2-0.5 ms per round instead of the limit of 5 ms. Step passed.
-- The prompts pay ~22 ms per 1024 tokens at 24k already, where the copy of the cells is only ~2 ms per layer, and ~100 at 96k: the writes of new cells to the RAM byte by byte and the copy. Not looked at closer yet.
+- The prompts pay ~80 ms per 1024 tokens at 24k and ~110 at 96k (from the speeds). The copy of the cells explains ~12 and ~47 of it (calculated), so ~65 ms are the writes of the new cells to the RAM, single bytes over PCIe. Next step: write them through VRAM.
+
+### 256k, first run: 36 of 36 answers right, 64-72 t/s at 240k (`bench/ab251.sh`, 2026-12-26)
+- `-c 261888 -ub 512`, K/V of the target in host RAM, table of 300 MiB, one draft with the stock head. Questions over several documents of one long text (`bench/tasks.py`), 12 per depth:
+
+| tokens in the prompt | right | prompt, t/s | answers, t/s |
+|---|---|---|---|
+| 86038 | 12 of 12 | 373 | 70-78 |
+| 179092 | 12 of 12 | 345 | 65-73 |
+| 241956 | 12 of 12 | 334 (12 min) | 64-72 |
+
+- No error, 12096 of 12206 MiB at most, 71 C after the answers. Host: 2.6 GB used by processes, ~10 GB available.
+- `-ub 512` because of the VRAM; at 100k `-ub 1024` is ~20 % faster on prompts. Still open: images, rollbacks and repeated prompts at this size.
 
 ### Closed: gate + up + SwiGLU in one prompt kernel (A37, 2026-12-26)
 - The SwiGLU launch takes 7.6 ms per 1024 tokens (profile of 0136), its buffers ~7 ms (calculated): 15 ms of 2165 at best, below the limit of 20.

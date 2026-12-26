@@ -1,5 +1,6 @@
 # What does a change between one and two drafts cost? round times by the rounds before (bench/roundtime.diff, roundtime.py), head A1, rule of 0137
 cd /opt/llm/llama.cpp-master; C=/opt/llm/cuda-11.8; export PATH=$C/bin:$PATH; R=/opt/llm/tmp/reuse; Q=/opt/llm/models/qwen4; U=http://127.0.0.1:8099
+git checkout -q -- .; rm -f ggml/src/ggml-cuda/kepler-kvtier.cu ggml/src/ggml-cuda/kepler-kvtier.cuh; cmake build-rig > /dev/null # ab251 leaves bench/kvtier.diff in the tree
 [ -z "$(git status --short -uno)" ] || { echo "tree not clean"; echo QDONE; exit 1; }
 git apply /opt/llm/tmp/i8r/roundtime.diff && cmake --build build-rig -j4 --target llama-server 2>&1 | grep -E " error|rror:|Built target llama-server$"
 export LD_LIBRARY_PATH=$PWD/build-rig/bin:$C/targets/x86_64-linux/lib

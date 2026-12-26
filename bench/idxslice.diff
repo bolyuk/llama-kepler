@@ -1,0 +1,449 @@
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 8f2174dfb..9dfcc4f0c 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12950,7 +12950,7 @@ void ggml_compute_forward_lightning_indexer(
+     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+     GGML_ASSERT(   q->type == GGML_TYPE_F32);
+     GGML_ASSERT(   w->type == GGML_TYPE_F32);
+-    GGML_ASSERT(   m->type == GGML_TYPE_F16);
++    GGML_ASSERT(   m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
+ 
+     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
+     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
+@@ -12996,6 +12996,7 @@ void ggml_compute_forward_lightning_indexer(
+         for (int t = 0; t < n_tokens; ++t) {
+             const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
+             const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
++            const int           n_seen = m->type == GGML_TYPE_I32 ? *(const int32_t *) m_row : -1;
+             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
+             for (int ik = ir0; ik < ir1; ++ik) {
+                 char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
+@@ -13014,7 +13015,7 @@ void ggml_compute_forward_lightning_indexer(
+                     score += MAX(qk, 0.0f) * w_row[h];
+                 }
+                 // apply mask
+-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
++                dst_row[ik] = n_seen >= 0 ? (ik < n_seen ? score : -INFINITY) : score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+             }
+         }
+     }
+diff --git a/ggml/src/ggml-cuda/kepler-qsa.cu b/ggml/src/ggml-cuda/kepler-qsa.cu
+index ac4f84adc..5e71eb22a 100644
+--- a/ggml/src/ggml-cuda/kepler-qsa.cu
++++ b/ggml/src/ggml-cuda/kepler-qsa.cu
+@@ -547,6 +547,7 @@ static __global__ void __launch_bounds__(32*KI_W, 6) kepler_qsa_index_f16(
+     }
+     const float w = __ldg((const float *) (W + t*nbw1) + h);
+     const half * m = (const half *) (M + t*nbm1);
++    const int n_seen = nbm1 == 4 ? *(const int *) m : -1; // visible keys of the token instead of a mask
+     float      * d = (float *) (dst + t*nb1);
+ 
+     const int k0 = blockIdx.x*KI_KV;
+@@ -579,7 +580,7 @@ static __global__ void __launch_bounds__(32*KI_W, 6) kepler_qsa_index_f16(
+         r += __shfl_xor(r, 1);
+         r += __shfl_xor(r, 2);
+         if (live && kk + k < n_key) {
+-            d[kk + k] = r + __half2float(__ldg(m + kk + k));
++            d[kk + k] = n_seen >= 0 ? (kk + k < n_seen ? r : -INFINITY) : r + __half2float(__ldg(m + kk + k));
+         }
+     }
+ }
+@@ -613,6 +614,7 @@ static __global__ void __launch_bounds__(32*KI_W, T == 4 ? 4 : 6) kepler_qsa_ind
+     const int t1 = min(t, n_token - 1);
+     const float w = __ldg((const float *) (W + t1*nbw1) + h);
+     const half * m = (const half *) (M + t1*nbm1);
++    const int n_seen = nbm1 == 4 ? *(const int *) m : -1;
+     float      * d = (float *) (dst + t1*nb1);
+ 
+     const int k0 = (blockIdx.x*KI_W + (threadIdx.x >> 5))*warp_keys;
+@@ -645,7 +647,7 @@ static __global__ void __launch_bounds__(32*KI_W, T == 4 ? 4 : 6) kepler_qsa_ind
+         r += __shfl_xor(r, 1);
+         r += __shfl_xor(r, 2);
+         if (live && kk + k < n_key) {
+-            d[kk + k] = r + __half2float(__ldg(m + kk + k));
++            d[kk + k] = n_seen >= 0 ? (kk + k < n_seen ? r : -INFINITY) : r + __half2float(__ldg(m + kk + k));
+         }
+     }
+ }
+@@ -658,7 +660,7 @@ bool ggml_cuda_kepler_qsa_index_supported(const ggml_tensor * dst, int cc) {
+     const ggml_tensor * w = dst->src[2];
+     const ggml_tensor * m = dst->src[3];
+     return on && GGML_CUDA_CC_IS_NVIDIA(cc) && cc < 500 && k->type == GGML_TYPE_F16 && q->ne[0] == KI_D && q->ne[1] == KI_NH &&
+-        (q->ne[2] >= 64 || (dec && q->ne[2] <= 4)) && q->ne[3] == 1 && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && k->nb[2] % 8 == 0 &&
++        (q->ne[2] >= 64 || (dec && q->ne[2] <= 4) || m->type == GGML_TYPE_I32) && (m->type == GGML_TYPE_F16 || m->nb[1] == 4) && q->ne[3] == 1 && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && k->nb[2] % 8 == 0 &&
+         (uintptr_t) q->data % 16 == 0 && (uintptr_t) k->data % 8 == 0 && m->ne[1] >= q->ne[2] && w->ne[1] >= q->ne[2];
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
+index 59fc21ab8..af699b3df 100644
+--- a/ggml/src/ggml-cuda/lightning-indexer.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer.cu
+@@ -511,7 +511,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+     GGML_ASSERT(dst->type == GGML_TYPE_F32);
+     GGML_ASSERT(  q->type == GGML_TYPE_F32);
+     GGML_ASSERT(  w->type == GGML_TYPE_F32);
+-    GGML_ASSERT(  m->type == GGML_TYPE_F16);
++    GGML_ASSERT(  m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
+ 
+     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
+     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
+@@ -555,6 +555,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+         ggml_cuda_kepler_qsa_index(ctx, dst);
+         return;
+     }
++    GGML_ASSERT(m->type == GGML_TYPE_F16);
+ 
+     if (n_embd == 128 && n_head == 64) {
+         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
+@@ -716,8 +717,6 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+ }
+ 
+ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) {
+-    GGML_UNUSED(device);
+-
+     const ggml_tensor * q = dst->src[0];
+     const ggml_tensor * k = dst->src[1];
+     const ggml_tensor * w = dst->src[2]; // weights
+@@ -737,6 +736,9 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst)
+     if (neq0 != 128) {
+         return false;
+     }
++    if (m->type == GGML_TYPE_I32) { // the number of visible keys instead of a mask: only the kernels of kepler-qsa.cu
++        return ggml_cuda_kepler_qsa_index_supported(dst, ggml_cuda_info().devices[device].cc);
++    }
+ 
+     if (neq1 != 64 && neq1 != 32 && neq1 != 16 && neq1 != 4) {
+         return false;
+diff --git a/ggml/src/ggml-cuda/top-k-mask.cu b/ggml/src/ggml-cuda/top-k-mask.cu
+index 727757980..2a0854a7d 100644
+--- a/ggml/src/ggml-cuda/top-k-mask.cu
++++ b/ggml/src/ggml-cuda/top-k-mask.cu
+@@ -417,7 +417,7 @@ static __global__ void top_k_lists_kernel(
+     if (tid < n_top) {
+         const int32_t p = top_k[ir*sk1 + tid];
+         if (p >= 0 && p < n_pick && score[ir*ss1 + p] > -INFINITY) {
+-            c = blocks[p];
++            c = blocks ? blocks[p] : make_int4(4*p, 4*p + 1, 4*p + 2, 4*p + 3);
+         }
+     }
+     const bool k0 = c.x >= 0 && c.x < n_kv;
+@@ -481,10 +481,10 @@ static void top_k_lists_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     const dim3 grid_dims(ggml_nrows(dst), 1, 1);
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+     ggml_cuda_kernel_launch(top_k_lists_kernel<block_size>, launch_params,
+-            (const int32_t *) top_k->data, (const float *) score->data, (const int4 *) blocks->data, (const int32_t *) extra->data,
++            (const int32_t *) top_k->data, (const float *) score->data, blocks->ne[1] == score->ne[0] ? (const int4 *) blocks->data : nullptr, (const int32_t *) extra->data,
+             (int32_t *) dst->data,
+             (int) dst->ne[0], (int) ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0),
+-            (int) top_k->ne[0], (int) blocks->ne[1], (int) extra->ne[0],
++            (int) top_k->ne[0], (int) score->ne[0], (int) extra->ne[0],
+             (int) (top_k->nb[1]/sizeof(int32_t)), (int) (score->nb[1]/sizeof(float)), (int) (extra->nb[1]/sizeof(int32_t)));
+ }
+ 
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 19c258010..6036b7573 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6691,9 +6691,10 @@ struct ggml_tensor * ggml_lightning_indexer(
+ 
+     GGML_ASSERT(       q->type == GGML_TYPE_F32);
+     GGML_ASSERT( weights->type == GGML_TYPE_F32);
+-    GGML_ASSERT(    mask->type == GGML_TYPE_F16);
++    // I32 [1, n_batch]: every query sees only that many of the first keys, the same as a mask of 0 and then -inf
++    GGML_ASSERT(    mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32);
+     GGML_ASSERT(      q->ne[0] == k->ne[0]);
+-    GGML_ASSERT(   mask->ne[0] == k->ne[2]);
++    GGML_ASSERT(   mask->ne[0] == (mask->type == GGML_TYPE_I32 ? 1 : k->ne[2]));
+     GGML_ASSERT(      q->ne[1] == weights->ne[0]);
+     GGML_ASSERT(      k->ne[1] == 1);
+     GGML_ASSERT(   mask->ne[1] == q->ne[2]);
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index e0c203045..f394e0a42 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -508,6 +508,7 @@ struct llama_memory_hybrid_idx::kpool_layout {
+         uint32_t  strm    = 0; // Stream holding this sequence's cells
+         std::vector<std::pair<llama_pos, uint32_t>> cells; // Position and stream local cell pairs, sorted by position.
+         std::vector<uint32_t> pools;
++        size_t n_same = 0; // the first n_same entries of cells lie in the cells 0, 1, 2, ...
+ 
+         // Where the pool scan stopped, so an append resumes instead of starting over.
+         size_t j_next = 0;
+@@ -589,6 +590,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
+             if (stale != POS_CLEAN) {
+                 const auto cut = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(stale, uint32_t(0)));
+                 sq.cells.erase(cut, sq.cells.end());
++                sq.n_same = std::min(sq.n_same, sq.cells.size());
+                 while (!sq.pools.empty() && sq.pools.back() + kpool > sq.cells.size()) {
+                     sq.pools.pop_back();
+                 }
+@@ -596,6 +598,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
+             }
+             auto it = stale == POS_CLEAN ? sp.upper_bound(sq.cells.back()) : sp.lower_bound(std::make_pair(stale, uint32_t(0)));
+             for (; it != sp.end(); ++it) {
++                sq.n_same += sq.n_same == sq.cells.size() && it->second == sq.n_same;
+                 sq.cells.push_back(*it);
+             }
+             keep = sq.cells.size() == sp.size();
+@@ -604,6 +607,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
+         // a new sequence, an edit at or before pos_min, or cells that do not match: group the whole sequence again
+         if (!keep) {
+             sq.cells.assign(sp.begin(), sp.end());
++            for (sq.n_same = 0; sq.n_same < sq.cells.size() && sq.cells[sq.n_same].second == sq.n_same; ++sq.n_same) {}
+             sq.pools.clear();
+             sq.j_next  = 0;
+             sq.pos_min = sp.empty() ? 0 : sp.begin()->first;
+@@ -962,6 +966,11 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
+     return kpool_cur().n_pool_g;
+ }
+ 
++bool llama_memory_hybrid_idx_context::kpool_in_place() const {
++    const auto & sq = mem->kpool_layout_get().seqs[0];
++    return is_compact() && sq.n_same == sq.cells.size();
++}
++
+ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
+     return kpool_cur().n_new_g;
+ }
+@@ -997,9 +1006,15 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+ 
+     GGML_ASSERT(n_pool == st.n_pool_g && n_pool >= kpool_pad(st.n_pool_ub));
+     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
+-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
++    // I32: the number of visible pools per token, they are the first ones of the only sequence
++    const bool counts = select && pool_mask->type == GGML_TYPE_I32;
++    GGML_ASSERT(pool_mask->ne[0] == (pool_mask->type == GGML_TYPE_I32 ? 1 : (int64_t) n_pool) && pool_mask->ne[1] == (int64_t) n_tokens);
++    GGML_ASSERT(!counts || (by_order && is_compact() && sel_mask == nullptr));
+     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
+-    GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
++    // one column: pool p has the cells kpool*p .. kpool*p + kpool - 1, no table
++    const bool in_place = pool_idxs->ne[1] == 1 && n_pool > 1;
++    GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && (in_place || pool_idxs->ne[1] == (int64_t) n_pool));
++    GGML_ASSERT(!in_place || ((counts || !select) && kpool_in_place()));
+     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
+     GGML_ASSERT(ggml_nelements(new_pool_idxs) == (int64_t) kpool*n_new_g);
+     // the graph always scatters the fresh pooled keys back into the cache, see build_qsa_sel
+@@ -1090,7 +1105,31 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+ 
+     uint32_t i_new  = 0;
+     uint32_t ip_all = 0;
+-    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
++    if (in_place) {
++        // only the pools of the new tokens: the loop over all of them takes longer than the upload of its table
++        const auto & sq = lay.seqs[0];
++        for (size_t pi = *std::min_element(rank.begin(), rank.end())/kpool; pi < sq.pools.size(); ++pi) {
++            if (st.is_new[pi] != st.generation) {
++                continue;
++            }
++            GGML_ASSERT(i_new < n_new && sq.pools[pi] == pi*kpool);
++            for (uint32_t k = 0; k < kpool; ++k) {
++                GGML_ASSERT(mem->raw_has(pi*kpool + k) && "a pool lost its raw indexer keys");
++                nidx[(size_t) i_new*kpool + k] = (int32_t) ((pi*kpool + k) % cinfo.n_raw);
++            }
++            nrep[i_new] = (int64_t) pi;
++            if (npos != nullptr) {
++                const auto & e = mem->get_mem_idx()->get_cells(0).ext_get(sq.cells[pi*kpool].second);
++                npos[0*n_new_g + i_new] = sq.cells[pi*kpool].first;
++                npos[1*n_new_g + i_new] = e.y;
++                npos[2*n_new_g + i_new] = e.x;
++                npos[3*n_new_g + i_new] = sq.cells[pi*kpool].first;
++            }
++            ++i_new;
++        }
++        ip_all = st.n_pool_real;
++    }
++    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ && !in_place; ++s) {
+         const auto & sq = lay.seqs[s];
+         seq_pool_start[s] = (uint32_t) pool_end.size();
+ 
+@@ -1146,7 +1185,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+         }
+     }
+     GGML_ASSERT(i_new == n_new);
+-    GGML_ASSERT(ip_all == st.n_pool_real && pool_end.size() == st.n_pool_ub);
++    GGML_ASSERT(ip_all == st.n_pool_real && (in_place || pool_end.size() == st.n_pool_ub));
+ 
+     // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
+     // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
+@@ -1175,7 +1214,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+     }
+ 
+     const uint32_t n_pool_real = (uint32_t) pool_end.size();
+-    for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
++    for (uint32_t ip = n_pool_real; ip < n_pool && !in_place; ++ip) {
+         pcell[ip] = compact ? 0 : (int32_t) dummy_cell; // pool_cells always addresses the K storage
+         for (uint32_t k = 0; k < kpool; ++k) {
+             pidx[(size_t) ip*kpool + k] = sentinel;
+@@ -1210,7 +1249,12 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+             }
+         }
+     };
+-    if (pool_mask->type == GGML_TYPE_F16) {
++    if (counts) {
++        const uint32_t n_all = (uint32_t) lay.seqs[0].pools.size();
++        for (uint32_t i = 0; i < n_tokens; ++i) {
++            ((int32_t *) pool_mask->data)[i] = (int32_t) std::min(n_all, (uint32_t) ((rank[i] + 1)/kpool));
++        }
++    } else if (pool_mask->type == GGML_TYPE_F16) {
+         fill_mask((ggml_fp16_t *) pool_mask->data);
+     } else {
+         fill_mask((float *) pool_mask->data);
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index 874fa3b97..b2f40d097 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -232,6 +232,8 @@ public:
+     uint32_t get_n_stream() const;
+ 
+     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
++    // compact storage, and every token of the sequence lies in the cell of its rank: the pools need no table of their cells
++    bool kpool_in_place() const;
+     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
+     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index f6c592eeb..86392c4a0 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -924,6 +924,7 @@ public:
+         res &= n_new             == mctx->get_n_kpool_new();
+         res &= n_group           == sel_group(params.cparams, params.ubatch);
+         res &= lists             == sel_lists(params.cparams, params.ubatch, n_kv, n_sel);
++        res &= in_place          == pools_in_place(mctx, lists);
+ 
+         return res;
+     }
+@@ -965,6 +966,10 @@ public:
+     uint32_t n_kv  = 0;
+     uint32_t n_group = 0; // see sel_group
+     bool     lists   = false; // see sel_lists
++    bool     in_place = false; // see pools_in_place
++
++    struct part { int64_t beg, n; ggml_tensor * mask, * tail; };
++    std::vector<part> parts; // tokens whose pools are scored and selected at once, for the lists
+ 
+     // Kepler: one compact cell list per token and no mask at all (the mask over the cache is 1 MiB per 1k cells with 512 tokens).
+     // KG_QSA_LISTS=0: the mask. With only a few times more cells than the selection the dense kernel over the mask is faster. The limits
+@@ -974,6 +979,16 @@ public:
+         static const bool on = !getenv("KG_QSA_LISTS") || atoi(getenv("KG_QSA_LISTS")) != 0;
+         return on;
+     }
++    // KG_QSA_COUNTS=0: the mask of the pools
++    static bool counts_enabled() {
++        static const bool on = !getenv("KG_QSA_COUNTS") || atoi(getenv("KG_QSA_COUNTS")) != 0;
++        return on;
++    }
++    // pool p has the cells kpool*p, ...: no table of the cells, 16 bytes per pool and evaluation. KG_QSA_TABLE=1: always the table
++    static bool pools_in_place(const llama_memory_hybrid_idx_context * mctx, bool lists) {
++        static const bool table = getenv("KG_QSA_TABLE") && atoi(getenv("KG_QSA_TABLE")) != 0;
++        return !table && lists && counts_enabled() && mctx->kpool_in_place();
++    }
+     static float limit(uint32_t n_tokens) {
+         static const float dec = getenv("KG_QSA_LISTS_DEC") ? atof(getenv("KG_QSA_LISTS_DEC")) : 1.9f;
+         static const float mid = getenv("KG_QSA_LISTS_MID") ? atof(getenv("KG_QSA_LISTS_MID")) : 4.0f;
+@@ -997,8 +1012,16 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+ 
+     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+-    inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
++    inp->n_kv  = mctx_idx->get_n_kv();
++    // the top blocks plus the tail
++    inp->n_sel   = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
++    inp->lists   = llm_graph_input_kpool::sel_lists(cparams, ubatch, inp->n_kv, inp->n_sel);
++
++    inp->in_place = llm_graph_input_kpool::pools_in_place(mctx_hyb, inp->lists);
++    inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->in_place ? 1 : n_pool);
++    // one sequence with its pools in order: a token sees the first n of them, so n replaces the mask (50 MiB per 100k cells and 1024 tokens)
++    inp->pool_mask  = mctx_hyb->is_compact() && llm_graph_input_kpool::counts_enabled() ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_tokens) :
++                                                         ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
+     ggml_set_input(inp->pool_cells);
+     ggml_set_input(inp->pool_idxs);
+@@ -1015,12 +1038,21 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+         ggml_build_forward_expand(gf, inp->tail_idxs);
+     }
+ 
+-    inp->n_kv  = mctx_idx->get_n_kv();
+     inp->n_new = mctx_hyb->get_n_kpool_new();
+-    // the top blocks plus the tail
+-    inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+-    inp->lists   = llm_graph_input_kpool::sel_lists(cparams, ubatch, inp->n_kv, inp->n_sel);
++
++    // the scores of a prompt batch take 4 bytes per token and pool: select for n_slice tokens at a time
++    static const int64_t n_slice = getenv("KG_QSA_SLICE") ? atoi(getenv("KG_QSA_SLICE")) : 256;
++    const int64_t n_part = inp->lists && n_slice > 0 ? n_slice : (int64_t) n_tokens;
++    for (int64_t i = 0; i < n_tokens; i += n_part) {
++        const int64_t n = std::min<int64_t>(n_part, n_tokens - i);
++        ggml_tensor * m = inp->pool_mask, * t = inp->tail_idxs;
++        if (n < n_tokens) { // shared by the layers, each view of a host input is a separate upload
++            m = ggml_view_2d(ctx0, m, m->ne[0], n, m->nb[1], i*m->nb[1]);
++            t = ggml_view_2d(ctx0, t, t->ne[0], n, t->nb[1], i*t->nb[1]);
++        }
++        inp->parts.push_back({ i, n, m, t });
++    }
+ 
+     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
+     ggml_set_input(inp->new_pool_idxs);
+@@ -1084,7 +1116,8 @@ static ggml_tensor * qsa_top_k_rows(
+     GGML_ASSERT(blocks->type == GGML_TYPE_I32 && extra->type == GGML_TYPE_I32);
+     GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
+     GGML_ASSERT(extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]);
+-    GGML_ASSERT(blocks->ne[1] == score->ne[0] && blocks->ne[2] == 1 && blocks->ne[3] == 1);
++    // blocks with one column: block p has the cells n*p .. n*p + n - 1, n = blocks->ne[0] (only for n_group 0)
++    GGML_ASSERT((blocks->ne[1] == score->ne[0] || (blocks->ne[1] == 1 && n_group == 0)) && blocks->ne[2] == 1 && blocks->ne[3] == 1);
+     GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
+     // a group marks its rows in the bits of one 32-bit word per pick
+     // n_group 0: compact lists that end with their length, for ggml_flash_attn_ext_rows without a mask
+@@ -1226,10 +1259,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+     // which is the lightning indexer with every head weight set to that scale
+     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
++    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
++
++    // keep the cells of the live picked pools and the tail
++    if (inp_kpool->lists) {
++        GGML_ASSERT(sel_rows != nullptr);
++        ggml_tensor * rows = nullptr; // [n_sel + 1, n_tokens]
++        for (const auto & p : inp_kpool->parts) {
++            ggml_tensor * qp = p.n == n_tokens ? q       : ggml_view_3d(ctx0, q, idx_dim, n_idx_h, p.n, q->nb[1], q->nb[2], p.beg*q->nb[2]);
++            ggml_tensor * wp = p.n == n_tokens ? weights : ggml_view_2d(ctx0, weights, n_idx_h, p.n, weights->nb[1], p.beg*weights->nb[1]);
++            ggml_tensor * score = ggml_lightning_indexer(ctx0, qp, pooled, wp, p.mask);
++            cb(score, "indexer_score", il);
++            ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool);
++            cb(top_k, "indexer_top_k", il);
++            ggml_tensor * part = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, p.tail,
++                    inp_kpool->n_kv, inp_kpool->n_sel + 1, 0, GGML_TYPE_I32);
++            rows = rows ? ggml_concat(ctx0, rows, part, 1) : part;
++        }
++        *sel_rows = rows;
++        cb(*sel_rows, "indexer_sel_rows", il);
++        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
++        return nullptr;
++    }
++
+     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+     cb(score, "indexer_score", il);
+ 
+-    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+     cb(top_k, "indexer_top_k", il);
+ 
+@@ -1238,15 +1293,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+ 
+     // keep the cells of the live picked pools and the tail, -inf elsewhere
+     // all retained cells are in the token's sequence, so the kq_mask is not needed
+-    if (inp_kpool->lists) {
+-        GGML_ASSERT(sel_rows != nullptr);
+-        *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+-                inp_kpool->n_kv, inp_kpool->n_sel + 1, 0, GGML_TYPE_I32); // [n_sel + 1, n_tokens]
+-        cb(*sel_rows, "indexer_sel_rows", il);
+-        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
+-        return nullptr;
+-    }
+-
+     if (inp_kpool->n_group > 0) {
+         GGML_ASSERT(sel_rows != nullptr);
+         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);

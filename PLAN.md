@@ -13,7 +13,7 @@ all closed rows and the old queue: PLAN-OLD.md. Work through the list without as
 | # | item | state |
 |---|---|---|
 | A34 | **two drafts per round: works since 0137** with the head A1, +5 % on average over ten kinds of text (RESULTS) | open: why a second draft costs 9-10 ms on prose and only 6.6 with always two (`bench/ab252.sh`); then sweep the limits again. Next: fuse the router into `kepler_hc_site_q8r<3>` (est. -0.20 ms per 3-token round) |
-| A15 | **context of 256k**, then 400k (owner approved) | steps 1 and 2b passed at 100k (same texts, -1 % decode, -4..-5 % prompts); first run at 256k in `bench/ab251.sh`. Next: step 2c (slice the scores and the mask for `-ub 1024`), the prompt path, rollbacks and images, then a proper patch |
+| A15 | **context of 256k**, then 400k (owner approved) | runs: 36 of 36 answers right up to 240k tokens, 64-72 t/s there, prompts 334-373 t/s with `-ub 512` (RESULTS). Next: step 2c (slice the scores and the mask for `-ub 1024`), the prompt path, rollbacks and images, then a proper patch |
 | A33 | new upstream base for the whole series | once, before A15 step 2c: 36 conflicts in 21 files on 2026-12-25 |
 | A35 | one level of Strassen-Winograd on the largest cuBLAS SGEMMs of prompts | revised est.: plain out-of-place likely loses (~294 MiB additions > 0.95 ms FLOP saving; ~15-25 ms ceiling even fused with q8 unpack); quick 30-min bench to confirm or close |
 | A21 | `kepler_gemv_q8r_t2_multi` keeps the loop form that nvcc 11.8 compiled wrongly in 0109 | robustness only, no gain; the current build is bit-identical |
