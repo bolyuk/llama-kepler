@@ -3,7 +3,7 @@
 Single-model project: anything that helps only this model is in scope. Numbers and negatives: RESULTS.md; patch log: DONE.md; how to check an idea: TOTEST.md;
 all closed rows and the old queue: PLAN-OLD.md. Work through the list without asking between items (owner); push after each finished item. "est." = not measured.
 
-## Status (2026-12-26, patches up to 0139)
+## Status (2026-12-26, patches up to 0140)
 - 77.3 t/s, 22.7 ms per round; prompts 473 t/s, a full 98k prompt 453 t/s, then 69-73 t/s; edits and copies 106-115 t/s; back to an 86k chat in 3 s.
 - 0137 with the head A1 and up to two drafts: code, JSON, maths +4-9 %, prose -0.4..+2 %, but -2 % on the six standard prompts (RESULTS).
 - 0136 (stock head, one draft) and 0137 (A1, two) passed the full test (`bench/fulltest.sh`). Production still runs 0109, which can abort on a repeated prompt; the deployment waits for the owner's word.

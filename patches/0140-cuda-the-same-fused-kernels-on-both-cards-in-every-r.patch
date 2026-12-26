@@ -1,0 +1,163 @@
+From adaf85bde536ae111ec077ee75ebe4885a0fd965 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Sat, 26 Dec 2026 11:39:14 +0000
+Subject: [PATCH] cuda: the same fused kernels on both cards in every round
+
+A round that is evaluated directly or captured launched the pending
+AllReduce of the other card at once, as a plain kernel. That card then ran
+its unfused kernels, which round differently from the fused one, so a
+greedy text depended on which rounds had been captured before.
+
+Now only the data and the flags of the pending reduction are sent. It stays
+pending and is fused like in every other round, and its graph is not
+captured twice. KG_AR_PRESEND=0: as before.
+---
+ ggml/src/ggml-cuda/allreduce.cu  | 41 ++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/allreduce.cuh | 17 +++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu  | 10 ++++----
+ 3 files changed, 64 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index feb74b19e..94bb85e15 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -464,6 +464,44 @@ void ggml_cuda_ar_flush_pending_except(int device_except) {
+     }
+ }
+ 
++// data and flags only: no wait, no result, the token stays
++template <int FMT>
++static __global__ void kg_ar_dt_send_kernel(const float * buf, const int count4, const ggml_cuda_ar_dev_args a) {
++    const int token = kg_ar_dt_token(a);
++    float * hm = a.host_mine + (size_t) (token & 1)*KG_AR_DT_MAX_ELEMS;
++    for (int i = blockIdx.x*blockDim.x + threadIdx.x; i < count4; i += gridDim.x*blockDim.x) {
++        float4 l = ((const float4 *) buf)[i];
++        kg_ar_stage4<FMT>(hm, i, l);
++    }
++    kg_ar_dt_signal(a, token);
++}
++
++void ggml_cuda_ar_send_pending_except(int device_except) {
++    static const bool presend = getenv("KG_AR_PRESEND") == nullptr || atoi(getenv("KG_AR_PRESEND")) != 0;
++    if (!presend) {
++        ggml_cuda_ar_flush_pending_except(device_except);
++        return;
++    }
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
++        ggml_cuda_ar_pending & pd = g_ar_pending[d];
++        if (d == device_except || !pd.active || pd.sent) {
++            continue;
++        }
++        pd.sent = true;
++        int prev = 0;
++        CUDA_CHECK(cudaGetDevice(&prev));
++        ggml_cuda_set_device(d);
++        const int count4 = (int) (ggml_nelements(pd.t)/4);
++        switch (kg_ar_dt_fmt()) {
++            case 1:  kg_ar_dt_send_kernel<1><<<KG_AR_DT_FLAGS, 256, 0, pd.stream>>>((const float *) pd.t->data, count4, pd.a); break;
++            case 2:  kg_ar_dt_send_kernel<2><<<KG_AR_DT_FLAGS, 256, 0, pd.stream>>>((const float *) pd.t->data, count4, pd.a); break;
++            default: kg_ar_dt_send_kernel<0><<<KG_AR_DT_FLAGS, 256, 0, pd.stream>>>((const float *) pd.t->data, count4, pd.a); break;
++        }
++        CUDA_CHECK(cudaGetLastError());
++        ggml_cuda_set_device(prev);
++    }
++}
++
+ // Base pointer for the (slot, rank) per-block token block.  The kernel adds
+ // blockIdx.x * (ARRIVAL_STRIDE/sizeof(int)) internally to land on its own slot.
+ static int * ggml_cuda_ar_arrival_ptr(const ggml_cuda_ar_pipeline * p, int slot, int rank) {
+@@ -1150,6 +1188,7 @@ bool ggml_cuda_ar_allreduce(
+             }
+             auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+             pd.active = true;
++            pd.sent   = false;
+             pd.t      = tensors[i];
+             pd.stream = cuda_ctx->stream(cuda_ctx->device, 0);
+             pd.a.ctr        = p->dt_ctr[i];
+@@ -1369,5 +1408,7 @@ void ggml_cuda_ar_flush_pending(int) {
+ }
+ void ggml_cuda_ar_flush_pending_except(int) {
+ }
++void ggml_cuda_ar_send_pending_except(int) {
++}
+ 
+ #endif // !defined(GGML_USE_MUSA)
+diff --git a/ggml/src/ggml-cuda/allreduce.cuh b/ggml/src/ggml-cuda/allreduce.cuh
+index cc83b3b4d..cc3adf794 100644
+--- a/ggml/src/ggml-cuda/allreduce.cuh
++++ b/ggml/src/ggml-cuda/allreduce.cuh
+@@ -67,6 +67,7 @@ struct ggml_cuda_ar_pending {
+     const ggml_tensor   * t      = nullptr;
+     cudaStream_t          stream = nullptr; // the compute stream it belongs to
+     ggml_cuda_ar_dev_args a      = {};
++    bool                  sent   = false;   // its half is already on the way to the peer (ggml_cuda_ar_send_pending_except)
+ };
+ 
+ // per CUDA device id
+@@ -79,6 +80,11 @@ void ggml_cuda_ar_flush_pending(int device);
+ // AR spins on the peer's flags. So: flush all before blocking, and flush the peers whenever a device consumes its own
+ // AR outside a pure CUDA graph replay (direct evaluation or capture can block the host).
+ void ggml_cuda_ar_flush_pending_except(int device_except);
++// The same guarantee for the peers' kernels without launching the reduction itself: only the data and the flags of the pending ones are
++// written. They stay pending, so that their device takes the same fused kernels and the same captured graph as in every other round.
++// The kernel that consumes one later writes the same bits once more. KG_AR_PRESEND=0: flush instead (then the kernels, and with them the
++// rounding, depend on which rounds were captured before).
++void ggml_cuda_ar_send_pending_except(int device_except);
+ 
+ #if !defined(GGML_USE_MUSA)
+ static __device__ __forceinline__ int kg_ar_dt_token(const ggml_cuda_ar_dev_args & a) {
+@@ -175,6 +181,17 @@ static __device__ __forceinline__ void kg_ar_dt_exchange(const ggml_cuda_ar_dev_
+     __syncthreads();
+ }
+ 
++// the first half of kg_ar_dt_exchange
++static __device__ __forceinline__ void kg_ar_dt_signal(const ggml_cuda_ar_dev_args & a, const int token) {
++    __threadfence_system();
++    __syncthreads();
++    const int tid = threadIdx.x;
++    if (tid < KG_AR_DT_FLAGS && tid % gridDim.x == blockIdx.x) {
++        *(volatile int *) (a.arr_mine + (token & 1)*KG_AR_DT_SLOT_INTS + tid*KG_AR_DT_FLAG_INTS) = token;
++    }
++    __threadfence_system();
++}
++
+ // wait until every block of this kernel has read its inputs: needed before writing outputs that alias another block's
+ // inputs. No deadlock: gridDim.x <= KG_AR_DT_FLAGS blocks, all resident at once. kg_ar_dt_finish resets the counter.
+ static __device__ __forceinline__ void kg_ar_dt_read_barrier(const ggml_cuda_ar_dev_args & a) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index d3e6f80eb..7347b81f9 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2857,15 +2857,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ 
+                 // Kepler: a deferred AllReduce runs before the first compute node, fused with it when it is HC_POST(x)
+                 if (ggml_cuda_ar_pending_get(cuda_ctx->device).active) {
+-                    // direct evaluation / capture may block the host (pool cudaFree, syncs): peers' ARs go first
+-                    ggml_cuda_ar_flush_pending_except(cuda_ctx->device);
++                    // direct evaluation / capture may block the host (pool cudaFree, syncs): the peers' data go first
++                    ggml_cuda_ar_send_pending_except(cuda_ctx->device);
+                     const int n_ar = ggml_cuda_fusion_disabled() || cuda_ctx->curr_stream_no != 0 ? 0 :
+                         ggml_cuda_try_fuse_pending_ar(cuda_ctx, cgraph, i);
+                     if (n_ar > 0) {
+                         i += n_ar;
+                         continue;
+                     }
+-                    ggml_cuda_ar_flush_ctx(cuda_ctx);
++                    ggml_cuda_ar_flush_pending(cuda_ctx->device);
+                 }
+ 
+                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+@@ -2914,7 +2914,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+             }
+ 
+             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
+-            ggml_cuda_ar_flush_ctx(cuda_ctx); // graph without a compute node
++            // graph without a compute node: own reduction now, the peers' ones stay pending (see above)
++            ggml_cuda_ar_send_pending_except(cuda_ctx->device);
++            ggml_cuda_ar_flush_pending(cuda_ctx->device);
+         }
+ 
+ #ifdef USE_CUDA_GRAPH
+-- 
+2.39.5
+

@@ -2907,6 +2907,23 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - The draft and the host are not the reason (0.1 ms, and the same draft time in all rows). A second draft costs 6.7 ms when the length does not change.
 - Each graph takes ~1 MiB, and at 100k only ~110 MiB are free: `bench/ab255.sh` measures how many are needed once the pool mask is gone.
 
+### 0140: greedy texts are reproducible, the cards no longer switch kernels (`bench/ab258.sh`, `ab259.sh`, `ab261.sh`, 2026-12-26)
+- Three prompts, ten times each on one running server, T = 0 (`bench/sametext.py`). Equal texts of ten, prompts 1 / 2 / 3:
+
+| | before | 0140 |
+|---|---|---|
+| one draft | 10 / **6** / **7** | 10 / 10 / 10 |
+| up to two drafts (rule of 0137) | 10 / 10 / 10 | 10 / 10 / 10 |
+| captured graphs, card 0 / card 1, two drafts | 17808 / **33127** | 17515 / 17513 |
+| mean of ten kinds of text, t/s | 84.9 | 85.1, 85.0 |
+
+- So `ab256` was wrong to suspect the second draft: **one draft is affected too, 0109 in production as well** (it has the deferred AllReduce).
+- **Not a race.** Two fresh servers gave the same pattern of draft counts over the ten repeats, and without graphs, without the site kernel or without the deferred AllReduce all repeats were equal.
+- **Cause:** a round that is evaluated or captured (not replayed) launched the pending AllReduce of the *other* card at once, because this card may block the host while its reduction waits for the peer. The other card then ran the plain kernels instead of the fused one. Both are right, but they round differently, and a near tie in the text can flip. Which rounds are captured depends on the requests before.
+- **Fix:** only the data and the flags of the peer's reduction are sent; it stays pending and is fused as always. The first try (`ab259`) changed nothing: a second flush at the end of every evaluated graph had the same effect.
+- The other card no longer captures its graphs twice. That does not show in the speed.
+- Left over: with up to two drafts the number of drafts on prompt 1 still differs between repeats (texts equal). The rule for the second draft starts with the state of the request before; `bench/ab262.sh` tests a reset.
+
 ### 256k repaired: 180k and 240k prompts in a row, images, rollbacks, no crash (`bench/ab257.sh`, 2026-12-26)
 - `-c 261888 -ub 1024`, one draft with the stock head, images loaded, K/V of the target in host RAM. The crash of `ab254` did not come back: 24 questions at 180k / 240k, 2 aborted requests, restored checkpoints with equal texts, 40 varied and 13 repeated prompts, 30 images. No error, at most 12102 of 12206 MiB, 72 C, ~9 GB of host RAM available.
 
@@ -2922,7 +2939,7 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 
 ### Invalid as a router test, but a finding: texts with up to two drafts are not reproducible (`bench/ab256.sh`, 2026-12-26)
 - The router for 3 tokens did not compile and all four runs used the same binary (0137, 400 graphs). Speed noise between equal runs: ~0.3 %.
-- **The greedy texts of `bench/grouptest.py` differ between these equal runs** with up to two drafts. The rounds of `bench/draftlog.py` were identical in all four. `bench/ab258.sh` repeats three prompts ten times in nine variants to find the part that is not deterministic. No build with two drafts goes into service before this is explained.
+- **The greedy texts of `bench/grouptest.py` differ between these equal runs** with up to two drafts. The rounds of `bench/draftlog.py` were identical in all four. `bench/ab258.sh` repeats three prompts ten times in nine variants to find the part that is not deterministic. Explained and fixed in 0140.
 
 ### 0139: 200 captured graphs per card instead of 120: +2.1 % with up to two drafts (`bench/ab255.sh`, 2026-12-26)
 - 0138, head A1, `-c 102400`, 40 prompts x 700, mean of ten kinds of text:
