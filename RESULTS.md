@@ -2907,6 +2907,44 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - The draft and the host are not the reason (0.1 ms, and the same draft time in all rows). A second draft costs 6.7 ms when the length does not change.
 - Each graph takes ~1 MiB, and at 100k only ~110 MiB are free: `bench/ab255.sh` measures how many are needed once the pool mask is gone.
 
+### 0143 + 0144: 400k tokens, full test passed with up to two drafts (`bench/ab266.sh`, `ab267.sh`, `ab268.sh`, 2026-12-27): PASS
+- `BIG=2 NMAX=2 bench/fulltest.sh`: `-c 409600 -ub 1024 --cache-ram 0 --ctx-checkpoints 4`, `KG_KV_HOST=1 KG_KV_SLOT_MIB=300`, head A1. The model is trained for 1M tokens.
+
+| full test, head A1 | 0141, two drafts, 100k | 0142, one draft, 256k | **0144, two drafts, 400k** |
+|---|---|---|---|
+| six standard prompts, t/s | 77.2 | 76.5 | 79.0 |
+| pp4096, t/s | 469 | 463 | 476 |
+| long prompt, t/s | 98k: 456 | 240k: 411 | **380k: 379** (17 min) |
+| decode after it, t/s | 72.4 | 68.0 | 61.8 |
+| turn of 15 new tokens, ms | 289 | 297 | 298 |
+| most VRAM, MiB / hottest card | 12065 / 76 C | 12058 / 76 C | 11976 / 76 C |
+
+- All 17 checks passed, 0 errors.
+- **Questions at 385k tokens (`tasks.py long400`, one draft): 11 of 12 right**, answers at 62-70 t/s. The wrong one sums all 14 warehouses: every one was found, one number was read as 73 instead of 13. The same kind of mistake as at 240k (42 instead of 60). There is no reference run without K/V in host RAM at this depth, so model or rounding is open; one document only.
+- Host RAM: 8.4 of 16 GB available with the server running. 4.2 GiB are pinned (calculated).
+- **0143, `KG_MTP_CTX` (default 32768): the draft cache no longer grows with the context.** The head only gets the first 1024 and the last 4096 tokens of a prompt. At 100k, ten kinds of text and 14000 tokens in one answer:
+
+| draft cache | mean, t/s | 14000 tokens, t/s | most VRAM, MiB |
+|---|---|---|---|
+| 102400, as before | 84.9 | 70.5 | 12040 |
+| 32768 | 85.3 | 70.7 | 11983 |
+| 16384 | 85.2 | 70.6 | 11973 |
+
+- A full one is cut back to its first 1024 tokens. One answer of 20000 tokens with 16384 cells: 71.5 t/s in the 1000 tokens before the cut, 68.6 with it, 69.7 after it; with the large cache 71.5 / 68.9 / 69.7 at the same places. Free of cost. The text differs from there on: another number of drafts per round means other kernels and other rounding.
+- 0144: the one-block top-k takes up to 131072 columns (400k tokens are 102400 pools). With a sample of 2048 of them 3 % of the rows would keep too many columns and take the slow path, with 4096 it is 0.005 % (`bench/topksim.py`, simulated).
+- The tested build had `KG_MTP_CTX` off by default and set by the scripts; the patch only changes that default.
+
+### A5: three neighbouring tokens use 16 different experts, not 24 (`bench/exunion.diff`, `bench/ab265.sh`, 2026-12-27)
+- Different experts per layer for g neighbouring tokens, 8 picks each, mean over 40 layers and one batch of 512 tokens (the runs then stopped with out of memory: layer split, small sample):
+
+| text | 2 tokens (16 picks) | 3 tokens (24) | 4 tokens (32) |
+|---|---|---|---|
+| code | 12.3 | 15.7 | 18.8 |
+| docs | 12.5 | 16.1 | 19.3 |
+
+- So 23 % of the expert reads are repeats in a round of 2 tokens and **33-34 % in a round of 3**. The kernel for 2 tokens saved ~20 % of the weight decodes and still lost 3 % (registers, x read twice), and 3 tokens need even more registers per row. Parked: only worth a bench if x can stay in shared memory at no cost.
+- `llama-imatrix` does not run with `-sm tensor` (it cannot read a split tensor), hence the layer split.
+
 ### Negative: a third draft token; the limits for the second one are flat (`bench/ab264.sh`, 2026-12-26)
 - 0141, head A1, `bench/draftlog.py` (ten kinds of text), limit up / down for a further draft token:
 

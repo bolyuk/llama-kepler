@@ -1,0 +1,98 @@
+{
+ "long400/doc8-q0": {
+  "ok": 1,
+  "tokens": 149,
+  "prompt": 384540,
+  "finish": "stop",
+  "md5": "8c05b20d",
+  "text": "Marden holds 35 crates. Farsund holds 69 crates. Holmby holds 14 crates. Total = 118.\n\nWait, check for duplicates: \"The warehouse in Marden holds 35 crates.\" \"The warehouse in Farsund holds 69 crates.\" \"The warehouse in Holmby holds 14 crates.\" Yes.\n\n35+69+14 = 118.|- Marden: 35 crates\n- Farsund: 69 crates\n- Holmby: 14 crates\n\n35 + 69 + 14 = 118\n\nANSWER: 118|[]"
+ },
+ "long400/doc8-q1": {
+  "ok": 1,
+  "tokens": 83,
+  "prompt": 384538,
+  "finish": "stop",
+  "md5": "087896f0",
+  "text": "Marden holds 35 crates. Norvik holds 22 crates. Arlen holds 74 crates. Total = 131.|**Marden:** 35 crates\n**Norvik:** 22 crates\n**Arlen:** 74 crates\n\n35 + 22 + 74 = 131\n\nANSWER: 131|[]"
+ },
+ "long400/doc8-q2": {
+  "ok": 1,
+  "tokens": 96,
+  "prompt": 384540,
+  "finish": "stop",
+  "md5": "f9b46a9b",
+  "text": "Grenna holds 73 crates. Farsund holds 69 crates. Ivarn holds 45 crates.\n\n73+69+45 = 187.|- Grenna: 73 crates\n- Farsund: 69 crates\n- Ivarn: 45 crates\n\n73 + 69 + 45 = 187\n\nANSWER: 187|[]"
+ },
+ "long400/doc8-q3": {
+  "ok": 1,
+  "tokens": 66,
+  "prompt": 384545,
+  "finish": "stop",
+  "md5": "30fb944c",
+  "text": "Marden -> Brost (night train that leaves Marden goes to Brost). Then Brost -> Lunby.\n\nSo after 2 times, ends in Lunby.|The night train leaving Marden goes to Brost; the night train leaving Brost goes to Lunby.\n\nANSWER: Lunby|[]"
+ },
+ "long400/doc8-q4": {
+  "ok": 1,
+  "tokens": 157,
+  "prompt": 384546,
+  "finish": "stop",
+  "md5": "0bc10e37",
+  "text": "Farsund -> Pelham (night train that leaves Farsund goes to Pelham). Pelham -> Marden. Marden -> Brost.\n\nSo after 3 rides: Farsund -> Pelham -> Marden -> Brost.\n\nAnswer: Brost.|**Chain of night trains:**\n- \"The night train that leaves Farsund goes to Pelham.\" → Farsund → Pelham\n- \"The night train that leaves Pelham goes to Marden.\" → Pelham → Marden\n- \"The night train that leaves Marden goes to Brost.\" → Marden → Brost\n\nAfter three consecutive night-train rides starting in Farsund, the journey ends in Brost.\n\nANSWER: Brost|[]"
+ },
+ "long400/doc8-q5": {
+  "ok": 1,
+  "tokens": 107,
+  "prompt": 384545,
+  "finish": "stop",
+  "md5": "b3ba331e",
+  "text": "Elvik -> Norvik (night train that leaves Elvik goes to Norvik). Norvik -> Denby. Denby -> Farsund. Farsund -> Pelham.\n\nSo 4 rides: Elvik→Norvik→Denby→Farsund→Pelham. Ends in Pelham.|Chain of night trains:\n- Elvik → Norvik\n- Norvik → Denby\n- Denby → Farsund\n- Farsund → Pelham\n\nANSWER: Pelham|[]"
+ },
+ "long400/doc8-q6": {
+  "ok": 1,
+  "tokens": 55,
+  "prompt": 384537,
+  "finish": "stop",
+  "md5": "260d55f7",
+  "text": "The night train that leaves Marden goes to Brost. The warehouse in Brost is run by Conti.|The night train leaving Marden goes to Brost, and the document states \"The warehouse in Brost is run by Conti.\"\n\nANSWER: Conti|[]"
+ },
+ "long400/doc8-q7": {
+  "ok": 1,
+  "tokens": 133,
+  "prompt": 384537,
+  "finish": "stop",
+  "md5": "ff325b40",
+  "text": "The night train that leaves Grenna goes to Arlen. The warehouse in Arlen is run by York.\n\nLet me verify: \"The night train that leaves Grenna goes to Arlen.\" Yes. \"The warehouse in Arlen is run by York.\" Yes.\n\nAlso \"The night train that leaves Arlen goes to Ivarn.\" and \"The warehouse in Ivarn is run by Dorsey.\" But question asks about city that night train from Grenna goes to = Arlen → York.|The night train leaving Grenna goes to Arlen, and the warehouse in Arlen is run by York.\n\nANSWER: York|[]"
+ },
+ "long400/doc8-q8": {
+  "ok": 1,
+  "tokens": 103,
+  "prompt": 384537,
+  "finish": "stop",
+  "md5": "33423c7d",
+  "text": "The night train that leaves Lunby goes to Jelling. The warehouse in Jelling is run by Sato.\n\nCheck: \"The night train that leaves Lunby goes to Jelling.\" Yes. \"The warehouse in Jelling is run by Sato.\" Yes.|**Reasoning:**\n- \"The night train that leaves Lunby goes to Jelling.\" → the city is Jelling.\n- \"The warehouse in Jelling is run by Sato.\"\n\nANSWER: Sato|[]"
+ },
+ "long400/doc8-q9": {
+  "ok": 1,
+  "tokens": 280,
+  "prompt": 384549,
+  "finish": "stop",
+  "md5": "8e1c4d8d",
+  "text": "We need crate counts:\n- Marden: 35\n- Ivarn: 45\n- Holmby: 14\n- Grenna: 73\n- Arlen: 74\n- Denby: 60\n- Lunby: 62\n- Pelham: 73 (and later \"The warehouse in Pelham holds 13 crates\" — conflicting; but let's note)\n- Brost: 84\n- Elvik: 73\n- Jelling: 40\n- Farsund: 69\n- Calmar: 69\n- Norvik: 22\n\nAmong Brost, Ivarn, Calmar, Norvik, Pelham: Brost 84 is highest.\n\nNote Pelham appears twice: 73 and 13. Either way Brost 84 wins.|**Crate counts found in the document:**\n\n- Brost: 84 crates\n- Ivarn: 45 crates\n- Calmar: 69 crates\n- Norvik: 22 crates\n- Pelham: 73 crates (also listed as 13 crates elsewhere)\n\nThe largest of these is Brost with 84 crates.\n\nANSWER: Brost|[]"
+ },
+ "long400/doc8-q10": {
+  "ok": 1,
+  "tokens": 313,
+  "prompt": 384548,
+  "finish": "stop",
+  "md5": "d78ee7e2",
+  "text": "We need warehouse info: Marden holds 35 crates, run by Ulrich. Denby holds 60 crates, run by Xenos. Arlen holds 74 crates, run by York. Brost holds 84 crates, run by Conti.\n\nFewest crates: Marden 35 → Ulrich.\n\nWait, also check other warehouses: Ivarn 45 (Dorsey), Holmby 14 (Varga), Grenna 73 (Brandt), Lunby 62 (Abbot), Farsund 69 (Tamm), Pelham 13 (Zeller), Jelling 40 (Sato), Elvik 73 (Quill), Norvik 22 (Weiss), Calmar 69 (Renner). But question restricts to Marden, Denby, Arlen, Brost.\n\nMarden 35 is fewest. Answer: Ulrich.|**Warehouse data found in the document:**\n\n- **Marden** — holds 35 crates — run by **Ulrich**\n- **Denby** — holds 60 crates — run by **Xenos**\n- **Arlen** — holds 74 crates — run by **York**\n- **Brost** — holds 84 crates — run by **Conti**\n\nAmong these four, the smallest holding is Marden's 35 crates, which is run by Ulrich.\n\nANSWER: Ulrich|[]"
+ },
+ "long400/doc8-q11": {
+  "ok": 0,
+  "tokens": 1198,
+  "prompt": 384540,
+  "finish": "stop",
+  "md5": "89989fb3",
+  "text": " 219; +74 = 293; +69 = 362; +73 = 435; +69 = 504; +73 = 577.\n\nSo 577.\n\nLet me verify each number again by re-reading the snippets.\n\n\"The warehouse in Marden holds 35 crates.\" — appears after \"The broken harbour near the common tower was measured during the visit of the inspector, and 67 people signed the list.\" Yes, 35.\n\n\"The warehouse in Ivarn holds 45 crates.\" — yes.\n\n\"The warehouse in Holmby holds 14 crates.\" — yes.\n\n\"The warehouse in Grenna holds 73 crates.\" — yes.\n\n\"The warehouse in Denby holds 60 crates.\" — yes.\n\n\"The warehouse in Brost holds 84 crates.\" — yes.\n\n\"The warehouse in Jelling holds 40 crates.\" — yes.\n\n\"The warehouse in Lunby holds 62 crates.\" — yes.\n\n\"The warehouse in Arlen holds 74 crates.\" — yes.\n\n\"The warehouse in Farsund holds 69 crates.\" — yes.\n\n\"The warehouse in Pelham holds 73 crates.\" — yes.\n\n\"The warehouse in Calmar holds 69 crates.\" — yes.\n\n\"The warehouse in Elvik holds 73 crates.\" — yes.\n\n\"The warehouse in Norvik holds 22 crates.\" — yes.\n\nTotal sum of >60: 577.|**Warehouses and their capacities:**\n\n| Warehouse | Crates | >60? |\n|---|---|---|\n| Marden | 35 | no |\n| Ivarn | 45 | no |\n| Holmby | 14 | no |\n| Grenna | 73 | yes |\n| Denby | 60 | no (not *more* than 60) |\n| Brost | 84 | yes |\n| Jelling | 40 | no |\n| Lunby | 62 | yes |\n| Arlen | 74 | yes |\n| Farsund | 69 | yes |\n| Pelham | 73 | yes |\n| Calmar | 69 | yes |\n| Elvik | 73 | yes |\n| Norvik | 22 | no |\n\n**Sum of qualifying warehouses:** 73 + 84 + 62 + 74 + 69 + 73 + 69 + 73 = 577\n\nANSWER: 577|[]"
+ }
+}

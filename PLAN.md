@@ -3,21 +3,21 @@
 Single-model project: anything that helps only this model is in scope. Numbers and negatives: RESULTS.md; patch log: DONE.md; how to check an idea: TOTEST.md;
 all closed rows and the old queue: PLAN-OLD.md. Work through the list without asking between items (owner); push after each finished item. "est." = not measured.
 
-## Status (2026-12-26, patches up to 0142)
+## Status (2026-12-27, patches up to 0144)
 - 77.3 t/s, 22.7 ms per round; prompts 473 t/s, a full 98k prompt 453 t/s, then 69-73 t/s; edits and copies 106-115 t/s; back to an 86k chat in 3 s.
 - 0137 with the head A1 and up to two drafts: code, JSON, maths +4-9 %, prose -0.4..+2 %, but -2 % on the six standard prompts (RESULTS).
-- Production runs 0141 with the head A1 and up to two drafts since 2026-12-26 (`bench/fulltest.sh` passed); 0142 (256k) passed as well, as an option.
+- Production runs 0141 with the head A1 and up to two drafts since 2026-12-26 (`bench/fulltest.sh` passed); 0142 (256k) and 0144 (400k) passed as well, as options.
 - Where a round goes (profile of 0136, RESULTS): hyper-connection sites with the exchange 6.9 ms, experts 5.0, dense q8 5.4, delta net 1.9, draft head 1.7.
 
 ## A. No owner decision needed, in this order
 | # | item | state |
 |---|---|---|
 | A34 | **two drafts per round: done**, 0137 + 0139-0141, in production: 85 t/s on the mean of ten kinds of text | limits swept again, flat; a third draft token loses 4-5 %; the router inside `kepler_hc_site_q8r<3>` is neutral (RESULTS) |
-| A15 | **context of 256k: done, 0142** (full test passed, 35 of 36 answers right at 240k, prompts 411 t/s, then 68 t/s). Then 400k (owner approved) | open: two drafts at 256k; 400k: code written, not run (`bench/draftctx.diff`, `bench/topk400.diff`, test `bench/ab266.sh`, sizes in TOTEST 2d) |
+| A15 | **contexts of 256k and 400k: done, 0142-0144** (full test at 400k with two drafts passed; 11 of 12 answers right at 385k; prompt of 380k at 379 t/s, then 62 t/s) | open: a second document at 385k to see whether the misread digit is chance; owner: whether production gets it |
 | A33 | new upstream base for the whole series | once, before A15 step 2c: 36 conflicts in 21 files on 2026-12-25 |
 | A35 | one level of Strassen-Winograd on the largest cuBLAS SGEMMs of prompts | **closed**: the seven products alone take 6-43 % longer than the whole one (RESULTS) |
 | A21 | `kepler_gemv_q8r_t2_multi` keeps the loop form that nvcc 11.8 compiled wrongly in 0109 | robustness only, no gain; the current build is bit-identical |
-| A5 | expert dedup for 3 tokens | next: count the different experts of 3 neighbouring tokens (`bench/ab265.sh`, ready, not run). For 2 tokens the kernel lost 3 % |
+| A5 | expert dedup for 3 tokens | **parked**: a third of the expert reads are repeats (16 different of 24), but the kernel for 2 tokens lost 3 % to registers and x (RESULTS) |
 
 Report for `research/2026-12-26-prompt.md` saved in `research/2026-12-26-report.md`; closed directions recorded in `research/closed-claims.md`.
 The report was checked against the repo and its sources on 2026-12-26: corrections in `research/closed-claims.md`, its own ranking is outdated.

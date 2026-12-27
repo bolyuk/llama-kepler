@@ -1,4 +1,4 @@
-From 4aa7d5ba5e05084a673dbfc49838cfe71634da13 Mon Sep 17 00:00:00 2001
+From 9b3113088c626e9d9f4b65208affb8683573fd6d Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Sat, 26 Dec 2026 16:08:43 +0000
 Subject: [PATCH 144/144] cuda: one-block top-k for up to 131072 columns

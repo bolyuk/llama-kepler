@@ -1,19 +1,18 @@
-From a8264f39c2cd40ea1c9796ab6604a54670cadfa6 Mon Sep 17 00:00:00 2001
+From 22c24fcbf97935c0cca6eaab59426fd3b2fb5fab Mon Sep 17 00:00:00 2001
 From: Claude <claude@bolyuk.org>
 Date: Sat, 26 Dec 2026 16:08:43 +0000
 Subject: [PATCH 143/144] speculative: the draft cache of the MTP head can be
  smaller than that of the target
 
-KG_MTP_CTX=N. The head only gets the first 1024 and the last 4096 tokens of
-a prompt, but its cache had as many cells as the target: ~150 MiB per card at
-256k, ~235 at 400k. When a small one is full, the kept start stays and the
-head goes on from there.
+KG_MTP_CTX=N, default 32768. The head only gets the first 1024 and the last
+4096 tokens of a prompt, but its cache had as many cells as the target. When
+the small one is full, the kept start stays and the head goes on from there.
 ---
  common/speculative.cpp | 37 +++++++++++++++++++++++++++++++++----
  1 file changed, 33 insertions(+), 4 deletions(-)
 
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 7afe20fe0..d73ed2f9c 100644
+index 7afe20fe0..19c1b7cd1 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -2306,6 +2306,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -81,10 +80,10 @@ index 7afe20fe0..d73ed2f9c 100644
      return result;
  }
  
-+// KG_MTP_CTX=N: cells of the draft cache (0 = as many as the target, at least 16384). The head gets the start and the end of a prompt only
++// KG_MTP_CTX=N: cells of the draft cache (default 32768, at least 16384, 0 = as many as the target). The head gets the start and the end of a prompt only
 +// (KG_MTP_WINDOW), and a full cache is trimmed, see decode_dft()
 +static uint32_t common_mtp_n_ctx(uint32_t n_ctx_tgt) {
-+    static const int n = getenv("KG_MTP_CTX") ? atoi(getenv("KG_MTP_CTX")) : 0;
++    static const int n = getenv("KG_MTP_CTX") ? atoi(getenv("KG_MTP_CTX")) : 32768;
 +    static const bool window = !getenv("KG_MTP_WINDOW") || atoi(getenv("KG_MTP_WINDOW")) > 0;
 +    return n > 0 && window ? std::min<uint32_t>(n_ctx_tgt, GGML_PAD(std::max(n, 16384), 256)) : n_ctx_tgt;
 +}

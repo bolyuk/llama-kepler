@@ -1,4 +1,4 @@
-# A draft cache smaller than that of the target (bench/draftctx.diff) and 400k (bench/topk400.diff). Expects a clean tree of 0142 with both applied and built in build-rig
+# A draft cache smaller than that of the target (0143) and 400k (0144). Both are now patches 0143 and 0144
 cd /opt/llm/llama.cpp-master; C=/opt/llm/cuda-11.8; Q=/opt/llm/models/qwen4; U=http://127.0.0.1:8099; H=/opt/llm/tmp/i8r
 export LD_LIBRARY_PATH=$PWD/build-rig/bin:$C/targets/x86_64-linux/lib
 grep -q KG_MTP_CTX common/speculative.cpp && grep -q 'ncols <= 131072' ggml/src/ggml-cuda/top-k.cu || { echo "patches missing"; echo QDONE; exit 1; }

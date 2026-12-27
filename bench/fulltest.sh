@@ -1,12 +1,14 @@
 #!/bin/bash
 # The full production test: build of the committed tree, prompt speed, server speed, repeated prompts, short turns, a 98k prompt, restored
 # checkpoints, aborted prompts, exact logits, chat turns, edits, images. Every check has a limit; the last line says PASS or FAIL.
-# On the rig: [MODEL=file] [NMAX=2] [BIG=1: 256k, K/V in host RAM, a 240k prompt] bash fulltest.sh [tree]   Helper scripts of bench/ are expected in $R. The server must be stopped, nothing else may use the cards.
+# On the rig: [MODEL=file] [NMAX=2] [BIG=1: 256k, K/V in host RAM, a 240k prompt; 2: 400k, 380k] [MTPCTX=cells of the draft cache] bash fulltest.sh [tree]   Helper scripts of bench/ are expected in $R. The server must be stopped, nothing else may use the cards.
 T=${1:-/opt/llm/llama.cpp-master}; C=/opt/llm/cuda-11.8; R=${R:-/opt/llm/tmp/reuse}; U=http://127.0.0.1:8099; L=/tmp/fulltest.log; O=/tmp/fulltest; mkdir -p $O
 cd $T || exit 1
 export PATH=$C/bin:$PATH CUDA_DEVICE_ORDER=PCI_BUS_ID
 FAILS=0; CTX=102400; LONG=98000; LIM="75.5 435 66"; X=; XA=
 [ -n "$BIG" ] && { CTX=261888; LONG=240000; LIM="74 390 60"; X="KG_KV_HOST=1 KG_KV_SLOT_MIB=300"; XA="--cache-ram 0 --ctx-checkpoints 4"; } # 16 GB of host RAM
+[ "$BIG" = 2 ] && { CTX=409600; LONG=380000; LIM="73 330 52"; }
+[ -n "$MTPCTX" ] && X="$X KG_MTP_CTX=$MTPCTX"
 read MIN_DEC MIN_PP MIN_DEEP <<< "$LIM"
 check() { # name, value, min or -, max or -
   if awk -v v="$2" -v a="$3" -v b="$4" 'BEGIN { exit !(v ~ /^-?[0-9.]+$/ && (a == "-" || v >= a) && (b == "-" || v <= b)) }'; then s=ok; else s=FAILED; FAILS=$((FAILS+1)); fi
