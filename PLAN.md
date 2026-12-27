@@ -6,14 +6,14 @@ all closed rows and the old queue: PLAN-OLD.md. Work through the list without as
 ## Status (2026-12-27, patches up to 0144)
 - 77.3 t/s, 22.7 ms per round; prompts 473 t/s, a full 98k prompt 453 t/s, then 69-73 t/s; edits and copies 106-115 t/s; back to an 86k chat in 3 s.
 - 0137 with the head A1 and up to two drafts: code, JSON, maths +4-9 %, prose -0.4..+2 %, but -2 % on the six standard prompts (RESULTS).
-- Production runs 0141 with the head A1 and up to two drafts since 2026-12-26 (`bench/fulltest.sh` passed); 0142 (256k) and 0144 (400k) passed as well, as options.
+- Production runs 0144 with 400k, the head A1 and up to two drafts since 2026-12-27 (`BIG=2 bench/fulltest.sh` passed).
 - Where a round goes (profile of 0136, RESULTS): hyper-connection sites with the exchange 6.9 ms, experts 5.0, dense q8 5.4, delta net 1.9, draft head 1.7.
 
 ## A. No owner decision needed, in this order
 | # | item | state |
 |---|---|---|
 | A34 | **two drafts per round: done**, 0137 + 0139-0141, in production: 85 t/s on the mean of ten kinds of text | limits swept again, flat; a third draft token loses 4-5 %; the router inside `kepler_hc_site_q8r<3>` is neutral (RESULTS) |
-| A15 | **contexts of 256k and 400k: done, 0142-0144** (full test at 400k with two drafts passed; 11 of 12 answers right at 385k; prompt of 380k at 379 t/s, then 62 t/s) | open: a second document at 385k to see whether the misread digit is chance; owner: whether production gets it |
+| A15 | **contexts of 256k and 400k: done, 0142-0144** (full test at 400k with two drafts passed; 11 of 12 answers right at 385k; prompt of 380k at 379 t/s, then 62 t/s) | open: a second document at 385k to see whether the misread digit is chance |
 | A33 | new upstream base for the whole series | once, before A15 step 2c: 36 conflicts in 21 files on 2026-12-25 |
 | A35 | one level of Strassen-Winograd on the largest cuBLAS SGEMMs of prompts | **closed**: the seven products alone take 6-43 % longer than the whole one (RESULTS) |
 | A21 | `kepler_gemv_q8r_t2_multi` keeps the loop form that nvcc 11.8 compiled wrongly in 0109 | robustness only, no gain; the current build is bit-identical |

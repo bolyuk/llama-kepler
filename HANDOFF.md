@@ -5,8 +5,8 @@ DONE.md / RESULTS.md (closed items, all numbers and negatives). Owner rule: work
 between items; push after each finished item; everything (negatives too) goes into RESULTS.md.
 
 ## Rig state
-- **Powered off on 2026-12-27 at 04:06 (owner).** After a boot stop llama-server before any test. It starts by itself at every boot.
-- Production: **0141 with the draft head A1 and up to two drafts since 2026-12-26** (owner's OK), checked after the switch, then stopped: the owner does not need the server now. Full test: `fulltest.sh`.
+- **On since 2026-12-27 04:08, the owner tests the service with 400k.** Do not stop llama-server or start tests without asking. It starts by itself at every boot.
+- Production: **0144 with a context of 400k since 2026-12-27** (owner's OK), head A1, up to two drafts: `KG_KV_HOST=1 KG_KV_SLOT_MIB=300`, `-c 409600 --cache-ram 0 --ctx-checkpoints 4`. Other chats are no longer kept in RAM. Checked on the service: 79.0 t/s, 9 of 9 texts reproducible, 11964 MiB. Back to 100k (0141): `mmproj.conf.bak-20261227-0141` and `bin.bak-20261227-0141` in `/opt/llm/serve`. Full test: `fulltest.sh`.
 - gpu-rig (address and login: not in this public repo). Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0, K40c (reports cc 3.7, like GK210) CPU 00:01.1, both **PCIe Gen3 x8** since 2026-12-23 (before: x16 and Gen2 x4). Driver 470.256.02, CUDA 11.8.
 - Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0144, also built in build-rig (check `git status` first, tests apply diffs there). The old q8r_exact
@@ -14,7 +14,7 @@ between items; push after each finished item; everything (negatives too) goes in
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
   /health): frozen binaries in `/opt/llm/serve/bin` (`/opt/llm/serve/VERSION`), env adds `KG_Q8R_EXACT=0`, port 8080,
-  alias `qwen4-35b-a3b`, `-c 102400 -np 1` (drop-in, below), MTP n-max 2. Holds ~11.6-12.1 GB VRAM per card -> **`sudo systemctl stop
+  alias `qwen4-35b-a3b`, `-c 409600 -np 1` (drop-in, below), MTP n-max 2. Holds ~11.6-12.1 GB VRAM per card -> **`sudo systemctl stop
   llama-server` before any benchmark**, start it again afterwards. Update = stop, copy
   `llama-server` + `lib*.so*` from build-rig/bin into /opt/llm/serve/bin, start.
 - **Image input** since 2026-12-22 (owner asked): drop-in `/etc/systemd/system/llama-server.service.d/mmproj.conf` repeats the whole
