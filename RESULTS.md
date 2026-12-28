@@ -3140,6 +3140,23 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - A first version kept only the checkpoint in front of the last user message; the useful one is behind it. A checkpoint is 70 MiB of host RAM, 8 instead of 4: +240 MiB.
 - 0146 = port of upstream #35898: the outgoing chat is also saved to the prompt cache when both chats share a long beginning. Matters only with a prompt cache (A38).
 
+### Disk cache for chats at 400k with K/V in host RAM (A38, `bench/ab271.sh`, `bench/ab272.sh`, 2026-12-28)
+`--cache-ram 512 --cache-disk DIR`, 8 checkpoints, `--reasoning-preserve`, SATA SSD. Seconds before the first token:
+
+| step | without | with |
+|---|---|---|
+| back to a chat of 86k tokens | 187 | **2.8** |
+| the same after a restart of the server | 187 | **5.4** |
+| back to a document of 380k, another question, 0146 | ~1000 | 1007 (state loaded, no usable checkpoint) |
+| the same with **0147** | ~1000 | **9.0**, after a restart 15.1 |
+| leaving the 380k chat for one of 18k | 62 | 28 |
+
+- **0147:** the file only had the checkpoints of the last request, the system prompt and the last user message. With several questions about one document the needed one belongs to an earlier request.
+- Two chats with a common system prompt of 9k tokens (`bench/sharedbegin.py`, 0146): every return reads 13-15 tokens in 0.3 s.
+- Size: 0.5 GB for a chat of 18k tokens (mostly checkpoints), ~4.5 GB for one of 380k. Leaving a 380k chat takes 16-27 s of writing.
+- Second document of 380k: 12 of 12 answers right (the first one 11 of 12): the misread digit of 2026-12-27 looks like chance. At least 7848 MiB of host RAM available, 12037 MiB of VRAM.
+- `test-server-component`: 3 of 472 checks fail, all in "shared". They need two files with different time stamps, written directly after each other, so probably equal stamps on this rig; not checked on the tree before 0145.
+
 ### Core clock: what a faster K40m alone would give (`bench/ab269.sh`, `bench/clk.sh`, 2026-12-28)
 | K40m / K40c, MHz | pp4096 | tg128 | server |
 |---|---|---|---|

@@ -7,5 +7,5 @@ def ask(name, d, q, a):
     av = open('/proc/meminfo').read().split('MemAvailable:')[1].split()[0]
     print(f"{name:28s} {t:7.1f} s, before the first token {t - tm['predicted_ms'] / 1000:7.1f} s, read {tm['prompt_n']:6d}, from the cache {tm.get('cache_n', 0):6d}, {tm['predicted_per_second']:.1f} t/s, {'right' if tasks.grade_final(r['choices'][0]['message'].get('content') or '', a) else 'WRONG'}, available {int(av) // 1024} MiB", flush=True)
 if sys.argv[2] == 'first':
-    ask("small chat", sm, *sq[0]); ask("back to the 380k chat", doc, *qs[1]); ask("small chat", sm, *sq[1])
+    ask("380k document", doc, *qs[0]); ask("another question", doc, *qs[2]); ask("small chat", sm, *sq[0]); ask("back to the 380k chat", doc, *qs[1]); ask("small chat", sm, *sq[1])
 else: ask("after a restart, 380k chat", doc, *qs[4]); ask("small chat", sm, *sq[2])

@@ -6,7 +6,7 @@ T=${1:-/opt/llm/llama.cpp-master}; C=/opt/llm/cuda-11.8; R=${R:-/opt/llm/tmp/reu
 cd $T || exit 1
 export PATH=$C/bin:$PATH CUDA_DEVICE_ORDER=PCI_BUS_ID
 FAILS=0; CTX=102400; LONG=98000; LIM="75.5 435 66"; X=; XA=
-[ -n "$BIG" ] && { CTX=261888; LONG=240000; LIM="74 390 60"; X="KG_KV_HOST=1 KG_KV_SLOT_MIB=300"; XA="--cache-ram 0 --ctx-checkpoints 4"; } # 16 GB of host RAM
+[ -n "$BIG" ] && { CTX=261888; LONG=240000; LIM="74 390 60"; X="KG_KV_HOST=1 KG_KV_SLOT_MIB=300"; XA="--cache-ram 0 --ctx-checkpoints 8"; } # 16 GB of host RAM
 [ "$BIG" = 2 ] && { CTX=409600; LONG=380000; LIM="73 330 52"; }
 [ -n "$MTPCTX" ] && X="$X KG_MTP_CTX=$MTPCTX"
 read MIN_DEC MIN_PP MIN_DEEP <<< "$LIM"
@@ -24,7 +24,7 @@ M="-m ${MODEL:-/opt/llm/models/qwen4/Qwen4-35B-A3B-abliterated-Mix-33G.gguf} -ot
 trap 'kill $mon $pid 2>/dev/null' EXIT
 $B build-rig/bin/llama-bench $M -p 4096 -n 0 -r 3 -b 2048 -ub 1024 2>/dev/null | grep pp > $O/pp.txt
 check "pp4096, t/s" "$(awk -F'|' '{split($(NF-1), a, " "); print a[1]}' $O/pp.txt)" 455 -
-$B $X build-rig/bin/llama-server $M -a q -c $CTX -ub 1024 --spec-draft-n-ubatch 256 -ctkd q8_0 -ctvd q8_0 -np 1 --no-reasoning-preserve --mmproj /opt/llm/models/qwen4/mmproj/mmproj-F16.gguf --no-mmproj-offload --image-max-tokens 1024 \
+$B $X build-rig/bin/llama-server $M -a q -c $CTX -ub 1024 --spec-draft-n-ubatch 256 -ctkd q8_0 -ctvd q8_0 -np 1 --reasoning-preserve --mmproj /opt/llm/models/qwen4/mmproj/mmproj-F16.gguf --no-mmproj-offload --image-max-tokens 1024 \
   $XA --spec-type draft-mtp --spec-draft-n-max ${NMAX:-1} --host 127.0.0.1 --port 8099 > $L 2>&1 & pid=$!
 for i in $(seq 1 400); do curl -sf $U/health > /dev/null && break; kill -0 $pid 2>/dev/null || break; sleep 1; done
 run() { n=$1; shift; timeout 1800 python3 "$@" > $O/$n.txt 2>&1; }
