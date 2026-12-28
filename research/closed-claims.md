@@ -95,3 +95,18 @@ Checked against our code and RESULTS on 2026-12-23. "Measure" = the named check 
 |---|---|
 | A36 ready-made KeplerAs SGEMM | -12 % (192 x 192), +2.5..+4 % on the K40m only (128 x 128): closed (RESULTS) |
 | A37 gate + up + SwiGLU in one prompt kernel | at most 15 of 2165 ms: closed (RESULTS) |
+
+## LocalMaxxer 0.3.0 (github.com/LocalMaxxer/LocalMaxxer, commit 9e79fe7, MIT, Rust + Vulkan; code read on 2026-12-28, not run)
+Claims Qwen4-35B-A3B at 100 t/s "chat" / 70 "agent", prompts at 240 t/s, on an 8 GB card with the other experts on the CPU.
+
+| what makes it fast | for us |
+|---|---|
+| experts are swapped for ones that are already on the GPU: only the 5 best of 8 are fixed, the other 3 are chosen with a bonus of 0.2 x (max - min router logit) for resident experts (`route_biased`, `route1.comp`); only 2 of 8 fixed on tokens where the drafter is >= 92 % sure. On by default, not mentioned in the README, no quality numbers | changes the output, and all our experts are in VRAM: nothing to gain |
+| weak experts (weight < 0.2, together <= 0.35) computed by the CPU are added 3 layers later (`hc_late.comp`), on by default | same |
+| DFlash2 drafter of RadixArk, up to 8 tokens per round | 3-4 token rounds cost too much on Kepler; acceptance on our model stays open as R7 |
+| number of drafts from the measured time per round and the measured acceptance per confidence level | our fixed limits (0137) were swept, the optimum is flat |
+| drafts drawn from the draft distribution, accepted with p/q | measured at temperature 0.7: within the noise (`ab121.sh`) |
+| draft head over the first 65536 tokens only | we have the sketch head |
+| two kernel variants timed at start, the faster one is used | our kernels are fixed for two known cards |
+
+Nothing to port. The speeds are the project's own; its table for other cards looks scaled by memory bandwidth ("tested on" names three machines).
