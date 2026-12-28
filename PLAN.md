@@ -15,8 +15,8 @@ all closed rows and the old queue: PLAN-OLD.md. Work through the list without as
 | A34 | **two drafts per round: done**, 0137 + 0139-0141, in production: 85 t/s on the mean of ten kinds of text | limits swept again, flat; a third draft token loses 4-5 %; the router inside `kepler_hc_site_q8r<3>` is neutral (RESULTS) |
 | A15 | **contexts of 256k and 400k: done, 0142-0144** (full test at 400k with two drafts passed; 11 of 12 answers right at 385k; prompt of 380k at 379 t/s, then 62 t/s) | open: a second document at 385k to see whether the misread digit is chance |
 | A38 | **chat cache on disk at 400k** with K/V in host RAM; needs the owner's yes for plain-text chats on the disk | today's log: ~55 min of re-reading after a switch of chats (one slot, `--cache-ram 0`), up to 786 s for 309k tokens |
-| A39 | `--reasoning-preserve` and 16 checkpoints instead of 4 | log: after a new user message the thinking of the last turn is cut from the prompt, all 4 checkpoints are newer than the cut, everything is read again (82k tokens: 184 s). ~25 min in one day. Waits for the owner's yes |
-| A40 | upstream #35898 (2026-12-28): save the outgoing chat also when two chats share a long beginning | 75 lines, belongs to A38 |
+| A39 | **long reading after a new user message: done**, 0145 + `--reasoning-preserve` + 8 checkpoints | 0.4-1.0 s instead of 29-47 s in the test (RESULTS); goes to production after the full test |
+| A40 | upstream #35898: save the outgoing chat also when two chats share a long beginning | **ported**, 0146; tested together with A38 |
 | A41 | upstream #36042: nvcc <= 12.6 drops `#pragma unroll` after a discarded `if constexpr` | 10 places, among them `fattn-tile.cuh` and `mmvf.cu`, which we use with 11.8; one build, one A/B |
 | A33 | new upstream base for the whole series | **not worth it now** (448 commits checked, 2026-12-28): the CUDA speed-ups are for newer cards or for kernels we replaced; take single changes (A40, A41). 36 conflicts in 21 files on 2026-12-25 |
 | A35 | one level of Strassen-Winograd on the largest cuBLAS SGEMMs of prompts | **closed**: the seven products alone take 6-43 % longer than the whole one (RESULTS) |
@@ -30,7 +30,7 @@ The report was checked against the repo and its sources on 2026-12-26: correctio
 | item | state |
 |---|---|
 | Optional for the server: `--cache-ram 512 --cache-disk DIR --cache-disk-max-size 20480` | the files are the chats in plain text |
-| VBIOS: core clock 875 -> 1000-1050 MHz, memory stays at 3004 | the largest single lever, est. +10-18 %; checklist below; owner only, very last |
+| VBIOS: core clock 875 -> 1000-1050 MHz, memory stays at 3004 | the largest single lever, est. +10-18 %; checklist below; owner only, very last. K40m alone: est. +4-6 % (`ab269`), the K40c is the limit then |
 | PCIe: MaxReadReq 4096, StreamMemOps | est. at most -0.05..-0.15 ms per round |
 | CI in Jenkins without a GPU: `git am`, compile, spillgate, documented defaults against the code | TOTEST R9; change of the homelab |
 | DFlash2 again with the upstream fixes, acceptance only, on Colab (A30) | TOTEST R7; the limit is now ~50 % for both drafts |

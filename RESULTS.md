@@ -3125,6 +3125,33 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **The six standard prompts of `bench/head_test.py` give 75.8 t/s, 2 % less than the stock head with one draft (77.1-77.3).** They are mostly prose: 1.34 drafts per round, 26.1 ms, 1.98 tokens. The +5 % of `ab248` is the mean of ten kinds of text, not of these prompts.
 - A second draft costs ~9-10 ms on prose with the adaptive length and 6.6 with always two. Rounds that follow a change of the length seem to be slower; `bench/ab252.sh` measures it.
 
+### 0145: the checkpoints around the last user message are kept: 1.0 s instead of 29 s before the answer (A39, `bench/toolloop.py`, `bench/ab270.sh`, 2026-12-28)
+- **Cause of long reading after a new message:** clients and the template cut the thinking and the tool calls of the last turn from the prompt, it then differs from the cache right behind the last user message. The delta net needs a checkpoint before that point, and all of them were newer (4 kept, thinned to one per 8192 tokens). In a day of real use ~25 min of reading, 82130 tokens = 184 s at worst (`bench/reuse.py` on the server log).
+- Chat of 13.6k tokens, first turn with 12 tool calls (22.4k), then a second message. Tokens read before the answer to it:
+
+| build and flags | client sends the thinking back | client sends the final answers only |
+|---|---|---|
+| 0144, 4 checkpoints, `--no-reasoning-preserve` | 21962, 46.8 s | 13593, 29.4 s |
+| 0144, 16 checkpoints, `--reasoning-preserve` | **27, 0.4 s** | 13593, 29.4 s |
+| 0145, 4 checkpoints, `--no-reasoning-preserve` | 8493, 19.2 s | **124, 1.0 s** |
+| 0145, 8 checkpoints, `--reasoning-preserve` | **27, 0.4 s** | **124, 1.0 s** |
+
+- Both are needed: the flag for clients that send the thinking back (coding agents), the patch for those that do not. More checkpoints alone do not help the second kind.
+- A first version kept only the checkpoint in front of the last user message; the useful one is behind it. A checkpoint is 70 MiB of host RAM, 8 instead of 4: +240 MiB.
+- 0146 = port of upstream #35898: the outgoing chat is also saved to the prompt cache when both chats share a long beginning. Matters only with a prompt cache (A38).
+
+### Core clock: what a faster K40m alone would give (`bench/ab269.sh`, `bench/clk.sh`, 2026-12-28)
+| K40m / K40c, MHz | pp4096 | tg128 | server |
+|---|---|---|---|
+| 875 / 875 | 475.4 | 57.08 | 77.7 |
+| 810 / 875 | 447.2 | 54.05 | 73.2 |
+| 745 / 875 | 416.7 | 50.17 | 68.2 |
+| 875 / 875 again | 474.2 | 57.04 | 77.7 |
+
+- Lower clocks tested to extrapolate upwards (est., nothing flashed): K40m alone at ~950 MHz ~81-82 t/s (+4-6 %), above that it waits for the K40c. Both at 1000 MHz ~86, at 1050 ~89.
+- The K40c ignores lower application clocks (875 MHz under load whatever `nvidia-smi -ac` says), so its half of the test is missing. `nvidia-smi -acp UNRESTRICTED` had no effect either, the test runs as root.
+- 12032 MiB of VRAM per card written and read back: 0 errors.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

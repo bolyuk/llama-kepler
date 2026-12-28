@@ -2,7 +2,7 @@
 
 A reproducible **patch series**, custom CUDA kernel suite, profiler, and benchmark harness for running modern LLMs on **NVIDIA Kepler GPUs** (**Tesla K40 / K80**, `sm_35` / `sm_37`, Driver `470.x`, CUDA `11.8`) on top of [`llama.cpp`](https://github.com/ggml-org/llama.cpp).
 
-Rather than maintaining a diverging fork, `llama-kepler` is structured as an ordered series of `git format-patch` commits (`patches/0001..0144`) applied cleanly on top of a pinned upstream `llama.cpp` commit (`1c67757`). Any individual change can be inspected, toggled via environment variable, or reverted cleanly.
+Rather than maintaining a diverging fork, `llama-kepler` is structured as an ordered series of `git format-patch` commits (`patches/0001..0146`) applied cleanly on top of a pinned upstream `llama.cpp` commit (`1c67757`). Any individual change can be inspected, toggled via environment variable, or reverted cleanly.
 
 ---
 
@@ -10,7 +10,7 @@ Rather than maintaining a diverging fork, `llama-kepler` is structured as an ord
 
 Measured on **2× Tesla K40** (24 GB VRAM total, ECC off, stock `875 / 3004 MHz`, PCIe Gen3 x8, **no P2P**) running **Qwen4-35B-A3B** (33.1 GB GGUF, 56.4B total params including CPU-resident n-gram embeddings; 40 layers: 30 Gated DeltaNet + 10 sparse attention with indexer, 256 MoE experts top-8 + shared expert, 1-layer MTP draft head):
 
-| Metric | Start (`2026-12-15`, stock / initial) | Current (`patches 0001–0144`) | Gain |
+| Metric | Start (`2026-12-15`, stock / initial) | Current (`patches 0001–0146`) | Gain |
 |---|---:|---:|---:|
 | **`llama-server` decode (MTP, short ctx)** | ~28.0 t/s *(no MTP)* | **~77.3 t/s** *(22.7 ms/round, 1.76 tok/round)* | **~2.76×** |
 | **`llama-server` code edits / copies (MTP + SAM)** | — | **106–115 t/s** | — |
@@ -71,7 +71,7 @@ Kepler (`sm_35` / `sm_37`) lacks `dp4a`, Tensor Cores, FP16 math, cooperative gr
 
 ```bash
 # Clones llama.cpp (if needed), checks out pinned commit 1c67757 (an existing branch `kepler` is renamed),
-# applies patches/0001..0144, and builds with CUDA 11.8 for sm_35.
+# applies patches/0001..0146, and builds with CUDA 11.8 for sm_35.
 CUDA=/opt/llm/cuda-11.8 ./build.sh /path/to/llama.cpp
 ```
 
@@ -129,6 +129,7 @@ Most optimizations are enabled by default and can be A/B-tested or disabled indi
 | `KG_LOGITS_TOPM` | `64` | Per-card GPU top-M logits transfer for verify (`0054`). Set `0` to copy full rows. |
 | `KG_GRAPH_CACHE` | `1` | Per-`n_tokens` decode graph cache (`0058`). |
 | `KG_KV_HOST` | `0` | `1` = K/V of the attention layers in host RAM, the cells in use in VRAM: contexts of 256k and 400k on two K40 (`0142`, `0144`). Two cards, `q8_0` K/V, `-np 1`; ~3 / 4.2 GiB of pinned RAM. |
+| `KG_CKPT_USER` | `1` | The context checkpoints around the last user message are never dropped, so the next message does not read the whole chat again (`0145`). `0` = old behaviour. |
 | `KG_MTP_CTX` | `32768` | Cells of the draft cache (`0143`), at least 16384. `0` = as many as the target. |
 | `KG_KV_SLOT_MIB` | `310` | VRAM per card for that table of cells (`0142`). |
 | `KG_AR_PRESEND` | `1` | While one card evaluates or captures a round, the other keeps its fused kernels, so greedy texts are reproducible (`0140`). `0` = as before. |
@@ -159,7 +160,7 @@ Documented with full numbers in [`BRIEF.md`](BRIEF.md) and [`RESULTS.md`](RESULT
 | Path | Purpose |
 |---|---|
 | [`build.sh`](build.sh) | Clones `llama.cpp`, checks out pinned commit, applies `patches/*.patch`, builds for `sm_35`. |
-| [`patches/`](patches/) | Ordered `git format-patch` series (`0001`–`0144`) on top of upstream `llama.cpp`. |
+| [`patches/`](patches/) | Ordered `git format-patch` series (`0001`–`0146`) on top of upstream `llama.cpp`. |
 | [`bench/`](bench/) | Standalone Kepler CUDA microbenchmarks, A/B scripts, and `kprof3.cpp` (`LD_PRELOAD` per-kernel GPU timer for rigs where `nvprof` / Nsight fail). |
 | [`tools/`](tools/) | `gpu-watchdog.sh` (thermal guard at 82 °C + `/slots` hang recovery), `spillgate.py` (lists kernels that spill more than the saved baseline), KLD/bit-flip helpers. |
 | [`BRIEF.md`](BRIEF.md) | One-page architecture, results, and negative-results summary. |

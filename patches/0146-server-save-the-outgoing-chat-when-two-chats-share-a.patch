@@ -1,0 +1,76 @@
+From ea415362a4302ece36a97a6f8e728cc1d70c9f04 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Mon, 28 Dec 2026 23:26:53 +0100
+Subject: [PATCH 146/146] server : save the outgoing chat when two chats share
+ a long beginning
+
+Port of upstream #35898 (25c79c8). With a long common system prompt the kept part was over 50 % and the state of the old chat was
+not saved to the prompt cache. Now it is saved whenever the new prompt ends before the last user message of the slot.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ tools/server/server-slot-sched.cpp | 13 +++++++++----
+ tools/server/server-slot-sched.h   |  3 +++
+ 2 files changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index acbea73..32aff5b 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -983,6 +983,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+     // find the slot that has at least n% prompt similarity
+     if (slot_prompt_similarity != 0.0f) {
+         float f_sim_best = 0;
++        int32_t n_keep = 0;
+ 
+         for (const auto & slot : slots) {
+             if (task.id_slot != -1 && slot.id != task.id_slot) {
+@@ -1018,6 +1019,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+             // select the current slot if the criteria match
+             if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
+                 f_sim_best = f_sim_cur;
++                n_keep = (int32_t) lcp_len;
+ 
+                 ret = &slot;
+             }
+@@ -1025,16 +1027,19 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+ 
+         if (ret != nullptr) {
+             // empty slot: nothing to keep, avoid 0/0
+-            const float f_keep = ret->prompt->tokens.size() > 0 ?
+-                (f_sim_best*task.tokens.size()) / ret->prompt->tokens.size() : 0.0f;
++            const int32_t n_tokens = ret->prompt->n_tokens();
++            const float f_keep = n_tokens > 0 ? float(n_keep) / n_tokens : 0.0f;
+ 
+             if (task.id_slot == -1) {
+                 SLT_INF(*ret, "selected slot by LCP similarity, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
+                         f_sim_best, slot_prompt_similarity, f_keep);
+             }
+ 
+-            // if we are about to lose a large portion of the existing context - save it in the prompt cache
+-            if (f_keep < 0.5f) {
++            // without the last user message of the slot, the task belongs to another conversation
++            const bool is_other = n_keep < ret->prompt->last_user_end && n_tokens - n_keep >= n_save_min;
++
++            // if we are about to lose another conversation or a large portion of the existing context - save it in the prompt cache
++            if (is_other || f_keep < 0.5f) {
+                 update_cache = true;
+             }
+         }
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index 90cc959..e24dc81 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -240,6 +240,9 @@ struct server_slot_plan {
+ struct server_slot_sched {
+     float slot_prompt_similarity = 0.0f;
+ 
++    // another conversation takes the slot: its state is saved only if at least this many tokens would be lost
++    int32_t n_save_min = 256;
++
+     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
+     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
+ 
+-- 
+2.34.1
+
