@@ -2116,7 +2116,7 @@ Tools: `bench/tp.sh` (llama-bench wrapper, `SM`/`TS`/`P`/`N`/`R`), `bench/mtprun
 ### Q4_K gate/up experts with the importance matrix (`ab133.sh`, 2026-12-23)
 - The production experts were made with unsloth's importance matrix: repeated from BF16 with it, 99.8 % of the IQ4_XS blocks of the first layers are identical.
 - KLD against Q8_0 experts in layers 0-23 (same 6 x 2048 tokens): IQ4_XS as shipped 0.0201 +- 0.0007, plain Q4_K 0.0196 +- 0.0009,
-  **Q4_K with the matrix 0.0185 +- 0.0007** (top 1 95.6 / 95.1 / 95.4 %). File on the rig: `Mix-q4k-im.gguf`.
+  **Q4_K with the matrix 0.0185 +- 0.0007** (top 1 95.6 / 95.1 / 95.4 %). The file was deleted on 2026-12-29 to free disk space.
 - Q4_K costs 237 MiB per card. Next: the down experts of layers 24-39 from Q5_K to Q4_K with the matrix (-256 MiB per card), KLD and speed.
 
 ### Case rebuilt: both cards on PCIe Gen3 x8 (`ab136.sh`, `ab137.sh`, 2026-12-23)
