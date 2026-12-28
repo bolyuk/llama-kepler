@@ -30,6 +30,7 @@ The report was checked against the repo and its sources on 2026-12-26: correctio
 | PCIe: MaxReadReq 4096, StreamMemOps | est. at most -0.05..-0.15 ms per round |
 | CI in Jenkins without a GPU: `git am`, compile, spillgate, documented defaults against the code | TOTEST R9; change of the homelab |
 | DFlash2 again with the upstream fixes, acceptance only, on Colab (A30) | TOTEST R7; the limit is now ~50 % for both drafts |
+| B-UD35 | **requantize the experts with the importance matrix of Unsloth Dynamic 3.5** (2026-12-28), same formats as now, so speed and VRAM stay. Waits for the matrix: the file in their repo is still the old one (sha256 `47db5944…`). `bench/ud35cmp.py` shows what 3.5 changed; est. KLD to BF16 -5..-10 % (read from their chart, 3.1 -> 3.5 at Q3_K_XL: ~0.017 -> 0.0158); below what our own 6 x 2048 test can tell apart |
 
 **Changes the quality:**
 | item | state |
