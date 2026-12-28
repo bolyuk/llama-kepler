@@ -1,0 +1,66 @@
+From 20798310a2d90930c3996145640cd60a8bdb2d70 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 29 Dec 2026 00:39:16 +0100
+Subject: [PATCH] server : also write the checkpoint of the previous task to
+ the disk cache
+
+A long document with several questions: every request differs from the cache right behind the document. The checkpoint in front of
+that point belongs to the first request, only those of the last request, of the system prompt and around the last user message went
+to the file. After a switch of chats the state was loaded and then thrown away: 384562 tokens read again, 1007 s. Now 9 s.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ tests/test-server-component.cpp    | 4 ++--
+ tools/server/server-slot-sched.cpp | 6 +++++-
+ 2 files changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
+index 8af118b..c8933f4 100644
+--- a/tests/test-server-component.cpp
++++ b/tests/test-server-component.cpp
+@@ -427,13 +427,13 @@ static void test_server_prompt_cache_disk(testing & t) {
+         for (const auto & ckpt : loaded.prompt.checkpoints) {
+             n_tokens.push_back(ckpt->n_tokens);
+         }
+-        t.assert_true("thin, kept", n_tokens == std::vector<int64_t>({ 20, 70, 100, 130 }));
++        t.assert_true("thin, kept", n_tokens == std::vector<int64_t>({ 20, 70, 90, 100, 130 }));
+ 
+         st.prompt.tokens.push_back(9);
+         st.prompt.last_user_pos = st.prompt.n_system;
+         t.assert_true("first turn, save", disk.save(st));
+         t.assert_true("first turn, load", disk.load(st.prompt.tokens, 0, 100000, loaded));
+-        t.assert_equal("first turn, no duplicate", (size_t) 3, loaded.prompt.checkpoints.size());
++        t.assert_equal("first turn, no duplicate", (size_t) 4, loaded.prompt.checkpoints.size());
+ 
+         disk.min_tokens = n_tok + 1;
+         t.assert_true("min tokens, not saved", !disk.save(make_cache_state(n_tok, 9, 1000)));
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 32aff5b..fc0be2b 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -299,6 +299,7 @@ static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_check
+     const common_prompt_checkpoint * ckpt_system = nullptr;
+     const common_prompt_checkpoint * ckpt_user   = nullptr;
+     const common_prompt_checkpoint * ckpt_end    = nullptr; // after the last user message
++    const common_prompt_checkpoint * ckpt_prev   = nullptr; // the newest one of an earlier task: the same document with another question needs it
+     for (const auto & ckpt : prompt.checkpoints) {
+         if (ckpt->n_tokens <= prompt.n_system) {
+             ckpt_system = ckpt.get();
+@@ -309,10 +310,13 @@ static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_check
+         if (ckpt->n_tokens <= prompt.last_user_end) {
+             ckpt_end = ckpt.get();
+         }
++        if (ckpt->id_task != id_task) {
++            ckpt_prev = ckpt.get();
++        }
+     }
+ 
+     for (const auto & ckpt : prompt.checkpoints) {
+-        if (ckpt->id_task == id_task || ckpt.get() == ckpt_system || ckpt.get() == ckpt_user || ckpt.get() == ckpt_end) {
++        if (ckpt->id_task == id_task || ckpt.get() == ckpt_system || ckpt.get() == ckpt_user || ckpt.get() == ckpt_end || ckpt.get() == ckpt_prev) {
+             res.push_back(ckpt);
+         }
+     }
+-- 
+2.34.1
+
