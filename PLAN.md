@@ -29,7 +29,6 @@ The report was checked against the repo and its sources on 2026-12-26: correctio
 ## B. Owner's word needed
 | item | state |
 |---|---|
-| Optional for the server: `--cache-ram 512 --cache-disk DIR --cache-disk-max-size 20480` | the files are the chats in plain text |
 | VBIOS: core clock 875 -> 1000-1050 MHz, memory stays at 3004 | the largest single lever, est. +10-18 %; checklist below; owner only, very last. K40m alone: est. +4-6 % (`ab269`), the K40c is the limit then |
 | PCIe: MaxReadReq 4096, StreamMemOps | est. at most -0.05..-0.15 ms per round |
 | CI in Jenkins without a GPU: `git am`, compile, spillgate, documented defaults against the code | TOTEST R9; change of the homelab |
