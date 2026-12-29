@@ -3260,7 +3260,27 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
   - `q8_0/q8_0`: median KLD `0.09`, trimmed 99 % `0.55`, QA **92/96** (24/24 + 8/12 + 60/60).
   - `q8_0/q5_0`: median KLD `0.13` (`+0.03 ± 0.01`), trimmed `0.75` (`+0.20 ± 0.02`), dNLL `+0.4 ± 0.5`, QA **93/96** -> **GO (backup)**.
   - **`q8_0/q4_0`**: median KLD `0.22` (`+0.13 ± 0.05`), trimmed `1.33` (`+0.78 ± 0.06`), dNLL `+1.2 ± 0.3`, QA **95/96** (zero regressions where `q8/q8` answered right) -> **GO**.
-- **Critical constraint:** keep KV Hadamard rotation ON (do NOT set `LLAMA_ATTN_ROT_DISABLE`; without rotation `q4_0` dNLL more than doubles from `+0.0012` to `+0.0027`). Still to verify on 2xK40: quality past 98k (380k) and Kepler `V=q4_0` kernel speed (`kvtier` + `0122`/`0123`).
+- **Critical constraint:** keep KV Hadamard rotation ON (do NOT set `LLAMA_ATTN_ROT_DISABLE`; without rotation `q4_0` dNLL more than doubles from `+0.0012` to `+0.0027`).
+
+### Verified on 2x Tesla K40 (ready for owner OK): A9 mixed KV `K=q8_0, V=q4_0` (`a9-kv-vq4.diff`, 2026-12-29)
+- Implemented native `V=q4_0` support on top of `0149` (5 files, `+195/-61` lines; zero header changes; `-ctv q8_0` remains 100 % bit-identical to `0149`):
+  - `kepler-qsa.cu`: exact `0x4B000000` `PRMT+LOP+FADD` `kq_decode_q4_0` (zero `I2F`, standalone `16,384`-value test `max_err = 0.000e+00`, `bad = 0`), templated `kepler_qsa_pp_q8_0<bool V_Q4_0>` and `kepler_qsa_dec_q8_0<bool V_Q4_0>` with branchless single-pointer unified `kq_load_ptr` (exploiting identical `(off & 2)` parity of `q8_0` 34 B and `q4_0` 18 B blocks). `kepler_qsa_dec<true>`: `REG:126 STACK:0 LOCAL:0` (`LDG=54, BRA=8`, 2 fewer regs than `q8_0`). (V1 with `if (same)` inside the unrolled `k` loop inflated SASS to `LDG=86, IMUL=271, BRA=24` and slowed `pp1024 @ d8192` to `415.8 t/s` / 380k prefill to `352 t/s`; branchless `kq_load_ptr` V2/V3 restored `pp1024 @ d8192` to `457.9 ± 8.2` vs `q8_0` `463.8 ± 8.3 t/s` and 380k prefill to **`378.9 t/s`**.)
+  - `kepler-kvtier.cu` + `llama-kv-cache.cpp`: parameterized `row_k=272`, `row_v=144` (9 `uint4`s for `q4_0`) vs `272` (`q8_0`), bit 16 of `kv_tier_hint` selects `v_q4`; `kt_store<*,144>` (`REG:13 STACK:0`), `kt_fill<144>` (`REG:31 STACK:0`).
+  - `fattn.cu` + `fattn-tile.cu`: native `kepler_qsa_pp/dec` dispatch for `kv_rows && !mask` with `need_f16_K/V = false` in `ggml_cuda_flash_attn_ext_get_alloc_size` (avoids ~800 MiB F16 scratch OOM at 400k).
+- **Numerical parity (`V=q4_0`, 32 greedy tokens):** `kepler_qsa_dec/pp<true>` vs stock dense-mask `fattn-tile F16` fallback: **32/32 identical token IDs & text** (`first_diff = 1.63e-3`, `mean_diff = 1.05e-2`); V2/V3 vs V1: **`max_diff = 0.00e+00`** (bit-exact).
+- **End-to-end 2x K40 benchmarks (`-c 409600`, `KG_KV_HOST=1`, `NMAX=2`, head A1):**
+
+| test | `q8_0 / q8_0` (`slot=300 MiB`) | `q8_0 / q4_0` (`slot=300 MiB`) | `q8_0 / q4_0` (`slot=230 MiB`) | delta (`q4_300` vs `q8_300`) |
+|---|---|---|---|---|
+| **Pinned KV host RAM (2 cards)** | `4250 MiB` (`2125`/card) | **`3250 MiB`** (`1625`/card) | **`3250 MiB`** (`1625`/card) | **`-1000 MiB` (-1.0 GiB)** |
+| **Hot VRAM slots / layer** | `56,952` cells | **`74,748` cells** | `57,100` cells (`-73 MiB` VRAM) | **`+31.2 %` hot slots** |
+| **`draftlog.py` (40 prompts, 10 categories)** | `85.56 t/s` (`28.02 ms/r`, `2.407 tok/r`) | **`85.79 t/s`** (`28.03 ms/r`, `2.415 tok/r`) | — | **`+0.23 t/s`** (tied/faster; `code 92.43`, `json 93.09`, `math 92.74`) |
+| **`head_test.py` (6 prose prompts)** | `79.72 / 79.56 t/s` (`25.45 ms/r`, `73.4 %`) | `77.93 t/s` (`25.1 ms/r`, `72.1 %`) | `77.82 t/s` (`25.1 ms/r`, same 6 hashes) | `-0.35 ms/round` faster, `p1` trajectory variance |
+| **380k `longtest.py` prefill** | `379 t/s` (`1003 s`, `0149`) | **`378.9 t/s` (`1003 s`)** | — | **exact parity** (`0 s` penalty) |
+| **380k `longtest.py` needle & decode** | `1/1`, `66.3 t/s`, `11978 MiB` | **`1/1`, `65.7 t/s`, `11942 MiB`, `72 C`** | — | `-36 MiB` VRAM, `+1.0 GiB` free RAM (`10039 MiB` avail) |
+| **380k 3-depth multi-turn (10% / 33% / 90%)** | — | **3/3 needles (`COBALT-4102`, `PAPRIKA-7731`, `SAFFRON-9918`)**, **`68.03 / 68.54 / 68.93 t/s`** | — | 0 errors across cold RAM + hot VRAM depths |
+
+- **Status:** code & diff ready (`/opt/llm/tmp/dedup/a9-kv-vq4.diff`, built in `build-rig`); awaits owner's word to commit as `0150`, run `BIG=2 NMAX=2 fulltest.sh`, and optionally switch production `-ctv q8_0 -> q4_0` (saves `1.0 GiB` host RAM + `23.5 %` disk cache size + `+31 %` hot VRAM slots or `-73 MiB` VRAM).
 
 ### Hardware check: single Tesla K80 (`2x GK210`, `cc 3.7`, 24 GiB) vs 2x Tesla K40 (`0149`, 2026-12-29)
 - Single Tesla K80 (`13 SMX/chip`, `128K regs`, `112 KiB smem`, `0` retired pages, `875 / 2505 MHz`, `ECC OFF` -> `12206 MiB x 2`, `PIX` hardware P2P over PLX PEX8747 `Gen3 x16`: `7.98 GB/s` 64 MB copy, `7.91 us` 8 KB copy).
