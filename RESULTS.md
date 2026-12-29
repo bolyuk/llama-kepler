@@ -3161,6 +3161,11 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - Prompts 472.6 t/s (pp4096), 380k prompt 379 t/s, then 61.8 t/s; decode 78.9 t/s; 15 new tokens in a chat 293 ms; edits 105.7 t/s at the slowest; 40 varied requests, 30 images, 0 errors, at most 11968 MiB, 77 C.
 - In production with the disk cache (limit 20 GiB). Checked on the service: return to a chat reads 13-15 tokens in 0.3-0.7 s; back to an image chat 0.4 s instead of 12.8 (`bench/imgswitch.py`), the image is not encoded again.
 
+### Neutral: workaround for the unroll bug of nvcc <= 12.6 (A41, upstream #36042, `bench/unrollfix.py`, `bench/sasscmp.py`, 2026-12-29)
+- cudafe++ drops `#pragma unroll` right behind a discarded last branch of an `if constexpr`. `unrollfix.py` finds 16 such places in our tree, two of them in our q8 kernels (`kepler_gemv_q8r_t2`, `..._t2_multi`), and puts `(void) 0;` in between.
+- Machine code before and after (cuobjdump, all 56 object files with a changed source): **0 of 282 kernels in `kepler-gemv.cu` differ**. 624 kernels elsewhere differ only in a line number, 224 `flash_attn_tile` kernels in the order of a few instructions, with the same count and the same use of local memory. The compiler unrolls these short loops without the pragma.
+- No speed test needed, not integrated.
+
 ### Core clock: what a faster K40m alone would give (`bench/ab269.sh`, `bench/clk.sh`, 2026-12-28)
 | K40m / K40c, MHz | pp4096 | tg128 | server |
 |---|---|---|---|

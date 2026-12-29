@@ -9,7 +9,7 @@ all closed rows and the old queue: PLAN-OLD.md. Work through the list without as
 - Production runs 0147 with 400k, the head A1, up to two drafts and the chat cache on disk since 2026-12-29 (`BIG=2 bench/fulltest.sh` passed).
 - Where a round goes (profile of 0136, RESULTS): hyper-connection sites with the exchange 6.9 ms, experts 5.0, dense q8 5.4, delta net 1.9, draft head 1.7.
 
-## A. No owner decision needed, in this order
+## A. No owner decision needed: nothing open since 2026-12-29
 | # | item | state |
 |---|---|---|
 | A34 | **two drafts per round: done**, 0137 + 0139-0141, in production: 85 t/s on the mean of ten kinds of text | limits swept again, flat; a third draft token loses 4-5 %; the router inside `kepler_hc_site_q8r<3>` is neutral (RESULTS) |
@@ -17,7 +17,7 @@ all closed rows and the old queue: PLAN-OLD.md. Work through the list without as
 | A38 | **chat cache on disk at 400k: done**, 0146 + 0147, in production since 2026-12-29 (owner's yes, 20 GiB) | back to a 380k chat in 9 s instead of ~1000 |
 | A39 | **long reading after a new user message: done**, 0145 + `--reasoning-preserve` + 8 checkpoints, in production since 2026-12-29 | 0.4-1.0 s instead of 29-47 s in the test (RESULTS) |
 | A40 | upstream #35898: save the outgoing chat also when two chats share a long beginning | **done**, 0146 |
-| A41 | upstream #36042: nvcc <= 12.6 drops `#pragma unroll` after a discarded `if constexpr` | 10 places, among them `fattn-tile.cuh` and `mmvf.cu`, which we use with 11.8; one build, one A/B |
+| A41 | upstream #36042: nvcc <= 12.6 drops `#pragma unroll` after a discarded `if constexpr` | **closed**: 16 places, but the machine code stays the same (RESULTS) |
 | A33 | new upstream base for the whole series | **not worth it now** (448 commits checked, 2026-12-28): the CUDA speed-ups are for newer cards or for kernels we replaced; take single changes (A40, A41). 36 conflicts in 21 files on 2026-12-25 |
 | A35 | one level of Strassen-Winograd on the largest cuBLAS SGEMMs of prompts | **closed**: the seven products alone take 6-43 % longer than the whole one (RESULTS) |
 | A21 | `kepler_gemv_q8r_t2_multi` keeps the loop form that nvcc 11.8 compiled wrongly in 0109 | robustness only, no gain; the current build is bit-identical |
