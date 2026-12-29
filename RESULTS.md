@@ -3247,8 +3247,26 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - Tested `INT8` pooled indexer keys (`132 B/key`, `cvt_s8` + scale) vs `F16` (`256 B/key`) at 380k `T=2` on Kepler (`bench_qsa_idx.cu`): **`197.5 us` (`INT8`) vs `184.6 us` (`F16`) — `-7 %` SLOWER on Kepler** due to `I2F` throughput limit. Closed for speed (only a VRAM-saving option if ever needed).
 
 ### Closed (Colab L4, 2026-12-29): R7 `DFlash2` with upstream fixes (`6d44fea7e`, `e24105dc9`)
-- Re-tested stock upstream `DFlash2` with fixed target features and draft vocabulary on our abliterated target across the 24 prompts: both drafts accepted in **48.9 %** of rounds (below the 50 % Kepler break-even), trailing our `v3` head (`56.8 %`, `2.18` vs `2.36` tok/round). Ties `v3` on code/thinking, lags on JSON/English, and collapses on Russian (48 % vs 72 % first-draft acceptance); width 3 does not change the verdict -> **closed**.
-- Same Colab run on **A12 (`FWHT-256`)** under frozen routing (before median/dNLL/free-routing check): mean KLD vs BF16 is worse than current `IQ4_XS` (`0.0029`) for both `Q4_0 (b64)` (`0.0036`, `+23 %`) and `Q4_1 (b128)` (`0.0038`, `+31 %`), matching their 37-46 % higher weight error -> likely closed pending median/dNLL. `B-UD35`: no Unsloth v3.5 imatrix published yet.
+- Re-tested stock upstream `DFlash2` with fixed target features and draft vocabulary on our abliterated target across the 24 prompts: at `n_draft=2` `p1 = 68.6 %`, **`p12 = 48.9 %`** (below the 50 % Kepler break-even), `2.18` tok/round vs `v3` (`79.6 %`, `56.8 %`, `2.36` tok/round). Ties `v3` on code/thinking, lags on JSON/English, and collapses on Russian (`48 %` vs `72 %`); `n_draft=3` drops `p12` further to `45.9 %` -> **closed**.
+
+### Closed (Colab L4, 2026-12-29): A12 `FWHT-256` (`Q4_0 b64` & `Q4_1 b128`) vs `IQ4_XS`
+- Frozen- and free-routing KLD vs BF16 on `gate/up 16-23` (values x1000 vs `IQ4_XS`, plus = worse):
+  - `FWHT-256 + Q4_0 (b64)`: median KLD `+0.09 ± 0.02`, trimmed 99 % `+0.54 ± 0.04`, dNLL `-0.7 ± 0.7` -> **closed**.
+  - `FWHT-256 + Q4_1 (b128)`: median KLD `+0.12 ± 0.03`, trimmed 99 % `+0.71 ± 0.05`, dNLL `-1.9 ± 0.6` (dNLL did not reflect quality here; more accurate `Q4_K` also had worse dNLL than `IQ4_XS`) -> **closed**.
+- `B-UD35`: confirmed Unsloth has not published a v3.5 imatrix yet.
+
+### Passed quality gate (Colab L4, 2026-12-29): A9 mixed KV `K=q8_0, V=q4_0` (GO) & `V=q5_0` (backup)
+- Frozen-routing KLD vs `F16` KV on 32k & 98k documents (with QSA Hadamard rotation active as in `0127`, values x1000; dNLL vs `q8/q8`) + 96 long-document QA questions (24 at 32k + 12 + 60 at 98k):
+  - `q8_0/q8_0`: median KLD `0.09`, trimmed 99 % `0.55`, QA **92/96** (24/24 + 8/12 + 60/60).
+  - `q8_0/q5_0`: median KLD `0.13` (`+0.03 ± 0.01`), trimmed `0.75` (`+0.20 ± 0.02`), dNLL `+0.4 ± 0.5`, QA **93/96** -> **GO (backup)**.
+  - **`q8_0/q4_0`**: median KLD `0.22` (`+0.13 ± 0.05`), trimmed `1.33` (`+0.78 ± 0.06`), dNLL `+1.2 ± 0.3`, QA **95/96** (zero regressions where `q8/q8` answered right) -> **GO**.
+- **Critical constraint:** keep KV Hadamard rotation ON (do NOT set `LLAMA_ATTN_ROT_DISABLE`; without rotation `q4_0` dNLL more than doubles from `+0.0012` to `+0.0027`). Still to verify on 2xK40: quality past 98k (380k) and Kepler `V=q4_0` kernel speed (`kvtier` + `0122`/`0123`).
+
+### Hardware check: single Tesla K80 (`2x GK210`, `cc 3.7`, 24 GiB) vs 2x Tesla K40 (`0149`, 2026-12-29)
+- Single Tesla K80 (`13 SMX/chip`, `128K regs`, `112 KiB smem`, `0` retired pages, `875 / 2505 MHz`, `ECC OFF` -> `12206 MiB x 2`, `PIX` hardware P2P over PLX PEX8747 `Gen3 x16`: `7.98 GB/s` 64 MB copy, `7.91 us` 8 KB copy).
+- **36-bit Ivy Bridge (64 GiB physical) addressing limit:** K80's two 16 GiB BAR1s behind the PLX bridge require a `48.0 GiB` (`0xc00000000`) aligned bridge window in Linux, leaving `0 B` above `0x400000000` (required `mem=16G` to trim the top `512 MiB` of RAM at `0x400000000..0x41fffffff`). This also makes **`K80 + K40` (`48 + 16 = 64 GiB` + RAM > `64 GiB`) physically unmappable** on 36-bit Xeon E3 v2.
+- Raw GDDR5 bandwidth (`__ldg float4`, ECC OFF, `875/2505 MHz`): **`193.65 / 193.63 GB/s`** (74.5 % of K40's `260 GB/s`).
+- `0149` (`-c 409600`, `NMAX=2`, head A1, stock `149 W` PL): `pp512` **`254.92 t/s`** (power-capped at 149 W + GPU0 thermal throttling), `head_test p1` **`69.31 t/s`** (`14.43 ms/tok`, `11829 MiB`, 836 MHz PL-capped) vs **`83.08 t/s`** on 2xK40 (`-16.6 %`). Note: this K80 unit had a `32 C` GPU0-vs-GPU1 delta (`83 C` vs `51 C` at `145 W` / 100 % fan -> dried paste on GPU0), triggering `gpu-watchdog` at 82 C. Verdict: **2x Tesla K40 stays clearly faster** (`+15-20 %` decode, `+40-50 %` prefill).
 
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.

@@ -21,9 +21,9 @@ Cross-checked against the `0147` codebase and direct K40m/K40c hardware measurem
 | `cuBLAS` K-split on `2048x1024x2048` | `cublas_diag.cu` on clean idle GPUs: `NN` K40m `2.641 ms` vs K40c `2.764 ms` (`4.6%`, not `19%`); `pad +16` and `2xN/2` split are slower. | **Closed** |
 | **Report closes directly** | `Sign+3b LUT` (worse than `FWHT+Q4_0`), `IQ3_S` kernel (`3.91` insns/wt, slower than `IQ4_XS` — also closes `UD v3.5 Q3_K_XL`), `DFlash2` width 8, `conv1d+GDN`, `hc_site<3>+router`, `qsa-glue`, `RetroInferV2`, naive `KV-prefetch`. | **Closed** |
 
-## 3. Colab / owner quality gate (Part B, updated 2026-12-29)
+## 3. Colab / owner quality gate (Part B, finalized 2026-12-29)
 - **A44 (#2, 400k):** **CLOSED for speed** — `bench_qsa_idx.cu` @ 380k `T=2` measured `INT8` (`132 B/key`) at `197.5 us` vs `F16` `184.6 us` (`-7 %` slower on Kepler due to `I2F`).
-- **R7 (`DFlash2`):** **CLOSED (Colab L4)** — with upstream fixes (`6d44fea7e`, `e24105dc9`), only `48.9 %` both-accepted (< 50 % break-even, trails `v3` `56.8 %`: `2.18` vs `2.36` tok/round; Russian `48 %` vs `72 %`; width 3 unchanged).
-- **A12 (`FWHT-256`):** **Likely CLOSED (Colab L4)** — frozen-routing mean KLD vs BF16 worse than `IQ4_XS` (`0.0029`): `Q4_0 (b64)` `0.0036` (+23 %), `Q4_1 (b128)` `0.0038` (+31 %); awaiting median + dNLL + free routing.
-- **A9 (`V=q4_0 / q5_0`):** Running on Colab L4 (KLD + dNLL + 36 tasks).
+- **R7 (`DFlash2`):** **CLOSED (Colab L4)** — with upstream fixes (`6d44fea7e`, `e24105dc9`), `p12 = 48.9 %` at `n_draft=2` (`45.9 %` at `n_draft=3`), trails `v3` `56.8 %` (`2.18` vs `2.36` tok/round; Russian `48 %` vs `72 %`).
+- **A12 (`FWHT-256`):** **CLOSED (Colab L4)** — worse median and trimmed KLD than `IQ4_XS` under both frozen and free routing (`Q4_0 b64` `+0.09/+0.54`, `Q4_1 b128` `+0.12/+0.71` x1e-3).
+- **A9 (`K=q8_0, V=q4_0`):** **GO (Colab L4)** — **95/96** on 32k+98k QA (`q8/q8` 92/96, zero regressions; median KLD `+0.13±0.05`, dNLL `+1.2±0.3` x1e-3; `V=q5_0` 93/96 backup). Must keep KV Hadamard rotation ON. Next: port `V=q4_0` into `kvtier` + `0122`/`0123` (`+31 %` hot VRAM slots, `-1.1 GiB` RAM at 400k) and verify 380k quality & K40 speed.
 - **B-UD35:** `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` audited via GGUF headers (2026-12-29): `UD-Q4_K_XL` (v3.5) is `23.37 GiB` (OOM on 2×K40); `UD-Q4_K_M` (`22.04 GiB`, `lm_head=Q8_0`) & `UD-IQ4_XS` (`19.11 GiB`) are still v3.1; `UD-Q3_K_XL` (v3.5) has `48x IQ3_S` (no Kepler kernel, slower). Confirmed no Unsloth v3.5 imatrix published yet.

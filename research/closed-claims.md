@@ -13,7 +13,9 @@ Numbers: RESULTS.md. "PLAN" here means PLAN-OLD.md.
 | Unsloth Dynamic v3.5 prebuilt GGUFs (`SC117/Qwen4-35B-A3B-abliterated-UD-GGUF`) | GGUF headers checked 2026-12-29: `UD-Q4_K_XL` (v3.5) = 23.37 GiB (OOM on 2xK40); `UD-Q4_K_M` (`lm_head=Q8_0`) & `UD-IQ4_XS` are unchanged v3.1; `UD-Q3_K_XL` (v3.5) uses `48x IQ3_S` (no Kepler kernel, 3.91 insns/wt, slower than `IQ4_XS`). Requantize local BF16 once v3.5 imatrix is published (B-UD35). |
 | `DFlash2` width 8, `conv1d+GDN`, `RetroInferV2`, naive `KV-prefetch` | Closed by 2026-12-29 audit (verify cost / no win / redundant with existing 4-way cell cache). |
 | `A44`: Indexer `kpool` `F16 -> INT8` for speed | Measured (`bench_qsa_idx.cu`, 380k `T=2`): `INT8` (`132 B/key`) `197.5 us` vs `F16` `184.6 us` (`-7 %` slower on Kepler due to `I2F` throughput). |
-| `R7`: `DFlash2` width 2-3 with upstream fixes (`6d44fea7e`, `e24105dc9`) | Measured (Colab L4, 24 prompts on our abliterated target): 48.9 % both-accepted (< 50 % break-even, trails `v3` 56.8 %: 2.18 vs 2.36 tok/round; Russian 48 % vs 72 %; width 3 unchanged). |
+| `R7`: `DFlash2` width 2-3 with upstream fixes (`6d44fea7e`, `e24105dc9`) | Measured (Colab L4, 24 prompts on our abliterated target): `p12 = 48.9 %` at `n_draft=2` (`45.9 %` at `n_draft=3`), trails `v3` 56.8 % (`2.18` vs `2.36` tok/round; Russian 48 % vs 72 %). |
+| `A12`: `FWHT-256 + Q4_0 (b64)` / `Q4_1 (b128)` for 24 `iq4_xs` layers | Measured (Colab L4, frozen & free routing vs BF16): worse KLD than `IQ4_XS` (`Q4_0 b64` median `+0.09±0.02`, trimmed `+0.54±0.04`; `Q4_1 b128` `+0.12±0.03`, `+0.71±0.05` x1e-3). |
+| Single `Tesla K80` or `K80 + K40` on 36-bit Ivy Bridge rig | Measured (2026-12-29, `0149`, ECC OFF): 1x K80 (`193.6 GB/s`, 26 SMX, `PIX` P2P) hits `69.31 t/s` (`head_test p1`) and `254.9 t/s` (`pp512`), clearly behind 2x K40 (`83.08 t/s` / `474 t/s`). Also consumes all `48 GiB` of 64-bit BAR space above `16 GiB` (requires `mem=16G`), making `K80 + K40` physically unmappable on a 36-bit (64 GiB) CPU. |
 
 ## Closed by 2026-12-26 deep research (post-0136, `research/2026-12-26-report.md`) — do not reopen
 | idea | why closed |

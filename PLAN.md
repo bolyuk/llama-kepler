@@ -32,15 +32,15 @@ Report for `research/2026-12-26-prompt.md` saved in `research/2026-12-26-report.
 | VBIOS: core clock 875 -> 1000-1050 MHz, memory stays at 3004 | the largest single lever, est. +10-18 %; checklist below; owner only, very last. K40m alone: est. +4-6 % (`ab269`), the K40c is the limit then |
 | PCIe: MaxReadReq 4096, StreamMemOps | est. at most -0.05..-0.15 ms per round |
 | CI in Jenkins without a GPU: `git am`, compile, spillgate, documented defaults against the code | TOTEST R9; change of the homelab |
-| DFlash2 again with the upstream fixes (A30 / R7) | **closed (Colab L4, 2026-12-29):** 48.9 % both-accepted (< 50 % break-even, trails `v3` 56.8 %: 2.18 vs 2.36 tok/round; Russian 48 % vs 72 %; width 3 unchanged). Only 1-layer EAGLE-3 (`[2,20,37]->3d->d`) remains open if ever wanted |
+| DFlash2 again with the upstream fixes (A30 / R7) | **closed (Colab L4, 2026-12-29):** `p12 = 48.9 %` (`45.9 %` at `n_draft=3`), trails `v3` `56.8 %` (`2.18` vs `2.36` tok/round; Russian `48 %` vs `72 %`). Next drafter option if ever wanted: 1-layer `K_train=1` MTP or EAGLE-3 (`[2,20,37]->3d->d`) |
 | B-UD35 | **requantize the experts with the importance matrix of Unsloth Dynamic 3.5** (2026-12-28), same formats as now, so speed and VRAM stay. Prebuilt `SC117` GGUFs checked 2026-12-29: `UD-Q4_K_XL` (v3.5) = 23.37 GiB (OOM), `UD-Q4_K_M` & `UD-IQ4_XS` still v3.1, `UD-Q3_K_XL` has `48x IQ3_S` (slower on Kepler). Waits for the v3.5 imatrix (`47db5944…` is still v3.1). |
 
 **Changes the quality:**
 | item | state |
 |---|---|
 | **A44** Indexer `kpool` `F16 -> int8` (132 B vs 256 B) for 400k | **closed for speed (2026-12-29):** `bench_qsa_idx.cu` @ 380k `T=2` measured `INT8` `197.5 us` vs `F16` `184.6 us` (`-7 %` slower on Kepler due to `I2F`) |
-| A9 V cache in q5_0 or q4_0, K stays q8_0 | **running on Colab (2026-12-29):** KLD + dNLL + 36 tasks (`bench/tasks.py`, 32k/98k); exact est.: `q5_0` ~104 MiB/card (+21 % 256k slots), `q4_0` ~139 MiB/card (+31 % slots, cheaper unpack), -0.05..-0.15 ms/round, -30..-40 ms/1024 at 256k |
-| A12 gate/up `iq4_xs` from BF16 in `FWHT-256 + Q4_0 (block 64)` or `Q4_1 (block 128)` (`sign + 3-bit` closed; `Q4_1 b64` does not fit, +192 MiB/card) | **likely closed (Colab L4, 2026-12-29):** frozen-routing mean KLD worse than `IQ4_XS` (`0.0029`): `Q4_0 b64` `0.0036` (+23 %), `Q4_1 b128` `0.0038` (+31 %); awaiting median + dNLL + free routing to finalize |
+| A9 V cache in `q4_0` (`q5_0` backup), K stays `q8_0` | **GO on quality (Colab L4, 2026-12-29):** `V=q4_0` scored **95/96** on 32k+98k QA (`q8/q8` 92/96, zero regressions; median KLD `+0.13±0.05 x1e-3`, dNLL `+1.2±0.3 x1e-3`; keep KV Hadamard rotation ON). Next (with owner OK): implement `V=q4_0` in `kvtier` (`416` vs `544 B/cell`, `+31 %` hot VRAM slots, `-1.1 GiB` RAM at 400k) + `0122`/`0123`, verify 380k quality & K40 speed |
+| A12 gate/up `iq4_xs` from BF16 in `FWHT-256 + Q4_0 (block 64)` or `Q4_1 (block 128)` (`sign + 3-bit` closed; `Q4_1 b64` does not fit, +192 MiB/card) | **closed (Colab L4, 2026-12-29):** worse KLD than `IQ4_XS` under both frozen and free routing (`Q4_0 b64` median `+0.09±0.02`, trimmed `+0.54±0.04`; `Q4_1 b128` `+0.12±0.03`, `+0.71±0.05` x1e-3) |
 | A17 LaRoSA / TEAL: skip small activations of the experts | KLD first; probably fails like skipping weak experts did |
 | A13 one cell list for both verify tokens | low: high risk, est. -0.5 ms at 95k |
 | A14 delta net state in FP16 | low; est. -0.25 ms per token |
