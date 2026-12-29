@@ -5,12 +5,14 @@ DONE.md / RESULTS.md (closed items, all numbers and negatives). Owner rule: work
 between items; push after each finished item; everything (negatives too) goes into RESULTS.md.
 
 ## Rig state
-- llama-server starts by itself at every boot (0147, 400k): stop it before any test. The rig switches itself off after 20 min without use; `/run/aeon-power.hold` prevents that during tests, remove it afterwards.
-- Production: **0147 since 2026-12-29** (owner's OK), context 400k, head A1, up to two drafts: `KG_KV_HOST=1 KG_KV_SLOT_MIB=300`, `-c 409600 --cache-ram 512 --cache-disk /opt/llm/chat-cache --cache-disk-max-size 40960 --ctx-checkpoints 8 --reasoning-preserve`, `TimeoutStopSec=120` (a large chat is written at the stop). Chats are on the disk in plain text (folder 700).
-  Back to 0144: stop, `bin` <- `bin.bak-20261229-0144`, drop-in <- `/opt/llm/serve/mmproj.conf.bak-20261229-0144`, daemon-reload, start.
+- **Online on 2026-12-29 with `llama-server.service` running `0149` (deployed, `/run/aeon-power.hold` removed).** `/opt/llm/llama.cpp-master` HEAD = `7eabecb` (patch `0149`, clean tree, built in `build-rig`).
+- Saved diffs & benchmarks on rig in `/opt/llm/tmp/dedup/`: `a43-merged-graphs.diff`, `a42-qsa-shard.diff`, `bench_qsa_idx.cu`, `bench_topk_mb.cu`, `test_qsa_2gpu.cu`, `test_a5_i2f.cu`, `cublas_diag.cu`, `rt_ab.sh`, `ab_step12.sh`.
+- llama-server starts by itself at every boot (0149, 400k): stop it before any test. The rig switches itself off after 20 min without use; `/run/aeon-power.hold` prevents that during tests, remove it afterwards.
+- Production: **0149 since 2026-12-29** (owner's OK, `BIG=2 NMAX=2 bench/fulltest.sh` 17/17 PASS: `pp4096 474.26`, `decode 79.42`, 380k prompt `379 t/s` then `66.3 t/s`, `11978 MiB`, `76 C`), context 400k, head A1, up to two drafts, merged CUDA graphs (`0148`, `KG_GRAPH_MERGE=8 KG_GRAPH_FIRST=1`), 45/55 sharded QSA decode + `T=3` + multi-block `float4` top-k (`0149`): `KG_KV_HOST=1 KG_KV_SLOT_MIB=300`, `-c 409600 --cache-ram 512 --cache-disk /opt/llm/chat-cache --cache-disk-max-size 40960 --ctx-checkpoints 8 --reasoning-preserve`, `TimeoutStopSec=120`.
+  Back to 0147: stop, `bin` <- `bin.bak-20261229-0147`, `VERSION` <- `VERSION.bak-20261229-0147`, start. Back to 0144: stop, `bin` <- `bin.bak-20261229-0144`, drop-in <- `/opt/llm/serve/mmproj.conf.bak-20261229-0144`, daemon-reload, start.
 - gpu-rig (address and login: not in this public repo). Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0, K40c (reports cc 3.7, like GK210) CPU 00:01.1, both **PCIe Gen3 x8** since 2026-12-23 (before: x16 and Gen2 x4). Driver 470.256.02, CUDA 11.8.
-- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0147, also built in build-rig (check `git status` first, tests apply diffs there). The old q8r_exact
+- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0149 (`7eabecb`), also built in build-rig (check `git status` first, tests apply diffs there). The old q8r_exact
   WIP is dropped (negative), diff in `patches/wip-0071-q8r-exact.diff`.
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to

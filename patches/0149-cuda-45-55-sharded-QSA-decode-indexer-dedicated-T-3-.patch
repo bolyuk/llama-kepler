@@ -1,0 +1,655 @@
+From 7eabecb818b648c8f3ad80afe365eca5644bcabd Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 29 Dec 2026 18:13:11 +0100
+Subject: [PATCH 149/149] cuda: 45/55 sharded QSA decode indexer, dedicated T=3
+ and multi-block float4 top-k
+
+---
+ ggml/src/ggml-cuda/kepler-qsa.cu | 102 ++++++-
+ ggml/src/ggml-cuda/top-k.cu      | 475 +++++++++++++++++++++++++++++++
+ 2 files changed, 568 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-qsa.cu b/ggml/src/ggml-cuda/kepler-qsa.cu
+index bf2cd12..3448ada 100644
+--- a/ggml/src/ggml-cuda/kepler-qsa.cu
++++ b/ggml/src/ggml-cuda/kepler-qsa.cu
+@@ -591,7 +591,7 @@ static __global__ void __launch_bounds__(32*KI_W, 6) kepler_qsa_index_f16(
+ template <int T>
+ static __global__ void __launch_bounds__(32*KI_W, T == 4 ? 4 : 6) kepler_qsa_index_dec_f16(
+         const char * GGML_CUDA_RESTRICT Q, const char * GGML_CUDA_RESTRICT K, const char * GGML_CUDA_RESTRICT W,
+-        const char * GGML_CUDA_RESTRICT M, char * GGML_CUDA_RESTRICT dst, const int n_token, const int n_key, const int warp_keys,
++        const char * GGML_CUDA_RESTRICT M, char * GGML_CUDA_RESTRICT dst, const int n_token, const int k_beg, const int k_end, const int warp_keys,
+         const int64_t nbq1, const int64_t nbq2, const int64_t nbk2, const int64_t nbw1, const int64_t nbm1, const int64_t nb1) {
+     constexpr int KB = 32/(T*KI_NH); // keys at once
+     static_assert(T*KB*KI_NH == 32, "one value per lane");
+@@ -617,14 +617,14 @@ static __global__ void __launch_bounds__(32*KI_W, T == 4 ? 4 : 6) kepler_qsa_ind
+     const int n_seen = nbm1 == 4 ? *(const int *) m : -1;
+     float      * d = (float *) (dst + t1*nb1);
+ 
+-    const int k0 = (blockIdx.x*KI_W + (threadIdx.x >> 5))*warp_keys;
+-    const int k9 = min(k0 + warp_keys, n_key);
++    const int k0 = k_beg + (blockIdx.x*KI_W + (threadIdx.x >> 5))*warp_keys;
++    const int k9 = min(k0 + warp_keys, k_end);
+     for (int kk = k0; kk < k9; kk += KB) {
+         float4 x[KB];
+         float  s[32];
+ #pragma unroll
+         for (int j = 0; j < KB; ++j) {
+-            const uint2 r = __ldg((const uint2 *) (K + min(kk + j, n_key - 1)*nbk2) + lane);
++            const uint2 r = __ldg((const uint2 *) (K + min(kk + j, k_end - 1)*nbk2) + lane);
+             half2 a, b;
+             *(uint32_t *) &a = r.x;
+             *(uint32_t *) &b = r.y;
+@@ -646,7 +646,74 @@ static __global__ void __launch_bounds__(32*KI_W, T == 4 ? 4 : 6) kepler_qsa_ind
+         float r = fmaxf(s[0], 0.0f)*w;
+         r += __shfl_xor(r, 1);
+         r += __shfl_xor(r, 2);
+-        if (live && kk + k < n_key) {
++        if (live && kk + k < k_end) {
++            d[kk + k] = n_seen >= 0 ? (kk + k < n_seen ? r : -INFINITY) : r + __half2float(__ldg(m + kk + k));
++        }
++    }
++}
++
++extern bool ggml_cuda_has_2gpu_ar();
++
++// Dedicated T=3 decode kernel (80/96 regs, 6 blocks/SMX vs 125 regs / 4 blocks for T=4; bit-exact)
++static __global__ void __launch_bounds__(32*KI_W, 6) kepler_qsa_index_dec_f16_t3(
++        const char * GGML_CUDA_RESTRICT Q, const char * GGML_CUDA_RESTRICT K, const char * GGML_CUDA_RESTRICT W,
++        const char * GGML_CUDA_RESTRICT M, char * GGML_CUDA_RESTRICT dst, const int n_token, const int k_beg, const int k_end, const int warp_keys,
++        const int64_t nbq1, const int64_t nbq2, const int64_t nbk2, const int64_t nbw1, const int64_t nbm1, const int64_t nb1) {
++    (void) n_token;
++    const int lane = threadIdx.x & 31;
++    const int h = lane & 3;
++    const int t = (lane >> 2) & 3;
++    const int k = lane >> 4;
++    const bool live = (h == 0) && (t < 3);
++
++    float4 q[3][KI_NH];
++#pragma unroll
++    for (int a = 0; a < 3; ++a) {
++#pragma unroll
++        for (int b = 0; b < KI_NH; ++b) {
++            q[a][b] = __ldg((const float4 *) (Q + a*nbq2 + b*nbq1) + lane);
++        }
++    }
++    const int t1 = min(t, 2);
++    const float w = __ldg((const float *) (W + t1*nbw1) + h);
++    const half * m = (const half *) (M + t1*nbm1);
++    const int n_seen = nbm1 == 4 ? *(const int *) m : -1;
++    float      * d = (float *) (dst + t1*nb1);
++
++    const int k0 = k_beg + (blockIdx.x*KI_W + (threadIdx.x >> 5))*warp_keys;
++    const int k9 = min(k0 + warp_keys, k_end);
++    for (int kk = k0; kk < k9; kk += 2) {
++        float4 x[2];
++        float  s[32];
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const uint2 r = __ldg((const uint2 *) (K + min(kk + j, k_end - 1)*nbk2) + lane);
++            half2 a, b;
++            *(uint32_t *) &a = r.x;
++            *(uint32_t *) &b = r.y;
++            const float2 fa = __half22float2(a);
++            const float2 fb = __half22float2(b);
++            x[j] = make_float4(fa.x, fa.y, fb.x, fb.y);
++        }
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++#pragma unroll
++            for (int a = 0; a < 3; ++a) {
++#pragma unroll
++                for (int b = 0; b < KI_NH; ++b) {
++                    s[(j*4 + a)*4 + b] = q[a][b].x*x[j].x + q[a][b].y*x[j].y + q[a][b].z*x[j].z + q[a][b].w*x[j].w;
++                }
++            }
++#pragma unroll
++            for (int b = 0; b < KI_NH; ++b) {
++                s[(j*4 + 3)*4 + b] = 0.0f;
++            }
++        }
++        kq_scatter<16>(s, lane);
++        float r = fmaxf(s[0], 0.0f)*w;
++        r += __shfl_xor(r, 1);
++        r += __shfl_xor(r, 2);
++        if (live && kk + k < k_end) {
+             d[kk + k] = n_seen >= 0 ? (kk + k < n_seen ? r : -INFINITY) : r + __half2float(__ldg(m + kk + k));
+         }
+     }
+@@ -672,12 +739,29 @@ void ggml_cuda_kepler_qsa_index(ggml_backend_cuda_context & ctx, ggml_tensor * d
+     const int n_token = q->ne[2];
+     const int n_key   = k->ne[2];
+     if (n_token <= 4) {
++        static const bool qsa_t3    = !getenv("KG_QSA_T3")    || atoi(getenv("KG_QSA_T3"))    != 0;
++        static const int  qsa_shard = getenv("KG_QSA_SHARD")  ?  atoi(getenv("KG_QSA_SHARD")) : 45;
++        static const int  qsa_topk  = getenv("KG_TOPK")       ?  atoi(getenv("KG_TOPK"))      :  3;
++        static const bool qsa_wide  = !getenv("KG_TOPK_WIDE") || atoi(getenv("KG_TOPK_WIDE")) != 0;
++        int k_beg = 0, k_end = n_key;
++        if (qsa_shard > 0 && qsa_topk == 3 && qsa_wide && ggml_cuda_info().device_count == 2 && ggml_cuda_has_2gpu_ar() &&
++                n_key >= 16384 && n_key <= 131072 && (n_key % 4 == 0) && (ctx.device == 0 || ctx.device == 1) &&
++                GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ctx.device].cc) && !turing_mma_available(ggml_cuda_info().devices[ctx.device].cc)) {
++            const int pct   = std::max(25, std::min(75, qsa_shard == 1 ? 45 : qsa_shard));
++            const int split = ((n_key * pct) / 100) & ~15;
++            if (ctx.device == 0) { k_beg = 0; k_end = split; }
++            else                 { k_beg = split; k_end = n_key; }
++        }
+         const int warp_keys = 16;
+-        const int n_block   = (n_key + KI_W*warp_keys - 1)/(KI_W*warp_keys);
+-        auto * kernel = n_token == 1 ? kepler_qsa_index_dec_f16<1> : n_token == 2 ? kepler_qsa_index_dec_f16<2> : kepler_qsa_index_dec_f16<4>;
++        const int n_local   = k_end - k_beg;
++        const int n_block   = (n_local + KI_W*warp_keys - 1)/(KI_W*warp_keys);
++        auto * kernel = n_token == 1 ? kepler_qsa_index_dec_f16<1> :
++                        n_token == 2 ? kepler_qsa_index_dec_f16<2> :
++                        (n_token == 3 && (qsa_t3 || qsa_shard > 0)) ? kepler_qsa_index_dec_f16_t3 :
++                                       kepler_qsa_index_dec_f16<4>;
+         kernel<<<n_block, 32*KI_W, 0, ctx.stream()>>>(
+-            (const char *) q->data, (const char *) k->data, (const char *) w->data, (const char *) m->data, (char *) dst->data, n_token, n_key,
+-            warp_keys, q->nb[1], q->nb[2], k->nb[2], w->nb[1], m->nb[1], dst->nb[1]);
++            (const char *) q->data, (const char *) k->data, (const char *) w->data, (const char *) m->data, (char *) dst->data,
++            n_token, k_beg, k_end, warp_keys, q->nb[1], q->nb[2], k->nb[2], w->nb[1], m->nb[1], dst->nb[1]);
+         CUDA_CHECK(cudaGetLastError());
+         return;
+     }
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index 2bdc118..5e2ba23 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -708,6 +708,452 @@ static void top_k_argsort_cuda(
+     }
+ }
+ 
++
++extern bool ggml_cuda_has_2gpu_ar();
++
++// ============================================================================
++// A42: Multi-block coalesced float4 top-k (KG_TOPK_MB=1) & 45/55 sharded QSA
++// top-k + 4 KB/tok pinned-RAM merge (KG_QSA_SHARD=45/50).
++// ============================================================================
++static constexpr int KG_TK_MAX_R = 4;
++static constexpr int KG_TK_CAP   = 2048;
++static constexpr int KG_TK_MAX_K = 640;
++static constexpr int KG_TK_SLOTS = 4;
++static constexpr int KG_TK_PAD   = 32; // cache-line padding for arrival flags
++
++struct kg_topk_mb_scratch {
++    uint32_t low[KG_TK_MAX_R];
++    int      cnt[KG_TK_MAX_R];
++    uint32_t keys[KG_TK_MAX_R][KG_TK_CAP];
++    int      cols[KG_TK_MAX_R][KG_TK_CAP];
++};
++
++struct kg_qsa_shard_slot {
++    uint32_t keys[KG_TK_MAX_R][KG_TK_MAX_K];
++    int      cols[KG_TK_MAX_R][KG_TK_MAX_K];
++    float    vals[KG_TK_MAX_R][KG_TK_MAX_K];
++};
++
++struct kg_qsa_shard_state {
++    bool initialized = false;
++    kg_topk_mb_scratch * mb_sc[2]   = {nullptr, nullptr};
++    kg_qsa_shard_slot  * host_dev[2]= {nullptr, nullptr}; // [dev][KG_TK_SLOTS] mapped pinned RAM
++    int                * arr_dev[2] = {nullptr, nullptr}; // [dev][KG_TK_SLOTS * KG_TK_PAD]
++    int                * ctr_dev[2] = {nullptr, nullptr}; // monotonic device counter per dev
++};
++
++static kg_qsa_shard_state g_qsa_sh;
++
++static void kg_qsa_shard_ensure_init() {
++    if (g_qsa_sh.initialized) return;
++    int prev = 0;
++    CUDA_CHECK(cudaGetDevice(&prev));
++    const int nd = std::min(2, ggml_cuda_info().device_count);
++    for (int d = 0; d < nd; ++d) {
++        CUDA_CHECK(cudaSetDevice(d));
++        CUDA_CHECK(cudaMalloc(&g_qsa_sh.mb_sc[d], sizeof(kg_topk_mb_scratch)));
++        CUDA_CHECK(cudaMalloc(&g_qsa_sh.ctr_dev[d], sizeof(int)));
++        CUDA_CHECK(cudaMemset(g_qsa_sh.ctr_dev[d], 0, sizeof(int)));
++        void * h_buf = nullptr;
++        CUDA_CHECK(cudaHostAlloc(&h_buf, sizeof(kg_qsa_shard_slot) * KG_TK_SLOTS, cudaHostAllocMapped | cudaHostAllocPortable));
++        CUDA_CHECK(cudaHostGetDevicePointer(&g_qsa_sh.host_dev[d], h_buf, 0));
++        void * h_arr = nullptr;
++        CUDA_CHECK(cudaHostAlloc(&h_arr, sizeof(int) * KG_TK_SLOTS * KG_TK_PAD, cudaHostAllocMapped | cudaHostAllocPortable));
++        memset(h_arr, 0, sizeof(int) * KG_TK_SLOTS * KG_TK_PAD);
++        CUDA_CHECK(cudaHostGetDevicePointer(&g_qsa_sh.arr_dev[d], h_arr, 0));
++    }
++    CUDA_CHECK(cudaSetDevice(prev));
++    g_qsa_sh.initialized = true;
++}
++
++static __device__ __forceinline__ int kg_ld_cv_i32(const int * p) {
++    int v;
++    asm volatile("ld.global.cv.s32 %0, [%1];" : "=r"(v) : "l"(p));
++    return v;
++}
++static __device__ __forceinline__ uint32_t kg_ld_cv_u32(const uint32_t * p) {
++    uint32_t v;
++    asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(p));
++    return v;
++}
++static __device__ __forceinline__ float kg_ld_cv_f32(const float * p) {
++    float v;
++    asm volatile("ld.global.cv.f32 %0, [%1];" : "=f"(v) : "l"(p));
++    return v;
++}
++
++// 9-stage bitonic sort of s_col[0..511] ascending (512 threads, ~2 us in smem) so top_k_lists_kernel
++// (which emits picks in top_k order!) is 100% deterministic & bit-identical to 0144 k_top_k_sampled.
++static __device__ __forceinline__ void kg_bitonic_sort_512(int * s_col, const int tid, const int k) {
++    if (tid >= k && tid < 512) s_col[tid] = 0x7fffffff;
++    __syncthreads();
++    for (int size = 2; size <= 512; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            const int ixj = tid ^ stride;
++            if (ixj > tid) {
++                const bool asc = ((tid & size) == 0);
++                const int a = s_col[tid], b = s_col[ixj];
++                if ((asc && a > b) || (!asc && a < b)) {
++                    s_col[tid] = b;
++                    s_col[ixj] = a;
++                }
++            }
++            __syncthreads();
++        }
++    }
++}
++
++static __global__ void k_mb_sample(const float * __restrict__ src, kg_topk_mb_scratch * sc,
++        int ncols_stride, int k_beg, int k_end, int k) {
++    constexpr int BLOCK_SIZE = 512, CAP = KG_TK_CAP;
++    __shared__ uint32_t keys[2*CAP];
++    __shared__ top_k_select st;
++    const int row = blockIdx.x, tid = threadIdx.x;
++    const int n_local = k_end - k_beg;
++    const float * row_src = src + (int64_t) row * ncols_stride + k_beg;
++    const int most = n_local <= 65536 ? CAP : 2*CAP;
++    const int step = max(8, (n_local + most - 1) / most);
++    const int nsample = n_local / step;
++    const int expect  = k / step;
++    const int srank   = min(nsample, expect + 4 * (int) ceilf(sqrtf((float) expect)) + 4);
++    for (int i = tid; i < nsample; i += BLOCK_SIZE) {
++        keys[i] = top_k_float_to_ordered(__ldg(row_src + i * step + ((i * 5) & 7)));
++    }
++    __syncthreads();
++    top_k_select_smem<BLOCK_SIZE>(keys, st, nsample, srank, 5);
++    if (tid == 0) {
++        sc->low[row] = st.prefix;
++        sc->cnt[row] = 0;
++    }
++}
++
++static __global__ void k_mb_scan(const float * __restrict__ src, kg_topk_mb_scratch * sc,
++        int ncols_stride, int k_beg, int k_end) {
++    constexpr int BLOCK_SIZE = 256, nwarps = 8, CAP = KG_TK_CAP;
++    const int row = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const uint32_t low = sc->low[row];
++    const float * row_src = src + (int64_t) row * ncols_stride + k_beg;
++    const int n_local = k_end - k_beg;
++    const int n4 = n_local >> 2;
++    const float4 * row_f4 = (const float4 *) row_src;
++    const int chunk = (n4 + gridDim.x - 1) / gridDim.x;
++    const int beg = blockIdx.x * chunk;
++    const int end = min(n4, beg + chunk);
++    __shared__ int wg[nwarps];
++    __shared__ int gbase;
++    for (int base = beg; base < end; base += BLOCK_SIZE) {
++        const int idx4 = base + tid;
++        uint32_t k0=0,k1=0,k2=0,k3=0; bool t0=0,t1=0,t2=0,t3=0;
++        if (idx4 < end) {
++            const float4 v = __ldg(row_f4 + idx4);
++            k0 = top_k_float_to_ordered(v.x); k1 = top_k_float_to_ordered(v.y);
++            k2 = top_k_float_to_ordered(v.z); k3 = top_k_float_to_ordered(v.w);
++            t0 = k0 >= low; t1 = k1 >= low; t2 = k2 >= low; t3 = k3 >= low;
++        }
++        const int mine = (int)t0 + (int)t1 + (int)t2 + (int)t3;
++        if (__syncthreads_or(mine > 0)) {
++            int incl = mine;
++#pragma unroll
++            for (int off = 1; off < 32; off <<= 1) {
++                const int v = __shfl_up_sync(0xffffffffu, incl, off, 32);
++                if (lane >= off) incl += v;
++            }
++            if (lane == 31) wg[warp] = incl;
++            __syncthreads();
++            int pos = incl - mine, tot = 0;
++#pragma unroll
++            for (int w = 0; w < nwarps; ++w) {
++                const int v = wg[w];
++                if (w < warp) pos += v;
++                tot += v;
++            }
++            if (tid == 0) gbase = atomicAdd(&sc->cnt[row], tot);
++            __syncthreads();
++            int gp = gbase + pos;
++            const int c0 = k_beg + (idx4 << 2);
++            if (t0 && gp < CAP) { sc->keys[row][gp] = k0; sc->cols[row][gp] = c0;     } if (t0) ++gp;
++            if (t1 && gp < CAP) { sc->keys[row][gp] = k1; sc->cols[row][gp] = c0 + 1; } if (t1) ++gp;
++            if (t2 && gp < CAP) { sc->keys[row][gp] = k2; sc->cols[row][gp] = c0 + 2; } if (t2) ++gp;
++            if (t3 && gp < CAP) { sc->keys[row][gp] = k3; sc->cols[row][gp] = c0 + 3; } if (t3) ++gp;
++            __syncthreads();
++        }
++    }
++    // Tail elements if n_local % 4 != 0 (handled by block 0)
++    if (blockIdx.x == 0 && (n_local & 3) != 0) {
++        const int rem0 = n4 << 2;
++        if (tid < (n_local - rem0)) {
++            const int off = rem0 + tid;
++            const uint32_t ky = top_k_float_to_ordered(__ldg(row_src + off));
++            if (ky >= low) {
++                const int gp = atomicAdd(&sc->cnt[row], 1);
++                if (gp < CAP) { sc->keys[row][gp] = ky; sc->cols[row][gp] = k_beg + off; }
++            }
++        }
++    }
++}
++
++// Fallback exact radix select on a sub-range [k_beg, k_end) if n < k || n > CAP (rare <0.01%)
++static __device__ __noinline__ void kg_fallback_range(
++        const float * __restrict__ src, int * __restrict__ dst_cols, uint32_t * __restrict__ dst_keys, float * __restrict__ dst_vals,
++        int ncols_stride, int k_beg, int k_end, int k) {
++    constexpr int BLOCK_SIZE = 512, nwarps = 16;
++    __shared__ top_k_select st;
++    __shared__ int wg[nwarps], wt[nwarps];
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const int row = blockIdx.x;
++    const int n_local = k_end - k_beg;
++    const float * row_src = src + (int64_t) row * ncols_stride + k_beg;
++
++    uint32_t any = 0, all = 0xffffffffu;
++    for (int c = tid; c < n_local; c += BLOCK_SIZE) {
++        const uint32_t ky = top_k_float_to_ordered(__ldg(row_src + c));
++        any |= ky; all &= ky;
++    }
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        any |= __shfl_xor_sync(0xffffffffu, any, off, 32);
++        all &= __shfl_xor_sync(0xffffffffu, all, off, 32);
++    }
++    if (lane == 0) { st.wor[warp] = any; st.wand[warp] = all; }
++    __syncthreads();
++    if (tid == 0) {
++        for (int w = 0; w < nwarps; ++w) { any |= st.wor[w]; all &= st.wand[w]; }
++        const int high = 32 - __clz(any ^ all);
++        st.high = high; st.mask = high == 32 ? 0u : ~0u << high; st.prefix = all & st.mask; st.rank = k; st.cnt = n_local;
++    }
++    __syncthreads();
++    int shift = st.high;
++    for (int digit = 0; digit < 8 && shift > 0; ++digit) {
++        if (st.cnt == st.rank) break;
++        const int bits = min(4, shift); shift -= bits;
++        const uint32_t prefix = st.prefix, mask = st.mask, dmask = (1u << bits) - 1;
++        int cnt[16] = {};
++        for (int c = tid; c < n_local; c += BLOCK_SIZE) {
++            const uint32_t ky = top_k_float_to_ordered(__ldg(row_src + c));
++            if ((ky & mask) == prefix) {
++                const uint32_t d = (ky >> shift) & dmask;
++#pragma unroll
++                for (int b = 0; b < 16; ++b) cnt[b] += d == (uint32_t) b;
++            }
++        }
++        top_k_sum_digits(cnt, st.wsum[warp], lane);
++        __syncthreads();
++        if (warp == 0) {
++            int total = 0;
++            if (lane < 16) {
++#pragma unroll
++                for (int w = 0; w < nwarps; ++w) total += st.wsum[w][lane];
++            }
++            int s = total;
++#pragma unroll
++            for (int off = 1; off < 16; off <<= 1) {
++                const int v = __shfl_down_sync(0xffffffffu, s, off, 32);
++                if (lane + off < 16) s += v;
++            }
++            const int rank = st.rank, greater = s - total;
++            if (lane < 16 && greater < rank && s >= rank) {
++                st.prefix = prefix | ((uint32_t) lane << shift);
++                st.mask   = mask | (dmask << shift);
++                st.rank   = rank - greater;
++                st.cnt    = total;
++            }
++        }
++        __syncthreads();
++    }
++    const uint32_t thr = st.prefix, mask = st.mask; const int rank = st.rank;
++    const uint32_t lt = (1u << lane) - 1;
++    int sel_before = 0, ties_before = 0;
++    for (int tile = 0; tile < n_local; tile += BLOCK_SIZE) {
++        const int c = tile + tid;
++        const float val = c < n_local ? __ldg(row_src + c) : 0.0f;
++        const uint32_t raw_key = c < n_local ? top_k_float_to_ordered(val) : 0;
++        const uint32_t key = raw_key & mask;
++        const bool g = c < n_local && key > thr, t = c < n_local && key == thr;
++        const uint32_t bg = __ballot_sync(0xffffffffu, g), bt = __ballot_sync(0xffffffffu, t);
++        if (lane == 0) { wg[warp] = __popc(bg); wt[warp] = __popc(bt); }
++        __syncthreads();
++        int g_b = __popc(bg & lt), t_b = __popc(bt & lt), g_t = 0, t_t = 0;
++#pragma unroll
++        for (int w = 0; w < nwarps; ++w) { if (w < warp) { g_b += wg[w]; t_b += wt[w]; } g_t += wg[w]; t_t += wt[w]; }
++        if (g) {
++            const int o = sel_before + g_b;
++            dst_cols[o] = k_beg + c;
++            if (dst_keys) { dst_keys[o] = raw_key; dst_vals[o] = val; }
++        }
++        if (t && ties_before + t_b < rank) {
++            const int o = k - rank + ties_before + t_b;
++            dst_cols[o] = k_beg + c;
++            if (dst_keys) { dst_keys[o] = raw_key; dst_vals[o] = val; }
++        }
++        sel_before += g_t; ties_before += t_t;
++        __syncthreads();
++    }
++}
++
++// Tie-exact selection of k items from (keys[0..n-1], cols[0..n-1]):
++// breaks ties at thr strictly by SMALLEST column index (~col) -> 100% deterministic & bit-identical to 0144!
++static __device__ __forceinline__ void kg_select_exact_smem(
++        uint32_t * keys, int * cols, int n, int k,
++        int * out_cols, uint32_t * out_keys, float * out_vals,
++        const float * row_src, const float * vals_in, float * src0_mut, int dev, int split_c) {
++    constexpr int BLOCK_SIZE = 512, nwarps = 16;
++    __shared__ top_k_select st;
++    __shared__ int wg[nwarps], wt[nwarps];
++    __shared__ uint32_t tie_inv[KG_TK_CAP];
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    top_k_select_smem<BLOCK_SIZE>(keys, st, n, k, 8);
++    const uint32_t thr = st.prefix, mask = st.mask;
++    const int rank = st.rank, cnt_tie = st.cnt;
++    uint32_t tie_thr = 0, tie_mask = 0; int tie_rank = 0;
++    const bool need_tie_break = (cnt_tie > rank);
++    if (need_tie_break) {
++        int nt = 0;
++        const uint32_t lt = (1u << lane) - 1;
++        for (int tile = 0; tile < n; tile += BLOCK_SIZE) {
++            const int c = tile + tid;
++            const bool t = c < n && (keys[c] & mask) == thr;
++            const uint32_t bt = __ballot_sync(0xffffffffu, t);
++            if (lane == 0) wt[warp] = __popc(bt);
++            __syncthreads();
++            int tb = __popc(bt & lt), tt = 0;
++#pragma unroll
++            for (int w = 0; w < nwarps; ++w) { if (w < warp) tb += wt[w]; tt += wt[w]; }
++            if (t) tie_inv[nt + tb] = ~(uint32_t) cols[c];
++            nt += tt;
++            __syncthreads();
++        }
++        top_k_select_smem<BLOCK_SIZE>(tie_inv, st, nt, rank, 8);
++        tie_thr = st.prefix; tie_mask = st.mask; tie_rank = st.rank;
++    }
++    const uint32_t lt = (1u << lane) - 1;
++    int sel_before = 0, ties_before = 0;
++    for (int tile = 0; tile < n; tile += BLOCK_SIZE) {
++        const int c = tile + tid;
++        const uint32_t raw_key = c < n ? keys[c] : 0;
++        const uint32_t key = raw_key & mask;
++        const bool g = c < n && key > thr;
++        bool t = c < n && key == thr;
++        if (t && need_tie_break) {
++            const uint32_t inv = (~(uint32_t) cols[c]) & tie_mask;
++            t = (inv > tie_thr) || (inv == tie_thr && tie_rank > 0);
++        }
++        const uint32_t bg = __ballot_sync(0xffffffffu, g), bt = __ballot_sync(0xffffffffu, t);
++        if (lane == 0) { wg[warp] = __popc(bg); wt[warp] = __popc(bt); }
++        __syncthreads();
++        int g_b = __popc(bg & lt), t_b = __popc(bt & lt), g_t = 0, t_t = 0;
++#pragma unroll
++        for (int w = 0; w < nwarps; ++w) { if (w < warp) { g_b += wg[w]; t_b += wt[w]; } g_t += wg[w]; t_t += wt[w]; }
++        if (g) {
++            const int o = sel_before + g_b;
++            const int col = cols[c];
++            out_cols[o] = col;
++            if (out_keys) { out_keys[o] = raw_key; out_vals[o] = __ldg(row_src + col); }
++            if (src0_mut && ((dev == 0 && c >= split_c) || (dev == 1 && c < split_c))) src0_mut[col] = vals_in[c];
++        }
++        if (t && ties_before + t_b < rank) {
++            const int o = k - rank + ties_before + t_b;
++            const int col = cols[c];
++            out_cols[o] = col;
++            if (out_keys) { out_keys[o] = raw_key; out_vals[o] = __ldg(row_src + col); }
++            if (src0_mut && ((dev == 0 && c >= split_c) || (dev == 1 && c < split_c))) src0_mut[col] = vals_in[c];
++        }
++        sel_before += g_t; ties_before += t_t;
++        __syncthreads();
++    }
++}
++
++// Finish kernel: standalone (sh_slots == nullptr) OR sharded stage 1 (writes top-k to pinned host sh_slots[slot])
++static __global__ void k_mb_finish(const float * __restrict__ src, const kg_topk_mb_scratch * sc,
++        int * __restrict__ dst, kg_qsa_shard_slot * sh_slots, const int * ctr_dev,
++        int ncols_stride, int k_beg, int k_end, int k) {
++    constexpr int BLOCK_SIZE = 512, CAP = KG_TK_CAP;
++    __shared__ uint32_t keys[CAP];
++    __shared__ int cols[CAP];
++    __shared__ int out_s[512];
++    const int row = blockIdx.x, tid = threadIdx.x;
++
++    const bool do_sort = (sh_slots == nullptr && k <= 512);
++    int * out_cols = do_sort ? out_s : (dst ? (dst + (int64_t) row * k) : nullptr);
++    uint32_t * out_keys = nullptr;
++    float    * out_vals = nullptr;
++    if (sh_slots != nullptr) {
++        const int slot = (*(const volatile int *) ctr_dev + 1) & (KG_TK_SLOTS - 1);
++        out_cols = sh_slots[slot].cols[row];
++        out_keys = sh_slots[slot].keys[row];
++        out_vals = sh_slots[slot].vals[row];
++    }
++
++    const int n = sc->cnt[row];
++    if (n < k || n > CAP) {
++        kg_fallback_range(src, dst ? (dst + (int64_t) row * k) : out_cols, out_keys, out_vals, ncols_stride, k_beg, k_end, k);
++        if (sh_slots != nullptr) { __syncthreads(); __threadfence_system(); }
++        return;
++    }
++    for (int i = tid; i < n; i += BLOCK_SIZE) {
++        keys[i] = sc->keys[row][i];
++        cols[i] = sc->cols[row][i];
++    }
++    __syncthreads();
++    kg_select_exact_smem(keys, cols, n, k, out_cols, out_keys, out_vals,
++        src + (int64_t) row * ncols_stride, nullptr, nullptr, 0, 0);
++    if (do_sort) {
++        kg_bitonic_sort_512(out_s, tid, k);
++        if (tid < k) dst[(int64_t) row * k + tid] = out_s[tid];
++    }
++    if (sh_slots != nullptr) {
++        __syncthreads();
++        __threadfence_system();
++    }
++}
++
++// 1-warp sync over pinned RAM (exact allreduce.cuh volatile + double __threadfence_system pattern)
++static __global__ void k_qsa_sync(int * ctr_dev, int * arr_mine, const int * arr_other) {
++    if (threadIdx.x == 0) {
++        const int tok  = *(const volatile int *) ctr_dev + 1;
++        const int slot = tok & (KG_TK_SLOTS - 1);
++        *(volatile int *) ctr_dev = tok;
++        __threadfence_system();
++        *(volatile int *) (arr_mine + slot * KG_TK_PAD) = tok;
++        __threadfence_system();
++        const volatile int * f = (const volatile int *) (arr_other + slot * KG_TK_PAD);
++        while (*f < tok) {
++        }
++    }
++}
++
++// Exact merge of dev0's top-k + dev1's top-k -> global top-k (100% bit-identical to 0144 on BOTH GPUs!)
++static __global__ void k_qsa_merge(
++        float * __restrict__ src0_mut, int * __restrict__ dst,
++        const kg_qsa_shard_slot * sh_dev0, const kg_qsa_shard_slot * sh_dev1,
++        const int * ctr_dev, int dev, int ncols, int k) {
++    constexpr int BLOCK_SIZE = 512;
++    __shared__ uint32_t keys[2 * KG_TK_MAX_K];
++    __shared__ int      cols[2 * KG_TK_MAX_K];
++    __shared__ float    vals[2 * KG_TK_MAX_K];
++    __shared__ int      out_s[512];
++
++    const int row = blockIdx.x, tid = threadIdx.x;
++    const bool do_sort = (k <= 512);
++    const int slot = (*(const volatile int *) ctr_dev) & (KG_TK_SLOTS - 1);
++    for (int i = tid; i < k; i += BLOCK_SIZE) {
++        keys[i]     = kg_ld_cv_u32(&sh_dev0[slot].keys[row][i]);
++        cols[i]     = kg_ld_cv_i32(&sh_dev0[slot].cols[row][i]);
++        vals[i]     = kg_ld_cv_f32(&sh_dev0[slot].vals[row][i]);
++        keys[k + i] = kg_ld_cv_u32(&sh_dev1[slot].keys[row][i]);
++        cols[k + i] = kg_ld_cv_i32(&sh_dev1[slot].cols[row][i]);
++        vals[k + i] = kg_ld_cv_f32(&sh_dev1[slot].vals[row][i]);
++    }
++    __syncthreads();
++    int * row_dst = dst + (int64_t) row * k;
++    int * out_c   = do_sort ? out_s : row_dst;
++    kg_select_exact_smem(keys, cols, 2 * k, k, out_c, nullptr, nullptr,
++        nullptr, vals, src0_mut + (int64_t) row * ncols, dev, k);
++    if (do_sort) {
++        kg_bitonic_sort_512(out_s, tid, k);
++        if (tid < k) row_dst[tid] = out_s[tid];
++    }
++}
++
+ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * src0   = dst->src[0];
+     const float *       src0_d = (const float *) src0->data;
+@@ -725,6 +1171,11 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_pool & pool  = ctx.pool();
+ 
+     const int device = ggml_cuda_get_device();
++    static const bool kg_topk_mb_init = !getenv("KG_TOPK_MB")  || atoi(getenv("KG_TOPK_MB"))   != 0;
++    static const int  kg_qsa_sh_init  = getenv("KG_QSA_SHARD") ?  atoi(getenv("KG_QSA_SHARD")) : 45;
++    if (kg_topk_mb_init || kg_qsa_sh_init > 0) {
++        kg_qsa_shard_ensure_init();
++    }
+ 
+     // Kepler: default (KG_TOPK=3) one-block radix-16 select while the row fits in shared memory (~10k columns), which
+     // replaces a full CUB radix sort (~220 us on a K40 for the 2112-wide QSA indexer row at 8k context). Other values
+@@ -745,6 +1196,30 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     static const bool kg_topk_wide = [] { const char * e = getenv("KG_TOPK_WIDE"); return e == nullptr || atoi(e) != 0; }();
+     if (kg_topk == 3 && kg_topk_wide && ncols <= 131072 && GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc) &&
+             !turing_mma_available(ggml_cuda_info().devices[device].cc)) {
++        static const bool kg_topk_mb  = !getenv("KG_TOPK_MB")  || atoi(getenv("KG_TOPK_MB"))   != 0;
++        static const int  kg_qsa_sh   = getenv("KG_QSA_SHARD") ?  atoi(getenv("KG_QSA_SHARD")) : 45;
++        if (kg_qsa_sh > 0 && ggml_cuda_info().device_count == 2 && ggml_cuda_has_2gpu_ar() && src0->op == GGML_OP_LIGHTNING_INDEXER &&
++                nrows <= KG_TK_MAX_R && ncols >= 16384 && (ncols % 4 == 0) && k <= KG_TK_MAX_K && (device == 0 || device == 1)) {
++            const int pct   = std::max(25, std::min(75, kg_qsa_sh == 1 ? 45 : kg_qsa_sh));
++            const int split = ((int) ncols * pct / 100) & ~15;
++            const int k_beg = (device == 0) ? 0 : split;
++            const int k_end = (device == 0) ? split : (int) ncols;
++            const int peer  = 1 - device;
++            k_mb_sample<<<nrows, 512, 0, stream>>>(src0_d, g_qsa_sh.mb_sc[device], (int) ncols, k_beg, k_end, (int) k);
++            k_mb_scan<<<dim3(30, nrows), 256, 0, stream>>>(src0_d, g_qsa_sh.mb_sc[device], (int) ncols, k_beg, k_end);
++            k_mb_finish<<<nrows, 512, 0, stream>>>(src0_d, g_qsa_sh.mb_sc[device], nullptr, g_qsa_sh.host_dev[device], g_qsa_sh.ctr_dev[device], (int) ncols, k_beg, k_end, (int) k);
++            k_qsa_sync<<<1, 32, 0, stream>>>(g_qsa_sh.ctr_dev[device], g_qsa_sh.arr_dev[device], g_qsa_sh.arr_dev[peer]);
++            k_qsa_merge<<<nrows, 512, 0, stream>>>(const_cast<float *>(src0_d), dst_d, g_qsa_sh.host_dev[0], g_qsa_sh.host_dev[1], g_qsa_sh.ctr_dev[device], device, (int) ncols, (int) k);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++        if (kg_topk_mb && sampled && nrows <= KG_TK_MAX_R && ncols >= 16384 && (ncols % 4 == 0) && k <= KG_TK_MAX_K && (device == 0 || device == 1)) {
++            k_mb_sample<<<nrows, 512, 0, stream>>>(src0_d, g_qsa_sh.mb_sc[device], (int) ncols, 0, (int) ncols, (int) k);
++            k_mb_scan<<<dim3(30, nrows), 256, 0, stream>>>(src0_d, g_qsa_sh.mb_sc[device], (int) ncols, 0, (int) ncols);
++            k_mb_finish<<<nrows, 512, 0, stream>>>(src0_d, g_qsa_sh.mb_sc[device], dst_d, nullptr, nullptr, (int) ncols, 0, (int) ncols, (int) k);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
+         if (sampled) {
+             k_top_k_sampled<<<nrows, 512, 0, stream>>>(src0_d, dst_d, ncols, k);
+         } else {
+-- 
+2.34.1
+

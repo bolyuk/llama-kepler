@@ -1,6 +1,20 @@
 # Claims of older reports and reviews, all checked or closed (moved out of TOTEST.md on 2026-12-26)
 Numbers: RESULTS.md. "PLAN" here means PLAN-OLD.md.
 
+## Closed by 2026-12-29 hardware tests & audit (`research/2026-12-29-audit-qwen4-k40.pdf`, `research/2026-12-29-audit-notes.md`)
+| idea | why closed |
+|---|---|
+| `KG_AR_FMT=1` (FP16 AllReduce wire) at 400k `NMAX=2` | Measured (`rt_ab.sh`): 85.41 -> 83.11 t/s (-2.7 % slower), `head_test` 78.59 -> 76.23 (-3.0 %, acc 73.4 -> 72.3 %). Breaks `hc_site` F32 fusion. |
+| `KG_GRAPH_MAX_INST=400` vs `200` at 400k `NMAX=2` | Measured (`rt_ab.sh`): 85.41 -> 85.56 t/s (+0.17 %, noise) for +123 MiB VRAM (11960 -> 12083). Keep 200. |
+| Larger meta graph cache (`MAX_GRAPH_CACHE 6->12`) & `alloc_buffer` `n_stc_slots 2->12` | Measured (`ab_step12.sh`): `hits=3434, rebuilds=166, epoch_evict=0` identical in both; +49 MiB VRAM and -0.3 % (78.88 -> 78.67 t/s). Zero evictions occur today. |
+| Expert dedup A5 (`smem`/`__ldg`/`kx8`/`half2` or register pair-dedup at `NMAX=2`) | `smem`/`__ldg` 1.5-2.25x slower (`q4_K down` 49 -> 110.5 us); `kx8` 1.5-2.3x slower; `half2` spills. Register `kx_glu_pair<0,10>` (96 regs, 0 spills, `0110` I2F, `rel 0.0e+00`) won -7.5/-15.8 % on synthetic `NT=3`, but tied E2E on `llama-server` (`base 79.00` vs `79.10/79.15 t/s`, identical hashes) due to ~15-20 % real overlap and 60 % 1-draft rounds. |
+| `cuBLAS` K-split / padding on `2048x1024x2048` | Clean idle `cublas_diag.cu`: K40m 2.641 ms vs K40c 2.764 ms (4.6 % gap, not 19 %); `pad +16` and `2xN/2` split are slower. |
+| `Sign + 3-bit LUT` codebook for 24 `iq4_xs` layers | Closed by 2026-12-29 audit: inferior quality/rate to `FWHT-256 + Q4_0 (b64)` / `Q4_1 (b128)`. |
+| Unsloth Dynamic v3.5 prebuilt GGUFs (`SC117/Qwen4-35B-A3B-abliterated-UD-GGUF`) | GGUF headers checked 2026-12-29: `UD-Q4_K_XL` (v3.5) = 23.37 GiB (OOM on 2xK40); `UD-Q4_K_M` (`lm_head=Q8_0`) & `UD-IQ4_XS` are unchanged v3.1; `UD-Q3_K_XL` (v3.5) uses `48x IQ3_S` (no Kepler kernel, 3.91 insns/wt, slower than `IQ4_XS`). Requantize local BF16 once v3.5 imatrix is published (B-UD35). |
+| `DFlash2` width 8, `conv1d+GDN`, `RetroInferV2`, naive `KV-prefetch` | Closed by 2026-12-29 audit (verify cost / no win / redundant with existing 4-way cell cache). |
+| `A44`: Indexer `kpool` `F16 -> INT8` for speed | Measured (`bench_qsa_idx.cu`, 380k `T=2`): `INT8` (`132 B/key`) `197.5 us` vs `F16` `184.6 us` (`-7 %` slower on Kepler due to `I2F` throughput). |
+| `R7`: `DFlash2` width 2-3 with upstream fixes (`6d44fea7e`, `e24105dc9`) | Measured (Colab L4, 24 prompts on our abliterated target): 48.9 % both-accepted (< 50 % break-even, trails `v3` 56.8 %: 2.18 vs 2.36 tok/round; Russian 48 % vs 72 %; width 3 unchanged). |
+
 ## Closed by 2026-12-26 deep research (post-0136, `research/2026-12-26-report.md`) — do not reopen
 | idea | why closed |
 |---|---|

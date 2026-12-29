@@ -3178,6 +3178,78 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - The K40c ignores lower application clocks (875 MHz under load whatever `nvidia-smi -ac` says), so its half of the test is missing. `nvidia-smi -acp UNRESTRICTED` had no effect either, the test runs as root.
 - 12032 MiB of VRAM per card written and read back: 0 errors.
 
+### Runtime A/B at 400k (`0147`, `NMAX=2`, head A1, `/opt/llm/tmp/dedup/rt_ab.sh`, 2026-12-29)
+- 40 prompts (`draftlog.py`, 10 text kinds) + 6 standard prompts (`head_test.py`), `-c 409600 --cache-ram 0 --ctx-checkpoints 4`:
+
+| variant | 10-text mean, t/s | `head_test`, t/s | acc | peak VRAM, MiB | verdict |
+|---|---|---|---|---|---|
+| `KG_GRAPH_MAX_INST=200`, `KG_AR_FMT=0` (base) | 85.35 | 78.50 | 73.4 % | 11960 | baseline |
+| repeat of baseline | 85.48 | 78.68 | 73.4 % | 11960 | noise +-0.13 t/s, all 6 hashes identical |
+| `KG_GRAPH_MAX_INST=400`, `KG_AR_FMT=0` | 85.56 | 78.85 | 73.4 % | 12083 | neutral (+0.17 %), not worth +123 MiB -> **closed** |
+| `KG_GRAPH_MAX_INST=200`, `KG_AR_FMT=1` (FP16 AR) | **83.11** | **76.23** | 72.3 % | 11960 | **-2.7 / -3.0 % slower** (breaks `hc_site` F32 fusion) -> **closed** |
+
+### Closed: expert dedup A5 (`px_dedup*.cu`, `test_a5_i2f.cu`, `ab_step12.sh`, 2026-12-29)
+- Standalone Kepler microbench on both cards refuted `smem` (`LDS.128`) and `__ldg` (`LDG.128`) for `x` (1.5-2.25x slower; `q4_K down` 49.0 -> 110.5 us at 0 spills), `kx8` (1.5-2.3x slower), and `half2`-packed `x` (spills and `F2F` overhead).
+- Register-resident pair-dedup (`kx_glu_pair<0,10>`, 96 regs, 0 spills, 4-insn `__ballot_sync` pairing, with `0110` I2F, bit-identical `rel 0.0e+00`) beat `0110` prod on synthetic IDs (21 / 35 / 44 % overlap for `NT=2/3/4`):
+  - K40m (`iq4_xs` GLU, cold): `NT=2` 84.34 -> 82.28 us (-2.4 %), `NT=3` 121.10 -> 112.00 us (-7.5 %), `NT=4` 157.82 -> 140.14 us (-11.2 %).
+  - K40c (`iq4_xs` GLU, cold): `NT=2` 75.04 -> 67.78 us (-9.7 %), `NT=3` 106.52 -> 89.74 us (-15.8 %), `NT=4` 137.89 -> 111.82 us (-18.9 %).
+- End-to-end `llama-server` A/B (`ab_step12.sh`, `0147`, `-c 409600`, `NMAX=2`, `head_test.py`, all 6 prompt hashes identical):
+  - `base_a / base_b`: 79.11 / 78.88 t/s (mean 79.00, 11896 MiB).
+  - `KG_XPAIR=1` (`NT=2..4`): 79.10 t/s; `KG_XPAIR=2` (`NT=3..4`): 79.15 t/s (+0.15 t/s, within noise). Real Qwen4 2-3 token expert overlap (~15-20 %) and 60 % 1-draft rounds leave too little gain -> **closed at `NMAX=2`**.
+
+### Closed: larger meta graph cache & `alloc_buffer` STC slots (`ab_step12.sh`, 2026-12-29)
+- Raising `MAX_GRAPH_CACHE` 6 -> 12 and `alloc_buffer` `n_stc_slots` 2 -> 12 in `ggml-backend-meta.cpp` (`head_test.py`, `-c 409600`, `NMAX=2`):
+  - Instrumented `[meta_cache]` counters: `hits=3434, rebuilds=166, epoch_evict=0` **identical** for `(6, 2)` and `(12, 12)` — all 166 rebuilds are new graph UIDs, zero cache evictions occur today.
+  - Speed & VRAM: `79.11 / 78.88` (base, 11896 MiB) vs `78.67 t/s` (`meta_12`, 11945 MiB, +49 MiB VRAM, -0.3 %) -> **closed**.
+
+### Closed: `cuBLAS` `2048 x 1024 x 2048` diagnostic (`cublas_diag.cu`, 2026-12-29)
+- Clean idle K40m / K40c (`0099` `NN`): `2048x1024x2048` 2.641 ms (3.25 TFLOPS) / 2.764 ms (3.11 TFLOPS, 4.6 % gap, not 19 %); `4096x1024x2048` 5.227 / 4.821 ms; `6144x1024x2048` 7.500 / 6.927 ms. `NN pad +16` and `2 x N/2` split are slower -> **closed**.
+
+### Microbench: multi-block coalesced `float4` top-k for 256k-400k (`bench_topk_mb.cu`, 2026-12-29)
+- `k_top_k_sampled` (`0144`) is 30,848 bytes (inlined fallback, 4x L1 I-cache), reads stride-8 scalar, and launches only `nrows = 2..3` blocks on 15 SMXs.
+- Compared exact `0144` against single-block `float4` and 3-stage multi-block `float4` (`k_mb_sample -> k_mb_scan(G blocks/row) -> k_mb_finish`, 32-36 regs, 0 spills, `bad_rows=0`), K40m (K40c within 1 us):
+
+| `ncols` (context) | `nrows` | `0144` prod, us (10 layers) | 1-blk `float4`, us | multi-block `G=30`, us (10 layers) | gain |
+|---|---|---|---|---|---|
+| 25000 (100k) | 2 / 3 | 66.7 / 66.8 (0.67 ms) | 72.0 / 72.0 | 62.2 / 62.4 (0.62 ms) | -7 % (-0.05 ms) |
+| 64000 (256k) | 2 / 3 | 92.7 / 93.0 (0.93 ms) | 109.6 / 110.4 | 70.5 / 73.2 (0.71-0.73 ms) | -24 % (-0.21 ms) |
+| 95000 (380k) | 2 / 3 | 121.9 / 122.0 (1.22 ms) | 143.7 / 143.9 | **80.4 / 83.1 (0.80-0.83 ms)** | **-34 % (-0.41 ms)** |
+| 102400 (409k) | 2 / 3 | 122.7 / 123.4 (1.23 ms) | 149.9 / 150.7 | **79.0 / 82.3 (0.79-0.82 ms)** | **-36 % (-0.44 ms)** |
+
+- Also establishes that `0144` top-k takes `1.23 ms` at 380k-409k (not `~3.1 ms` estimated in the 2026-12-29 report), so the largest remaining 380k decode cost (`~3-3.5 ms` of the `78.9 -> 61.8 t/s` drop) is mirrored `kepler_qsa_index_dec_f16` (A42).
+- Hot decode kernel code sizes (`codesize.py` on `0147`): `k_top_k_sampled` 30848 B, `kepler_hc_site_q8r<2,2,true>` 14784 B, `kepler_hc_site_q8r<3,1,false>` 10688 B, `kepler_gemv_q8r_t2_multi<...,3,true>` 9728 B, `gated_delta_net_cuda<128,false,false,true,4,true>` 8448 B (only 256 B over 8 KiB L1 I-cache).
+
+### Confirmed lossless: A43 merged CUDA graphs with short prologue (`a43-merged-graphs.diff`, 2026-12-29)
+- Adapts `bench/0112-merged-graphs.diff` to `0147` (`pd.sent = false`, `!ggml_is_token_split`) and fixes all three causes of the earlier `0112` / `draftlog` regressions:
+  1. **Short prologue `KG_GRAPH_FIRST=1`:** chunk 0 holds `[0, 1)` (~3 us launch) so both GPUs start in parallel before host queues 8-segment chunks (`KG_GRAPH_MERGE=8`, driver 470 sweet spot; chunks >= 16 and geometric ramp were slower: `merge20_f1 78.85`, `merge80_f1 78.47`, `ramp_16 79.07`, `ramp_64 78.95` vs `merge8_f1 79.62`).
+  2. **Exact `total_weight` + small-first LRU eviction:** storing exact `n_seg` (instead of `ceil(n_seg/n_chunks) * n_chunks = 88`) and preferring to evict small unmerged graphs (`draft` / SAM catch-up) when `n_new < 16` stops ping-pong eviction of entire 80-subgraph target widths (`code/mixed/json/math` went from `83.2 -> 85.96 t/s`; evictions dropped 8.8x: `24990 -> 2838`).
+  3. **Capture-both-before-launch:** captures and instantiates both GPUs for each chunk before calling `cudaGraphLaunch` on either, removing cross-GPU PCIe spin-wait during `cudaGraphInstantiate`.
+- End-to-end A/B (`0147`, `-c 409600`, `NMAX=2`, head A1, all 6/6 `head_test` SHA-256 hashes bit-identical):
+  - **`head_test.py` (6 prompts, clean, no `MEM_LOG`):** `base_a / base_b` `79.01 / 79.00` -> **`79.54 t/s`** (`+0.68 %`, faster 6/6, VRAM `11896 -> 11895 MiB`); earlier alternating A/B `78.98 ± 0.13` -> **`79.62 / 79.62 t/s`** (`+0.81 %`, `-0.20 ms/round`, `-3 MiB`).
+  - **`draftlog.py` (40 prompts, 10 text kinds, with `KG_GRAPH_MEM_LOG=1`):** `base_v2` `85.15 t/s` (`base_a/b` clean `85.42 t/s`) -> **`85.96 t/s`** (`+0.95 %` vs `base_v2`, `+0.63 %` vs clean base, faster or tied on all 10/10 categories: `code 92.45`, `mixed 85.37`, `json 91.06`, `prose 75.69`, `math 92.30`, `code-think 88.29`, `mixed-think 83.41`, `json-think 88.56`, `prose-think 74.09`, `math-think 88.35`; VRAM `11958 -> 11957 MiB`).
+
+### Confirmed lossless: A42 400k QSA speedup (`a42-qsa-shard.diff`, 2026-12-29)
+- Three-part lossless optimization for `kepler-qsa.cu` + `top-k.cu` (guarded by `ggml_cuda_has_2gpu_ar()` so `-sm layer` / single-GPU never deadlocks; all new kernels verified `STACK:0 LOCAL:0`: `k_mb_finish` 61 regs, `k_qsa_sync` 9 regs, `k_qsa_merge` 56 regs):
+  1. **Dedicated `T=3` decode indexer (`KG_QSA_T3=1`):** `kepler_qsa_index_dec_f16_t3` uses 80/96 regs (6 blk/SMX vs 125 regs / 4 blk/SMX in `<4>`), bit-exact (`err 0.0e+00`). Microbench (`bench_qsa_idx.cu`, K40m 10 layers): 380k `4.07 -> 3.00 ms` (`-1.07 ms`), 409k `4.38 -> 3.22 ms` (`-1.16 ms`).
+  2. **Multi-block coalesced `float4` top-k (`KG_TOPK_MB=1`):** `k_mb_sample -> k_mb_scan(G=30) -> k_mb_finish` with exact tie-breaking by `~col` + 9-stage `kg_bitonic_sort_512` in smem (preserves exact ascending cell order required by `top_k_lists_kernel`).
+  3. **45/55 sharded QSA decode + 4 KB/tok pinned-RAM merge (`KG_QSA_SHARD=45`):** for `nrows <= 4, ncols >= 16384`, K40m scores `[0, 45%)` and K40c scores `[45%, 100%)` (balancing K40c's ~18 % faster indexer), exchanges top-512 `{key, col, val}` via mapped pinned host RAM (`volatile` + double `__threadfence_system()` + `ld.global.cv`), and merges into exact global top-512 on both cards. Microbench `bench_qsa_idx.cu` K40m 380k `T=3`: `4.07 -> 1.57 ms` (`-2.51 ms`), 409k `T=3`: `4.38 -> 1.68 ms` (`-2.71 ms`). Standalone 2-GPU unit test (`test_qsa_2gpu.cu`, 20 iters x 2 devs x 3 rows x 512 K including 95 % zero ties & `-inf` tails): `0 / 61,440` mismatches.
+- End-to-end `llama-server` A/B (`0147`, `-c 409600`, `NMAX=2`, head A1, 100 % bit-identical SHA-256 hashes across every variant):
+  - **386k steady-state** (64-tok warmup + `512 + 512 = 1024` steady tokens, identical hashes `26ea7bf5 / f2df1ef1 / b3128105`, identical `acc=69.9/71.3 %`, `len=1.88/1.92`):
+    - `base_a / base_b`: `61.18 / 60.46 t/s` (mean **`60.82 t/s`**, `t2` `61.59 / 61.53 t/s`, `11888 MiB`).
+    - `t3_only` / `t3_mb` / `shard_50` (earlier `t2` @ 386k, `base 61.00`): `61.61` (`+0.61`) / `62.23` (`+1.23`) / `64.48 t/s` (`+3.48 t/s`).
+    - **`sh45_m8f1` (`A42` 45/55 + `A43` `merge=8, first=1`):** **`65.28 t/s`** steady (**`+4.46 t/s`, `+7.3 %`**; `t2` **`65.75 t/s`**, **`-1.98 ms/round`**; `warm` `43.76 -> 46.13 t/s`; `11890 MiB`, `+2 MiB`).
+    - **`sh50_m8f1` (`A42` 50/50 + `A43` `merge=8, first=1`):** **`65.07 t/s`** steady (`+4.25 t/s`, `+7.0 %`; `t2` `65.59 t/s`).
+  - **100k steady-state** (`99,854` tokens, `v2`, identical hashes `3c4913fe / 98a67355`): `warm` `51.79 ->` **`58.08 t/s` (`+12.1 %`)**, `t1` (512 tok) `74.10 ->` **`74.54 t/s`**.
+- **Full 400k production test (`BIG=2 NMAX=2 MODEL=tmp-Mix-head.gguf bench/fulltest.sh`, commit `7eabecb`, patches `0001-0149`, 2026-12-29): 17/17 PASS -> deployed to `/opt/llm/serve/bin`:**
+  - `pp4096 474.26 t/s`, `decode (head_test) 79.42 t/s`, `13/13` repeated prompts, `15-tok turn 296 ms`, **`380k prompt 379 t/s` -> needle found (`1/1`) -> decode after it `66.3 t/s`** (up from `62.0 t/s` on `0144`/`0147`), restored checkpoints `1/1`, aborted prompts `1/1`, logprobs `1/1`, `40/40` varied requests, code edits slowest `105.21 t/s`, `30/30` images, `0` server errors, peak VRAM `11978 MiB` (<= 12150), max temp `76 C` (<= 78).
+
+### Closed: A44 `INT8` `kpool` for speed (`bench_qsa_idx.cu`, 2026-12-29)
+- Tested `INT8` pooled indexer keys (`132 B/key`, `cvt_s8` + scale) vs `F16` (`256 B/key`) at 380k `T=2` on Kepler (`bench_qsa_idx.cu`): **`197.5 us` (`INT8`) vs `184.6 us` (`F16`) — `-7 %` SLOWER on Kepler** due to `I2F` throughput limit. Closed for speed (only a VRAM-saving option if ever needed).
+
+### Closed (Colab L4, 2026-12-29): R7 `DFlash2` with upstream fixes (`6d44fea7e`, `e24105dc9`)
+- Re-tested stock upstream `DFlash2` with fixed target features and draft vocabulary on our abliterated target across the 24 prompts: both drafts accepted in **48.9 %** of rounds (below the 50 % Kepler break-even), trailing our `v3` head (`56.8 %`, `2.18` vs `2.36` tok/round). Ties `v3` on code/thinking, lags on JSON/English, and collapses on Russian (48 % vs 72 % first-draft acceptance); width 3 does not change the verdict -> **closed**.
+- Same Colab run on **A12 (`FWHT-256`)** under frozen routing (before median/dNLL/free-routing check): mean KLD vs BF16 is worse than current `IQ4_XS` (`0.0029`) for both `Q4_0 (b64)` (`0.0036`, `+23 %`) and `Q4_1 (b128)` (`0.0038`, `+31 %`), matching their 37-46 % higher weight error -> likely closed pending median/dNLL. `B-UD35`: no Unsloth v3.5 imatrix published yet.
+
 ### Neutral: fewer small launches around the QSA attention (`bench/qsa-glue.diff`, 2026-12-22)
 - Gate read as a strided view instead of a copy (-10 launches per round and card): same texts, 66.86 vs 66.76 t/s, noise.
 - The two constant fills of each QSA layer shared by all layers (-18 launches): 26.5 vs 26.5 ms per round, and 3 of 6 texts change

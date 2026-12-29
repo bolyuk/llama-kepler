@@ -1,7 +1,13 @@
-# To test (state 0147, 2026-12-29)
+# To test (state 0149, 2026-12-29)
 
-How to check each open idea. The order of work is in PLAN.md; a confirmed item moves there or to DONE.md, numbers go to RESULTS.md. Checked and closed claims: `research/closed-claims.md`.
+How to check each open idea. The order of work is in PLAN.md; a confirmed item moves there or to DONE.md, numbers go to RESULTS.md. Checked and closed claims: `research/closed-claims.md`; 2026-12-29 audit breakdown: `research/2026-12-29-audit-notes.md`.
 Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path sits behind an env switch.
+
+## 400k QSA speedup: 45/55 sharded indexer + multi-block `float4` top-k (A42, lossless — **done, 0149**)
+- Landed & deployed as `patches/0149-cuda-45-55-sharded-QSA-decode-indexer-dedicated-T-3-.patch` (`STACK:0 LOCAL:0`, guarded by `ggml_cuda_has_2gpu_ar()`): 386k steady `60.82 -> 65.28 t/s` (`+7.3 %`, `-1.98 ms/round`), `BIG=2 NMAX=2 fulltest.sh` 380k decode `66.3 t/s` (17/17 PASS), 100 % bit-exact.
+
+## Merged CUDA graphs with short prologue (A43, lossless — **done, 0148**)
+- Landed & deployed as `patches/0148-cuda-merged-CUDA-graphs-with-short-prologue-exact-we.patch` (`KG_GRAPH_MERGE=8`, `KG_GRAPH_FIRST=1`, exact `total_weight`, small-first LRU, capture-both-before-launch): `head_test` `79.00 -> 79.54 t/s` (`+0.68 %`, `-1 MiB` VRAM), `draftlog` 10-text mean `85.15 -> 85.96 t/s` (`+0.95 %`, 8.8x fewer graph evictions), 100 % bit-exact.
 
 ## Two drafts per round (A34, built in 0137)
 - Two drafts pay when `p12 > 0.28 x (1 + p1)`, `p1` = first draft accepted, `p12` = both. The rule in 0137: `p1 x EMA(accept) > 0.70`, 0.60 while the last round had two.
@@ -44,7 +50,8 @@ Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path 
 | idea | first check | risk, expected gain |
 |---|---|---|
 | **Mixed KV `K=q8_0, V=q5_0` or `V=q4_0`** (A9; basalt Qwen4 `k8v5` ΔKLD `+0.00024` vs int8, unverified on our build) | paired KLD + ΔNLL + 36 multi-passage tasks (`bench/tasks.py`, 32k/98k) for `-ctk q8_0 -ctv q5_0` and `-ctv q4_0`, plus V unpack bench in `bench/qd1/` (needs owner word on quality) | low (`V` is less sensitive than `K`); exact math from `544 B/cell` (`272 K + 272 V`, `591 MiB` at 100k): `V=q5_0` (`448 B`) frees **`~104 MiB/card`** (+21.4 % 256k cache slots `58k -> ~70k`, `-0.5/-0.8 GiB` pinned RAM); `V=q4_0` (`416 B`) frees **`~139 MiB/card`** (+30.8 % slots `~76k`, `-0.7/-1.1 GiB` RAM) and unpacks cheaper than `q5_0` on Kepler; `-0.05..-0.15 ms/round`, `-30..-40 ms/1024` prompt at 256k (`est.`). Our attention kernels (0122, 0123) accept q8_0 K/V only: the quality test runs without them, the speed needs new kernels |
-| **Symmetric 16-level `sign + 3-bit LUT` codebook for 24 `iq4_xs` gate/up layers** (report #7; 1 `PRMT` lookup + sign bit, no `select`, no `x` rotation) or **FWHT-256 + Q4_0 (block 64) / Q4_1 (block 128)**; Q4_1 with block 64 is 4.5 bits per weight, +192 MiB per card (calculated), and ~112 are free | Colab: requantize one group (`gate/up 16-23`) from BF16 into `{+-m0..+-m7}` and `FWHT-256 + Q4_1`, measure paired median/99%-trimmed KLD + ΔNLL (frozen + free routing) before any CUDA kernel | quality risk (check ΔNLL per 2026-12-24 §6.3); **-0.35..-0.60 ms/round** at **0 MB** extra VRAM |
+| **Indexer `kpool` `F16 -> int8` (A44)** | **closed for speed (2026-12-29):** `bench_qsa_idx.cu` @ 380k `T=2` measured `INT8` `197.5 us` vs `F16` `184.6 us` (`-7 %` slower on Kepler due to `I2F`) | no speed win |
+| **FWHT-256 + `Q4_0 (b64)` / `Q4_1 (b128)` for 24 `iq4_xs` gate/up layers** (A12) | **likely closed (Colab L4, 2026-12-29):** frozen-routing mean KLD worse than `IQ4_XS` (`0.0029`): `Q4_0 b64` `0.0036` (+23 %), `Q4_1 b128` `0.0038` (+31 %); awaiting median + dNLL + free routing | quality worse than `IQ4_XS` |
 | **one cell list for both verify tokens** (Q9-1, report #10 — **deprioritized**) | KLD + ΔNLL on 98k-depth text + multi-turn needle; close immediately if above noise floor | **high quality risk**: token 1 loses 25-39 % of top-2050 cells (up to 50 % worst layer) and *SparseRepairer* shows inherited KV corruption; ceiling only -0.50..-0.63 ms at 95k (~0.1 ms short) |
 | GDN state in FP16 with stochastic rounding | long-text KLD | quality drift; ~-0.25 ms per token (estimate) |
 | LaRoSA / TEAL activation sparsity | KLD with plain top-k 10 / 20 / 30 % of the activations | probably fails like skipping weak experts did |
@@ -54,7 +61,7 @@ Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path 
 ## Drafters, CI, upstream
 | # | finding | check |
 |---|---|---|
-| **R7** | **DFlash2 was rejected on a broken path**: tested on 2026-12-16, 45 % acceptance blamed on the abliterated target. Upstream then fixed the target features (6d44fea7e, #33695: the attention input instead of the layer input, the GGUF must be converted again) and the draft vocabulary (e24105dc9, #34791); 1d113fe07 (#35642) gathers the features on the device | acceptance only, no port, stock upstream off the rig (Colab): new GGUF, our target, the 24 prompts, 2 drafts. **Stop below ~50 % of rounds with both drafts accepted** (calculated on 2026-12-26: ~29 ms against 22.7 ms per round, the cost of the draft itself not counted). The old `ggml-backend-meta.cpp` assert under `-sm tensor` matters only after that |
+| **R7** | **DFlash2 with upstream fixes (`6d44fea7e`, `e24105dc9`) — CLOSED (Colab L4, 2026-12-29)** | Re-tested on our abliterated target across 24 prompts: **48.9 %** both-accepted (< 50 % break-even, trails `v3` 56.8 %: 2.18 vs 2.36 tok/round; Russian 48 % vs 72 %; width 3 unchanged). Closed. |
 | **R9** | no CI. Without a GPU these can run: `git am` of the series, compile, `tools/spillgate.py`, and "documented default = code default" (would have caught R1; 104 env switches in the code, 20 in the README) | Jenkins job on push (owner's word: change of the homelab). `tools/spill-baseline.txt` is from 2026-12-23, renew it first |
 
 Upstream since our base (1c67757a4 -> 54fa06524, 2026-12-25): 397 commits in 11 days. `git am -3` stops at patch 0001; a trial merge of the finished tree conflicts in 21 files, 36 places, most in `gated_delta_net.cu` (6), `fusion.cu` and `ggml-cuda.cu` (4 each).

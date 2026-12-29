@@ -3,15 +3,16 @@
 Single-model project: anything that helps only this model is in scope. Numbers and negatives: RESULTS.md; patch log: DONE.md; how to check an idea: TOTEST.md;
 all closed rows and the old queue: PLAN-OLD.md. Work through the list without asking between items (owner); push after each finished item. "est." = not measured.
 
-## Status (2026-12-29, patches up to 0147)
-- 77.3 t/s, 22.7 ms per round; prompts 473 t/s, a full 98k prompt 453 t/s, then 69-73 t/s; edits and copies 106-115 t/s; back to an 86k chat in 3 s.
-- 0137 with the head A1 and up to two drafts: code, JSON, maths +4-9 %, prose -0.4..+2 %, but -2 % on the six standard prompts (RESULTS).
-- Production runs 0147 with 400k, the head A1, up to two drafts and the chat cache on disk since 2026-12-29 (`BIG=2 bench/fulltest.sh` passed).
+## Status (2026-12-29, patches up to 0149)
+- `head_test` **79.5 t/s** (10-text mean **86.0 t/s** with head A1 & up to 2 drafts); prompts **474 t/s**; 98k prompt 453 t/s then **74.5 t/s**; 380k prompt 379 t/s then **65.3–66.3 t/s**; edits and copies 105–115 t/s; back to a 380k chat in 9 s.
+- Production runs **0149** with 400k, head A1, up to two drafts, chat cache on disk, merged CUDA graphs (`0148`), and 45/55 sharded QSA decode (`0149`) since 2026-12-29 (`BIG=2 NMAX=2 bench/fulltest.sh` 17/17 PASS: `pp4096 474.26`, `decode 79.42`, 380k -> `66.3 t/s`, `11978 MiB`, `76 C`).
 - Where a round goes (profile of 0136, RESULTS): hyper-connection sites with the exchange 6.9 ms, experts 5.0, dense q8 5.4, delta net 1.9, draft head 1.7.
 
-## A. No owner decision needed: nothing open since 2026-12-29
+## A. No owner decision needed (lossless, all 2026-12-29 items done/closed)
 | # | item | state |
 |---|---|---|
+| **A42** | **400k QSA speedup: 45/55 sharded indexer + dedicated `T=3` + multi-block `float4` top-k + 4 KB/tok pinned-RAM merge** | **done & deployed (`0149`, 2026-12-29)**: `STACK:0 LOCAL:0`, guarded by `ggml_cuda_has_2gpu_ar()`, 100 % bit-exact; **386k steady `60.82 -> 65.28 t/s` (`+7.3 %`, `-1.98 ms/round`)** with `0148`, `fulltest.sh` 380k decode **`66.3 t/s`** (was `62.0`), 100k `74.10 -> 74.54 t/s` |
+| **A43** | **Merged CUDA graphs with short prologue (`KG_GRAPH_MERGE=8`, `KG_GRAPH_FIRST=1`, exact `total_weight`, small-first LRU, capture-both-before-launch)** | **done & deployed (`0148`, 2026-12-29)**: 100 % bit-exact; `head_test` `79.00 -> 79.54 t/s` (`+0.68 %`, `-1 MiB` VRAM), `draftlog` 10-text mean `85.15 -> 85.96 t/s` (`+0.95 %`, 8.8x fewer graph evictions) |
 | A34 | **two drafts per round: done**, 0137 + 0139-0141, in production: 85 t/s on the mean of ten kinds of text | limits swept again, flat; a third draft token loses 4-5 %; the router inside `kepler_hc_site_q8r<3>` is neutral (RESULTS) |
 | A15 | **contexts of 256k and 400k: done, 0142-0144** (full test at 400k with two drafts passed; 23 of 24 answers right in two documents of 380k; prompt of 380k at 379 t/s, then 62 t/s) | - |
 | A38 | **chat cache on disk at 400k: done**, 0146 + 0147, in production since 2026-12-29 (owner's yes, 40 GiB) | back to a 380k chat in 9 s instead of ~1000 |
@@ -21,10 +22,9 @@ all closed rows and the old queue: PLAN-OLD.md. Work through the list without as
 | A33 | new upstream base for the whole series | **not worth it now** (448 commits checked, 2026-12-28): the CUDA speed-ups are for newer cards or for kernels we replaced; take single changes (A40, A41). 36 conflicts in 21 files on 2026-12-25 |
 | A35 | one level of Strassen-Winograd on the largest cuBLAS SGEMMs of prompts | **closed**: the seven products alone take 6-43 % longer than the whole one (RESULTS) |
 | A21 | `kepler_gemv_q8r_t2_multi` keeps the loop form that nvcc 11.8 compiled wrongly in 0109 | robustness only, no gain; the current build is bit-identical |
-| A5 | expert dedup for 3 tokens | **parked**: a third of the expert reads are repeats (16 different of 24), but the kernel for 2 tokens lost 3 % to registers and x (RESULTS) |
+| A5 | expert dedup for 2-3 tokens | **closed at `NMAX=2`** (2026-12-29): `smem`/`__ldg`/`kx8`/`half2` all slower; bit-exact register `kx_glu_pair<0,10>` (96 regs, 0 spills, `0110` I2F) tied E2E (`79.00` vs `79.10/79.15 t/s`, RESULTS) |
 
-Report for `research/2026-12-26-prompt.md` saved in `research/2026-12-26-report.md`; closed directions recorded in `research/closed-claims.md`.
-The report was checked against the repo and its sources on 2026-12-26: corrections in `research/closed-claims.md`, its own ranking is outdated.
+Report for `research/2026-12-26-prompt.md` saved in `research/2026-12-26-report.md`; 2026-12-29 audit saved in `research/2026-12-29-audit-qwen4-k40.pdf` and verified in `research/2026-12-29-audit-notes.md`; closed directions recorded in `research/closed-claims.md`.
 
 ## B. Owner's word needed
 | item | state |
@@ -32,14 +32,15 @@ The report was checked against the repo and its sources on 2026-12-26: correctio
 | VBIOS: core clock 875 -> 1000-1050 MHz, memory stays at 3004 | the largest single lever, est. +10-18 %; checklist below; owner only, very last. K40m alone: est. +4-6 % (`ab269`), the K40c is the limit then |
 | PCIe: MaxReadReq 4096, StreamMemOps | est. at most -0.05..-0.15 ms per round |
 | CI in Jenkins without a GPU: `git am`, compile, spillgate, documented defaults against the code | TOTEST R9; change of the homelab |
-| DFlash2 again with the upstream fixes, acceptance only, on Colab (A30) | TOTEST R7; the limit is now ~50 % for both drafts |
-| B-UD35 | **requantize the experts with the importance matrix of Unsloth Dynamic 3.5** (2026-12-28), same formats as now, so speed and VRAM stay. Waits for the matrix: the file in their repo is still the old one (sha256 `47db5944…`). `bench/ud35cmp.py` shows what 3.5 changed; est. KLD to BF16 -5..-10 % (read from their chart, 3.1 -> 3.5 at Q3_K_XL: ~0.017 -> 0.0158); below what our own 6 x 2048 test can tell apart |
+| DFlash2 again with the upstream fixes (A30 / R7) | **closed (Colab L4, 2026-12-29):** 48.9 % both-accepted (< 50 % break-even, trails `v3` 56.8 %: 2.18 vs 2.36 tok/round; Russian 48 % vs 72 %; width 3 unchanged). Only 1-layer EAGLE-3 (`[2,20,37]->3d->d`) remains open if ever wanted |
+| B-UD35 | **requantize the experts with the importance matrix of Unsloth Dynamic 3.5** (2026-12-28), same formats as now, so speed and VRAM stay. Prebuilt `SC117` GGUFs checked 2026-12-29: `UD-Q4_K_XL` (v3.5) = 23.37 GiB (OOM), `UD-Q4_K_M` & `UD-IQ4_XS` still v3.1, `UD-Q3_K_XL` has `48x IQ3_S` (slower on Kepler). Waits for the v3.5 imatrix (`47db5944…` is still v3.1). |
 
 **Changes the quality:**
 | item | state |
 |---|---|
-| A9 V cache in q5_0 or q4_0, K stays q8_0 | KLD + dNLL + 36 tasks (`bench/tasks.py`, 32k/98k) + unpack bench; exact est.: `q5_0` ~104 MiB/card (+21 % 256k slots), `q4_0` ~139 MiB/card (+31 % slots, cheaper unpack), -0.05..-0.15 ms/round, -30..-40 ms/1024 at 256k |
-| A12 gate/up iq4_xs from BF16 in a sign + 3-bit codebook, or FWHT-256 + Q4_0 (block 64) / Q4_1 (block 128); Q4_1 with block 64 does not fit (+192 MiB per card) | quality of one converted group first, no kernel; est. -0.35..-0.6 ms per round |
+| **A44** Indexer `kpool` `F16 -> int8` (132 B vs 256 B) for 400k | **closed for speed (2026-12-29):** `bench_qsa_idx.cu` @ 380k `T=2` measured `INT8` `197.5 us` vs `F16` `184.6 us` (`-7 %` slower on Kepler due to `I2F`) |
+| A9 V cache in q5_0 or q4_0, K stays q8_0 | **running on Colab (2026-12-29):** KLD + dNLL + 36 tasks (`bench/tasks.py`, 32k/98k); exact est.: `q5_0` ~104 MiB/card (+21 % 256k slots), `q4_0` ~139 MiB/card (+31 % slots, cheaper unpack), -0.05..-0.15 ms/round, -30..-40 ms/1024 at 256k |
+| A12 gate/up `iq4_xs` from BF16 in `FWHT-256 + Q4_0 (block 64)` or `Q4_1 (block 128)` (`sign + 3-bit` closed; `Q4_1 b64` does not fit, +192 MiB/card) | **likely closed (Colab L4, 2026-12-29):** frozen-routing mean KLD worse than `IQ4_XS` (`0.0029`): `Q4_0 b64` `0.0036` (+23 %), `Q4_1 b128` `0.0038` (+31 %); awaiting median + dNLL + free routing to finalize |
 | A17 LaRoSA / TEAL: skip small activations of the experts | KLD first; probably fails like skipping weak experts did |
 | A13 one cell list for both verify tokens | low: high risk, est. -0.5 ms at 95k |
 | A14 delta net state in FP16 | low; est. -0.25 ms per token |
