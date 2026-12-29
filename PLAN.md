@@ -3,9 +3,9 @@
 Single-model project: anything that helps only this model is in scope. Numbers and negatives: RESULTS.md; patch log: DONE.md; how to check an idea: TOTEST.md;
 all closed rows and the old queue: PLAN-OLD.md. Work through the list without asking between items (owner); push after each finished item. "est." = not measured.
 
-## Status (2026-12-29, patches up to 0149)
-- `head_test` **79.5 t/s** (10-text mean **86.0 t/s** with head A1 & up to 2 drafts); prompts **474 t/s**; 98k prompt 453 t/s then **74.5 t/s**; 380k prompt 379 t/s then **65.3–66.3 t/s**; edits and copies 105–115 t/s; back to a 380k chat in 9 s.
-- Production runs **0149** with 400k, head A1, up to two drafts, chat cache on disk, merged CUDA graphs (`0148`), and 45/55 sharded QSA decode (`0149`) since 2026-12-29 (`BIG=2 NMAX=2 bench/fulltest.sh` 17/17 PASS: `pp4096 474.26`, `decode 79.42`, 380k -> `66.3 t/s`, `11978 MiB`, `76 C`).
+## Status (2026-12-29, patches up to 0150)
+- `head_test` **78.0–79.5 t/s** (10-text mean **85.8–86.0 t/s** with head A1 & up to 2 drafts); prompts **476 t/s**; 98k prompt 453 t/s then **74.5 t/s**; 380k prompt **381 t/s** then **65.7–68.9 t/s**; edits and copies **107–115 t/s**; back to a 380k chat in 9 s.
+- Production runs **0150** with 400k, **`K=q8_0, V=q4_0`** (`-1.0 GiB` host RAM, `+31 %` hot VRAM slots, `-23.5 %` disk chat cache), head A1, up to two drafts, chat cache on disk, merged CUDA graphs (`0148`), and 45/55 sharded QSA decode (`0149`) since 2026-12-29 (`BIG=2 NMAX=2 CTV=q4_0 bench/fulltest.sh` 17/17 PASS: `pp4096 476.39`, `decode 77.96`, 380k `381 t/s` -> `65.7 t/s`, edits `107.26`, `11978 MiB`, `76 C`).
 - Where a round goes (profile of 0136, RESULTS): hyper-connection sites with the exchange 6.9 ms, experts 5.0, dense q8 5.4, delta net 1.9, draft head 1.7.
 
 ## A. No owner decision needed (lossless, all 2026-12-29 items done/closed)
@@ -30,7 +30,7 @@ Report for `research/2026-12-26-prompt.md` saved in `research/2026-12-26-report.
 | item | state |
 |---|---|
 | VBIOS: core clock 875 -> 1000-1050 MHz, memory stays at 3004 | the largest single lever, est. +10-18 %; checklist below; owner only, very last. K40m alone: est. +4-6 % (`ab269`), the K40c is the limit then |
-| PCIe: MaxReadReq 4096, StreamMemOps | est. at most -0.05..-0.15 ms per round |
+| PCIe: MaxReadReq 4096, StreamMemOps | **MaxReadReq=4096 closed (2026-12-29):** `77.78` vs `77.78 / 77.73 t/s` (0.00 ms delta, RESULTS) |
 | CI in Jenkins without a GPU: `git am`, compile, spillgate, documented defaults against the code | TOTEST R9; change of the homelab |
 | DFlash2 again with the upstream fixes (A30 / R7) | **closed (Colab L4, 2026-12-29):** `p12 = 48.9 %` (`45.9 %` at `n_draft=3`), trails `v3` `56.8 %` (`2.18` vs `2.36` tok/round; Russian `48 %` vs `72 %`). Next drafter option if ever wanted: 1-layer `K_train=1` MTP or EAGLE-3 (`[2,20,37]->3d->d`) |
 | B-UD35 | **requantize the experts with the importance matrix of Unsloth Dynamic 3.5** (2026-12-28), same formats as now, so speed and VRAM stay. Prebuilt `SC117` GGUFs checked 2026-12-29: `UD-Q4_K_XL` (v3.5) = 23.37 GiB (OOM), `UD-Q4_K_M` & `UD-IQ4_XS` still v3.1, `UD-Q3_K_XL` has `48x IQ3_S` (slower on Kepler). Waits for the v3.5 imatrix (`47db5944…` is still v3.1). |
@@ -39,7 +39,7 @@ Report for `research/2026-12-26-prompt.md` saved in `research/2026-12-26-report.
 | item | state |
 |---|---|
 | **A44** Indexer `kpool` `F16 -> int8` (132 B vs 256 B) for 400k | **closed for speed (2026-12-29):** `bench_qsa_idx.cu` @ 380k `T=2` measured `INT8` `197.5 us` vs `F16` `184.6 us` (`-7 %` slower on Kepler due to `I2F`) |
-| A9 V cache in `q4_0` (`q5_0` backup), K stays `q8_0` | **Verified on Colab L4 & 2x K40 (`a9-kv-vq4.diff`, 2026-12-29) — awaits owner OK:** Colab 32k+98k QA **95/96** (`q8/q8` 92/96, 0 regressions; keep KV Hadamard rotation ON); 2x K40 `-c 409600` (`KG_KV_HOST=1`): **`-1.0 GiB` pinned RAM** (`4250 -> 3250 MiB`), **`+31.2 %` hot VRAM slots** (`56,952 -> 74,748`/layer at `slot=300 MiB`, or `-73 MiB` VRAM at `slot=230 MiB`), 40-prompt `draftlog` **`85.79` vs `85.56 t/s`** (`+0.23 t/s`), 380k `longtest` **`378.9 t/s` prefill** (matches `0149` `379`), **3/3 needles at 10% / 33% / 90% of 380k** (`65.7–68.9 t/s` decode, `11942 MiB`, `72 C`); `-ctv q8_0` 100 % bit-identical to `0149` |
+| A9 V cache in `q4_0` (`q5_0` backup), K stays `q8_0` | **done & deployed (`0150`, 2026-12-29, owner OK):** Colab 32k+98k QA **95/96** (0 regressions; keep KV Hadamard rotation ON); 2x K40 `-c 409600` (`KG_KV_HOST=1`): **`-1.0 GiB` pinned RAM** (`4250 -> 3250 MiB`), **`+31.2 %` hot VRAM slots** (`56,952 -> 74,748`/layer), 40-prompt `draftlog` **`85.79` vs `85.56 t/s`**, 380k 3-depth needles **3/3**, `BIG=2 NMAX=2 CTV=q4_0 fulltest.sh` **17/17 PASS** (`pp4096 476.39`, 380k `381 t/s` -> `65.7 t/s`, `11978 MiB`, `76 C`); `-ctv q8_0` remains 100 % bit-identical to `0149` |
 | A12 gate/up `iq4_xs` from BF16 in `FWHT-256 + Q4_0 (block 64)` or `Q4_1 (block 128)` (`sign + 3-bit` closed; `Q4_1 b64` does not fit, +192 MiB/card) | **closed (Colab L4, 2026-12-29):** worse KLD than `IQ4_XS` under both frozen and free routing (`Q4_0 b64` median `+0.09±0.02`, trimmed `+0.54±0.04`; `Q4_1 b128` `+0.12±0.03`, `+0.71±0.05` x1e-3) |
 | A17 LaRoSA / TEAL: skip small activations of the experts | KLD first; probably fails like skipping weak experts did |
 | A13 one cell list for both verify tokens | low: high risk, est. -0.5 ms at 95k |

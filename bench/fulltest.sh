@@ -19,7 +19,7 @@ pgrep -f 'llama-(server|bench)' > /dev/null && { echo "another llama process is 
 git log --oneline | head -1
 cmake --build build-rig --target llama-server llama-bench -j 4 > $O/build.txt 2>&1 || { grep -E " error|rror:" $O/build.txt | head; FAILS=1; finish; }
 B="env GGML_CUDA_GRAPHS_PRE_VOLTA=1 KG_XR=0 KG_MTP_SKETCH=1 KG_Q8R_EXACT=0 LD_LIBRARY_PATH=$PWD/build-rig/bin:$C/targets/x86_64-linux/lib"
-M="-m ${MODEL:-/opt/llm/models/qwen4/Qwen4-35B-A3B-abliterated-Mix-33G.gguf} -ot per_layer_token_embd=CPU -ngl 99 -fa 1 -sm tensor -ts 50/50 -ctk q8_0 -ctv q8_0"
+M="-m ${MODEL:-/opt/llm/models/qwen4/Qwen4-35B-A3B-abliterated-Mix-33G.gguf} -ot per_layer_token_embd=CPU -ngl 99 -fa 1 -sm tensor -ts 50/50 -ctk q8_0 -ctv ${CTV:-q8_0}"
 (while sleep 5; do nvidia-smi --query-gpu=temperature.gpu,memory.used --format=csv,noheader,nounits | tr -d ' '; done > $O/smi.txt) & mon=$!
 trap 'kill $mon $pid 2>/dev/null' EXIT
 $B build-rig/bin/llama-bench $M -p 4096 -n 0 -r 3 -b 2048 -ub 1024 2>/dev/null | grep pp > $O/pp.txt

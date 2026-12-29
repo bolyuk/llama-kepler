@@ -3280,7 +3280,13 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 | **380k `longtest.py` needle & decode** | `1/1`, `66.3 t/s`, `11978 MiB` | **`1/1`, `65.7 t/s`, `11942 MiB`, `72 C`** | — | `-36 MiB` VRAM, `+1.0 GiB` free RAM (`10039 MiB` avail) |
 | **380k 3-depth multi-turn (10% / 33% / 90%)** | — | **3/3 needles (`COBALT-4102`, `PAPRIKA-7731`, `SAFFRON-9918`)**, **`68.03 / 68.54 / 68.93 t/s`** | — | 0 errors across cold RAM + hot VRAM depths |
 
-- **Status:** code & diff ready (`/opt/llm/tmp/dedup/a9-kv-vq4.diff`, built in `build-rig`); awaits owner's word to commit as `0150`, run `BIG=2 NMAX=2 fulltest.sh`, and optionally switch production `-ctv q8_0 -> q4_0` (saves `1.0 GiB` host RAM + `23.5 %` disk cache size + `+31 %` hot VRAM slots or `-73 MiB` VRAM).
+- **Full 400k production test (`BIG=2 NMAX=2 CTV=q4_0 MODEL=tmp-Mix-head.gguf bench/fulltest.sh`, commit `219e9f9`, patch `0150`, 2026-12-29): 17/17 PASS -> deployed to `/opt/llm/serve/bin` with `-ctv q4_0`:**
+  - `pp4096 476.39 t/s` (was `474.26`), `decode (head_test) 77.96 t/s`, `13/13` repeated prompts, `15-tok turn 293 ms` (was `296`), **`380k prompt 381 t/s`** (was `379`) -> needle found (`1/1`) -> decode after it `65.7 t/s`, restored checkpoints `1/1`, aborted prompts `1/1`, logprobs `1/1`, `40/40` varied requests, code edits slowest **`107.26 t/s`** (was `105.21`), `30/30` images, `0` server errors, peak VRAM `11978 MiB` (`<= 12150`), max temp `76 C` (`<= 78`).
+  - Live service verification (`:8080`, `mmproj` + `--cache-ram 512` + `--cache-disk`): `OK-0150-VQ4` at `92.6 t/s`, `11833 MiB` VRAM, `3530 MiB` shared pinned RAM (`-1.0 GiB` vs `0149`), `9478 MiB` host RAM available; `0149` backed up as `*-20261229-0149`.
+
+### Closed: upstream `#36036` `dsv4_hc_pre_vec` `float4` & PCIe `MaxReadReq=4096` (2026-12-29)
+- **`dsv4_hc_pre_vec` (`float4`, adapted from upstream `#36036`, `e7cf04479`):** A/B/A/B on `llama-bench pp4096` (`-ctv q4_0`): `KG_HCPRE_VEC=0` `476.50 / 477.91` (mean `477.21 t/s`) vs `KG_HCPRE_VEC=1` `477.80 / 474.56` (mean `476.18 t/s`) -> **neutral** (Qwen4 uses fused `affine` F32 `dsv4_hc_pre`; reverted cleanly to `219e9f9`).
+- **PCIe `MaxReadReq` `512 -> 4096 B` (`setpci` `CAP_EXP+0x08.w` `2930/2910 -> 5930/5910` on both K40s):** `head_test.py` (`0150`, `-c 409600`, `NMAX=2`, `-ctv q4_0`): `512 B` `77.78 t/s` (`25.2 ms/r`) -> `4096 B` **`77.78 t/s`** (`25.2 ms/r`) -> restored `512 B` `77.73 t/s` (`25.2 ms/r`) -> **0.00 t/s delta, closed**.
 
 ### Hardware check: single Tesla K80 (`2x GK210`, `cc 3.7`, 24 GiB) vs 2x Tesla K40 (`0149`, 2026-12-29)
 - Single Tesla K80 (`13 SMX/chip`, `128K regs`, `112 KiB smem`, `0` retired pages, `875 / 2505 MHz`, `ECC OFF` -> `12206 MiB x 2`, `PIX` hardware P2P over PLX PEX8747 `Gen3 x16`: `7.98 GB/s` 64 MB copy, `7.91 us` 8 KB copy).

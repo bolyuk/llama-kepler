@@ -1,0 +1,581 @@
+From 219e9f9f1441ca77ece73217baf5ebe2044946d3 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Tue, 29 Dec 2026 22:21:00 +0100
+Subject: [PATCH] cuda: mixed KV cache K=q8_0 V=q4_0 for Kepler QSA and host KV
+ tier
+
+---
+ ggml/src/ggml-cuda/fattn-tile.cu    |  15 ++++
+ ggml/src/ggml-cuda/fattn.cu         |  14 +++-
+ ggml/src/ggml-cuda/kepler-kvtier.cu |  98 ++++++++++++++--------
+ ggml/src/ggml-cuda/kepler-qsa.cu    | 123 +++++++++++++++++++++++-----
+ src/llama-kv-cache.cpp              |   6 +-
+ 5 files changed, 195 insertions(+), 61 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cu b/ggml/src/ggml-cuda/fattn-tile.cu
+index 3f1794b..d1fec61 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cu
++++ b/ggml/src/ggml-cuda/fattn-tile.cu
+@@ -1,5 +1,6 @@
+ #include "common.cuh"
+ #include "fattn-tile.cuh"
++#include "kepler-qsa.cuh"
+ 
+ template <ggml_type type_K, ggml_type type_V>
+ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -138,6 +139,20 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor
+     const ggml_tensor * K = dst->src[1];
+     const ggml_tensor * V = dst->src[2];
+ 
++#ifndef GGML_USE_HIP
++    if (dst->src[5] && !dst->src[3]) {
++        const int cc = ggml_cuda_info().devices[ctx.device].cc;
++        if (ggml_cuda_kepler_qsa_pp_supported(dst, cc)) {
++            ggml_cuda_kepler_qsa_pp(ctx, dst);
++            return;
++        }
++        if (ggml_cuda_kepler_qsa_dec_supported(dst, cc)) {
++            ggml_cuda_kepler_qsa_dec(ctx, dst);
++            return;
++        }
++    }
++#endif // GGML_USE_HIP
++
+     if (ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[ctx.device].cc, dst)) {
+         if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
+             if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) {
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 6b01e57..ce659da 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1,4 +1,5 @@
+ #include "kepler-kvtier.cuh"
++#include "kepler-qsa.cuh"
+ #include "common.cuh"
+ #include "fattn-common.cuh"
+ #include "fattn-mma-f16.cuh"
+@@ -929,7 +930,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+         const bool ok = GGML_CUDA_CC_IS_NVIDIA(cc) && !volta_mma_available(cc) && Q->ne[0] == 256 && V->ne[0] == 256 && gqa_ratio == 8 &&
+             Q->ne[1] == 1 && max_bias == 0.0f && logit_softcap == 0.0f && !ggml_flash_attn_ext_has_bias(dst) && !dst->src[4] &&
+             ((K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) ||
+-             (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst)));
++             (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst)) ||
++             (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0 && cc < 500 &&
++              (ggml_cuda_kepler_qsa_pp_supported(dst, cc) || ggml_cuda_kepler_qsa_dec_supported(dst, cc))));
+         return ok ? BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
+     }
+ 
+@@ -1105,10 +1108,13 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+     bool need_f16_V = false;
+ 
+     switch (kernel) {
+-        case BEST_FATTN_KERNEL_TILE:
+-            need_f16_K = !ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[device].cc, dst);
++        case BEST_FATTN_KERNEL_TILE: {
++            const int cc = ggml_cuda_info().devices[device].cc;
++            const bool kepler_qsa = dst->src[5] && !dst->src[3] &&
++                (ggml_cuda_kepler_qsa_pp_supported(dst, cc) || ggml_cuda_kepler_qsa_dec_supported(dst, cc));
++            need_f16_K = !kepler_qsa && !ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst);
+             need_f16_V = need_f16_K;
+-            break;
++        } break;
+         case BEST_FATTN_KERNEL_MMA_F16:
+             need_f16_K = true;
+             need_f16_V = true;
+diff --git a/ggml/src/ggml-cuda/kepler-kvtier.cu b/ggml/src/ggml-cuda/kepler-kvtier.cu
+index 77117c4..d58db56 100644
+--- a/ggml/src/ggml-cuda/kepler-kvtier.cu
++++ b/ggml/src/ggml-cuda/kepler-kvtier.cu
+@@ -18,7 +18,8 @@
+ // All state lives in device memory, so the launches can be replayed as a CUDA graph.
+ // Prompt batches read most of the cells: the whole layer is copied over the table, which starts empty afterwards. A copy of the next
+ // layer during the layers in between was 2 % slower (bench/ab257.sh).
+-static constexpr int KT_ROW     = 272;  // bytes per cell for K and V each: one K/V head of 256 dims in q8_0
++static constexpr int KT_ROW_K   = 272;  // bytes per cell for K: one K head of 256 dims in q8_0 (17 x 16B)
++static constexpr int KT_ROW_VQ4 = 144;  // bytes per cell for V in q4_0 (9 x 16B); q8_0 uses 272
+ static constexpr int KT_WAYS    = 4;
+ static constexpr int KT_STAGE   = 8704; // rows of the stage area: 4 queries of up to 2175 cells
+ static constexpr int KT_QUERIES = 4;
+@@ -34,6 +35,7 @@ struct kt_dev {
+     const char * host = nullptr;
+     size_t       host_size = 0;
+     int          device = 0, n_layer = 0, n_set = 0; // sets per layer
++    int          row_k = KT_ROW_K, row_v = KT_ROW_K; // 272/272 (q8/q8) or 272/144 (q8/q4)
+     size_t       bytes = 0;                          // of the K and V tables with the stage area
+     char       * tab = nullptr;
+     int        * tag = nullptr;                      // [n_layer][n_set][4], -1: empty
+@@ -46,8 +48,8 @@ struct kt_dev {
+     size_t       n_cell = 0;
+     int    rows() const { return n_layer*n_set*KT_WAYS; }
+     char * tk()   const { return tab; }
+-    char * tv()   const { return tab + (size_t) (rows() + KT_STAGE)*KT_ROW; }
+-    char * lv()   const { return tab + GGML_PAD(n_cell*KT_ROW, 256); } // V of a whole layer, its K starts at tab
++    char * tv()   const { return tab + (size_t) (rows() + KT_STAGE)*row_k; }
++    char * lv()   const { return tab + GGML_PAD(n_cell*row_k, 256); } // V of a whole layer, its K starts at tab
+ };
+ 
+ static std::mutex            kt_mutex;
+@@ -69,10 +71,14 @@ static void kt_forget(kt_dev * d, cudaStream_t stream) {
+ }
+ 
+ bool ggml_cuda_kv_tier_alloc(int device, size_t size, void ** ptr) {
+-    const int n_layer = ggml_backend_get_kv_tier_hint();
+-    if (n_layer <= 0) {
++    const int raw_hint = ggml_backend_get_kv_tier_hint();
++    if (raw_hint <= 0) {
+         return false;
+     }
++    const int n_layer = raw_hint & 0xffff;
++    const int row_k   = KT_ROW_K;
++    const int row_v   = (raw_hint & (1 << 16)) ? KT_ROW_VQ4 : KT_ROW_K;
++    const int row_sum = row_k + row_v;
+     void * host;
+     if (cudaHostAlloc(&host, size, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
+         (void) cudaGetLastError();
+@@ -81,15 +87,16 @@ bool ggml_cuda_kv_tier_alloc(int device, size_t size, void ** ptr) {
+     }
+     kt_dev * d = new kt_dev;
+     d->host = (const char *) host; d->host_size = size; d->device = device; d->n_layer = n_layer;
+-    d->n_cell = size/n_layer/(2*KT_ROW) + 256;
++    d->row_k = row_k; d->row_v = row_v;
++    d->n_cell = size/n_layer/row_sum + 256;
+     const size_t want = (size_t) (getenv("KG_KV_SLOT_MIB") ? std::max(0, atoi(getenv("KG_KV_SLOT_MIB"))) : 310) << 20;
+     // a whole layer has to fit for prompts, the stage area and one set per layer for decode; the attention kernel has 32-bit offsets
+-    d->bytes = std::max({ want, GGML_PAD(d->n_cell*2*KT_ROW + 4096, 4096), GGML_PAD((size_t) (KT_STAGE + n_layer*KT_WAYS)*2*KT_ROW, 4096) });
++    d->bytes = std::max({ want, GGML_PAD(d->n_cell*row_sum + 4096, 4096), GGML_PAD((size_t) (KT_STAGE + n_layer*KT_WAYS)*row_sum, 4096) });
+     GGML_ASSERT(d->bytes < (size_t) 4 << 30);
+-    d->n_set = (int) ((d->bytes/(2*KT_ROW) - KT_STAGE)/n_layer/KT_WAYS);
+-    GGML_ASSERT(d->n_set > 0);
++    d->n_set = (int) ((d->bytes/row_sum - KT_STAGE)/n_layer/KT_WAYS);
++    GGML_ASSERT(d->n_set > 0 && (size_t) (d->rows() + KT_STAGE)*d->row_k <= INT32_MAX);
+     void * p[9];
+-    const size_t s[9] = { d->bytes, (size_t) d->rows()*4, (size_t) d->rows()*4, d->n_cell*8, KT_STAGE*4, (KT_STAGE + 64)*4, sizeof(kt_state), KT_PUT*8, KT_PUT*KT_ROW };
++    const size_t s[9] = { d->bytes, (size_t) d->rows()*4, (size_t) d->rows()*4, d->n_cell*8, KT_STAGE*4, (KT_STAGE + 64)*4, sizeof(kt_state), KT_PUT*8, (size_t) KT_PUT*row_k };
+     for (int i = 0; i < 9; ++i) {
+         if (cudaMalloc(&p[i], s[i]) != cudaSuccess) {
+             (void) cudaGetLastError();
+@@ -182,6 +189,7 @@ static __global__ void kt_lookup(const int * __restrict__ in, int * __restrict__
+     atomicMax(&claim[c], ((unsigned long long) now << 32) | m); // two queries miss the same cell: the higher entry reads it
+ }
+ 
++template <int ROW_V>
+ static __global__ void kt_fill(const int * __restrict__ in, int * __restrict__ out, int * tag, uint32_t * use, const unsigned long long * __restrict__ claim,
+         const int * __restrict__ miss, kt_state * st, int base, int n_set, const char * hk, const char * hv, char * tk, char * tv, int stage) {
+     const uint32_t now = st->lk_now, n = st->miss_tot - st->miss_cur;
+@@ -193,7 +201,8 @@ static __global__ void kt_fill(const int * __restrict__ in, int * __restrict__ o
+         if (lane == 0) { out[i] = stage + own; }
+         if (own != m) { continue; }
+         uint4 k, v;
+-        if (lane < KT_ROW/16) { k = ((const uint4 *) (hk + (size_t) c*KT_ROW))[lane]; v = ((const uint4 *) (hv + (size_t) c*KT_ROW))[lane]; }
++        if (lane < KT_ROW_K/16) { k = ((const uint4 *) (hk + (size_t) c*KT_ROW_K))[lane]; }
++        if (lane < ROW_V/16)    { v = ((const uint4 *) (hv + (size_t) c*ROW_V))[lane]; }
+         int slot = -1;
+         if (lane == 0) {
+             const int s = (c % n_set)*KT_WAYS;
+@@ -208,34 +217,43 @@ static __global__ void kt_fill(const int * __restrict__ in, int * __restrict__ o
+             }
+         }
+         slot = __shfl_sync(0xffffffffu, slot, 0);
+-        if (lane < KT_ROW/16) {
+-            const size_t r = (size_t) (stage + m)*KT_ROW;
+-            ((uint4 *) (tk + r))[lane] = k; ((uint4 *) (tv + r))[lane] = v;
++        if (lane < KT_ROW_K/16) {
++            const size_t rk = (size_t) (stage + m)*KT_ROW_K;
++            ((uint4 *) (tk + rk))[lane] = k;
+             if (slot >= 0) {
+-                const size_t q = (size_t) (base + slot)*KT_ROW;
+-                ((uint4 *) (tk + q))[lane] = k; ((uint4 *) (tv + q))[lane] = v;
++                const size_t qk = (size_t) (base + slot)*KT_ROW_K;
++                ((uint4 *) (tk + qk))[lane] = k;
++            }
++        }
++        if (lane < ROW_V/16) {
++            const size_t rv = (size_t) (stage + m)*ROW_V;
++            ((uint4 *) (tv + rv))[lane] = v;
++            if (slot >= 0) {
++                const size_t qv = (size_t) (base + slot)*ROW_V;
++                ((uint4 *) (tv + qv))[lane] = v;
+             }
+         }
+     }
+ }
+ 
+-// The buffer holds K and V of the layers one after the other, all of one size. Known from the address alone, so that a captured graph
+-// never lacks a launch because a layer had not been seen yet
++// The buffer holds K and V of the layers one after the other. Known from the address alone, so that a captured graph
++// never lacks a launch because a layer had not been seen yet.
++// K sits at il + 0.00; V sits at il + 0.50 (q8/q8) or il + 0.654 (q8/q4).
+ static int kt_layer(const kt_dev * d, const void * p, bool & is_k) {
+-    const double x = (double) ((const char *) p - d->host)*d->n_layer/d->host_size; // K at i, V at i + 0.5, less the padding at the end
+-    const int il = (int) (x + 0.25);
+-    is_k = x + 0.25 - il < 0.5;
++    const double x = (double) ((const char *) p - d->host)*d->n_layer/d->host_size;
++    const int il = std::min(d->n_layer - 1, (int) (x + 0.1));
++    is_k = (x - il) < 0.25;
+     GGML_ASSERT(il >= 0 && il < d->n_layer);
+     return il;
+ }
+ 
+ // quantized rows from VRAM to their cells in host RAM, 16 bytes per thread: a store of single bytes is a PCIe packet per few bytes
+-template <typename idx_t>
++template <typename idx_t, int ROW>
+ static __global__ void kt_store(const char * __restrict__ src, char * dst, const idx_t * __restrict__ idxs, int n) {
+     const int lane = threadIdx.x & 31;
+-    if (lane >= KT_ROW/16) { return; }
++    if (lane >= ROW/16) { return; }
+     for (int i = blockIdx.x*(blockDim.x/32) + threadIdx.x/32; i < n; i += gridDim.x*(blockDim.x/32)) {
+-        ((uint4 *) (dst + (size_t) idxs[i]*KT_ROW))[lane] = ((const uint4 *) (src + (size_t) i*KT_ROW))[lane];
++        ((uint4 *) (dst + (size_t) idxs[i]*ROW))[lane] = ((const uint4 *) (src + (size_t) i*ROW))[lane];
+     }
+ }
+ 
+@@ -245,6 +263,9 @@ static void kt_set_rows(ggml_backend_cuda_context & ctx, kt_dev * d, ggml_tensor
+     const idx_t * ix = (const idx_t *) idxs->data;
+     bool is_k;
+     const int il = kt_layer(d, dst->data, is_k);
++    const int row_bytes = is_k ? d->row_k : d->row_v;
++    GGML_ASSERT(dst->nb[1] == (size_t) row_bytes &&
++        (is_k ? dst->type == GGML_TYPE_Q8_0 : (d->row_v == KT_ROW_VQ4 ? dst->type == GGML_TYPE_Q4_0 : dst->type == GGML_TYPE_Q8_0)));
+     if (is_k) { // K and V of a cell share their place in the table
+         const int off = il*d->n_set*KT_WAYS;
+         kt_void<idx_t><<<(n + 255)/256, std::min(n, 256), 0, ctx.stream()>>>(ix, n, d->tag + off, d->use + off, d->n_set);
+@@ -253,7 +274,11 @@ static void kt_set_rows(ggml_backend_cuda_context & ctx, kt_dev * d, ggml_tensor
+     i2.type = GGML_TYPE_I64; i2.data = d->iota; i2.nb[0] = 8; i2.nb[1] = i2.nb[2] = i2.nb[3] = (size_t) n*8;
+     d2.src[1] = &i2; d2.data = d->put;
+     ggml_cuda_op_set_rows(ctx, &d2);
+-    kt_store<idx_t><<<std::min((n + 7)/8, 30), 256, 0, ctx.stream()>>>(d->put, (char *) dst->data, ix, n);
++    if (row_bytes == KT_ROW_VQ4) {
++        kt_store<idx_t, KT_ROW_VQ4><<<std::min((n + 7)/8, 30), 256, 0, ctx.stream()>>>(d->put, (char *) dst->data, ix, n);
++    } else {
++        kt_store<idx_t, KT_ROW_K><<<std::min((n + 7)/8, 30), 256, 0, ctx.stream()>>>(d->put, (char *) dst->data, ix, n);
++    }
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+@@ -264,7 +289,6 @@ bool ggml_cuda_kv_tier_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * d
+     const ggml_tensor * idxs = dst->src[1];
+     const int n = (int) ggml_nelements(idxs);
+     if (n == 0) { return true; }
+-    GGML_ASSERT(dst->type == GGML_TYPE_Q8_0 && dst->nb[1] == KT_ROW && "KG_KV_HOST=1 needs one K/V head of 256 values per card: Qwen4 on two cards");
+     GGML_ASSERT(ggml_is_contiguous(idxs) && ggml_nrows(idxs) == 1 && n <= KT_PUT);
+     if (idxs->type == GGML_TYPE_I64) { kt_set_rows<int64_t>(ctx, d, dst, n); } else { kt_set_rows<int32_t>(ctx, d, dst, n); }
+     return true;
+@@ -282,12 +306,18 @@ bool ggml_cuda_kv_tier_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     d2.src[1] = &k2; d2.src[2] = &v2;
+     const int cc = ggml_cuda_info().devices[ctx.device].cc, il = kt_layer(d, K->data, k_ok), iv = kt_layer(d, V->data, v_ok);
+     GGML_ASSERT(k_ok && !v_ok && il == iv);
+-    if (rows && !dst->src[3] && dst->src[0]->ne[3] <= KT_QUERIES && K->ne[2] == 1 && K->nb[1] == KT_ROW && V->nb[1] == KT_ROW &&
++    if (rows && !dst->src[3] && dst->src[0]->ne[3] <= KT_QUERIES && K->ne[2] == 1 &&
++        K->nb[1] == (size_t) d->row_k && V->nb[1] == (size_t) d->row_v &&
+         ggml_nelements(rows) <= KT_STAGE && ggml_is_contiguous(rows) && ggml_cuda_kepler_qsa_dec_supported(dst, cc)) {
+         const int stride = (int) rows->ne[0], n = (int) ggml_nelements(rows), base = il*d->n_set*KT_WAYS;
+         kt_lookup<<<(n + 255)/256, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, stride, n, base, d->n_set);
+-        kt_fill<<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set,
+-            (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++        if (d->row_v == KT_ROW_VQ4) {
++            kt_fill<KT_ROW_VQ4><<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set,
++                (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++        } else {
++            kt_fill<KT_ROW_K><<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set,
++                (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++        }
+         CUDA_CHECK(cudaGetLastError());
+         r2 = *rows; r2.data = d->out; d2.src[5] = &r2;
+         k2.data = d->tk(); v2.data = d->tv();
+@@ -295,11 +325,13 @@ bool ggml_cuda_kv_tier_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+         return true;
+     }
+     // everything else reads the whole layer
+-    const size_t n = ggml_nbytes(K);
+-    GGML_ASSERT(K->ne[2] == 1 && K->nb[1] == KT_ROW && V->nb[1] == KT_ROW && n == (size_t) K->ne[1]*KT_ROW && ggml_nbytes(V) == n && n <= d->n_cell*KT_ROW);
++    const size_t nk = ggml_nbytes(K), nv = ggml_nbytes(V);
++    GGML_ASSERT(K->ne[2] == 1 && K->nb[1] == (size_t) d->row_k && V->nb[1] == (size_t) d->row_v &&
++        nk == (size_t) K->ne[1]*d->row_k && nv == (size_t) V->ne[1]*d->row_v &&
++        nk <= d->n_cell*d->row_k && nv <= d->n_cell*d->row_v);
+     kt_forget(d, ctx.stream());
+-    CUDA_CHECK(cudaMemcpyAsync(d->tab,  K->data, n, cudaMemcpyHostToDevice, ctx.stream()));
+-    CUDA_CHECK(cudaMemcpyAsync(d->lv(), V->data, n, cudaMemcpyHostToDevice, ctx.stream()));
++    CUDA_CHECK(cudaMemcpyAsync(d->tab,  K->data, nk, cudaMemcpyHostToDevice, ctx.stream()));
++    CUDA_CHECK(cudaMemcpyAsync(d->lv(), V->data, nv, cudaMemcpyHostToDevice, ctx.stream()));
+     k2.data = d->tab; v2.data = d->lv();
+     ggml_cuda_flash_attn_ext(ctx, &d2);
+     return true;
+diff --git a/ggml/src/ggml-cuda/kepler-qsa.cu b/ggml/src/ggml-cuda/kepler-qsa.cu
+index 3448ada..586b601 100644
+--- a/ggml/src/ggml-cuda/kepler-qsa.cu
++++ b/ggml/src/ggml-cuda/kepler-qsa.cu
+@@ -37,6 +37,31 @@ static __device__ __forceinline__ void kq_decode(float * x, uint32_t w0, uint32_
+     }
+ }
+ 
++// Unified 4-ldg loader for both q8_0 (34B blocks) and q4_0 (18B blocks):
++// (off & 2) is identical for both formats on every lane (2 when b=(lane>>2) is even, 0 when odd -> same p2 and sel!).
++// Uses a single 64-bit pointer (bp) + small negative offset (d_off = bd - bp) to avoid register spills in pp.
++static __device__ __forceinline__ void kq_load_ptr(
++        const char * bp, int d_off, int off_bytes, int p2,
++        uint32_t & w0, uint32_t & w1, uint32_t & w2, float & d) {
++    const char * rp = bp + off_bytes;
++    const uint32_t * p = (const uint32_t *) rp;
++    w0 = __ldg(p);
++    w1 = __ldg(p + 1);
++    w2 = __ldg(p + p2);
++    d  = __half2float(__ldg((const __half *) (rp + d_off)));
++}
++
++static __device__ __forceinline__ void kq_decode_q4_0(float * x, uint32_t w0, uint32_t w1, uint32_t w2, float d, int sel, int lane) {
++    const uint32_t sh = (lane & 2) << 1; // 0 for dims 0..15 (low nibbles), 4 for dims 16..31 (high nibbles)
++    const uint32_t lo = (__byte_perm(w0, w1, sel) >> sh) & 0x0F0F0F0Fu;
++    const uint32_t hi = (__byte_perm(w1, w2, sel) >> sh) & 0x0F0F0F0Fu;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        x[i]     = (__uint_as_float(__byte_perm(lo, 0x4B000000u, 0x7440 + i)) - 8388616.0f)*d;
++        x[i + 4] = (__uint_as_float(__byte_perm(hi, 0x4B000000u, 0x7440 + i)) - 8388616.0f)*d;
++    }
++}
++
+ // s[j] summed over groups of 2*H lanes ends up in s[0] of lane j of each group
+ template <int H> static __device__ __forceinline__ void kq_scatter(float * s, int lane) {
+     if constexpr (H > 0) {
+@@ -51,6 +76,7 @@ template <int H> static __device__ __forceinline__ void kq_scatter(float * s, in
+     }
+ }
+ 
++template <bool V_Q4_0 = false>
+ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_pp_q8_0(
+         const char * GGML_CUDA_RESTRICT Q, const char * GGML_CUDA_RESTRICT K, const char * GGML_CUDA_RESTRICT V,
+         const int * GGML_CUDA_RESTRICT rows, float * GGML_CUDA_RESTRICT dst, const float scale, const int cap, const int n_kv_head,
+@@ -79,7 +105,7 @@ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_pp_q8_0(
+         ((float4 *) A)[i] = q;
+     }
+     const int n = rows[cap];
+-    R[hg][0][lane] = n > 0 ? rows[min(lane, n - 1)]*(int) nb11 : 0;
++    R[hg][0][lane] = n > 0 ? rows[min(lane, n - 1)]*(V_Q4_0 ? 1 : (int) nb11) : 0;
+     __syncthreads();
+ 
+     const int sel = ((lane >> 2) & 1) ? 0x3210 : 0x5432;
+@@ -103,7 +129,7 @@ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_pp_q8_0(
+     float d[KQ_KB];
+ #pragma unroll
+     for (int k = 0; k < KQ_KB; ++k) {
+-        kq_load(K + R[hg][0][k], lane, w0[k], w1[k], w2[k], d[k]);
++        kq_load(K + R[hg][0][k]*(V_Q4_0 ? (int) nb11 : 1), lane, w0[k], w1[k], w2[k], d[k]);
+     }
+     int cur = 0;
+     for (int k0 = 0; k0 < n; k0 += KQ_NB, cur ^= 1) {
+@@ -120,12 +146,20 @@ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_pp_q8_0(
+             }
+             for (int k1 = 0; k1 < KQ_NB; k1 += KQ_KB) {
+                 float s[NS];
+-                const char * base = k1 + KQ_KB < KQ_NB ? K : V;
++                const bool same = k1 + KQ_KB < KQ_NB;
++                const char * base = same ? K : V;
++                const int b = lane >> 2, p2 = (b & 1) ? 1 : 2;
++                const int pk = (34*b + 2 + 8*(lane & 3)) & ~3, pv = (18*b + 2 + 8*(lane & 1)) & ~3;
++                const char * bp = base + (same ? pk : pv);
++                const int d_off = same ? (34*b - pk) : (18*b - pv);
++                const int    st = same ? (int) nb11 : (int) nb21;
+ #pragma unroll
+                 for (int k = 0; k < KQ_KB; ++k) {
+                     float x[8];
+                     kq_decode(x, w0[k], w1[k], w2[k], d[k], sel);
+-                    kq_load(base + R[hg][cur][(k1 + KQ_KB + k) & (KQ_NB - 1)], lane, w0[k], w1[k], w2[k], d[k]);
++                    const int idx = R[hg][cur][(k1 + KQ_KB + k) & (KQ_NB - 1)];
++                    if constexpr (V_Q4_0) { kq_load_ptr(bp, d_off, idx*st, p2, w0[k], w1[k], w2[k], d[k]); }
++                    else                  { kq_load(base + idx, lane, w0[k], w1[k], w2[k], d[k]); }
+ #pragma unroll
+                     for (int h = 0; h < KQ_HW; ++h) {
+                         float t = q[h][0]*x[0];
+@@ -175,16 +209,24 @@ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_pp_q8_0(
+             }
+             *(float4 *) P[hg][lane] = make_float4(v[0], v[1], v[2], v[3]);
+         }
+-        R[hg][cur ^ 1][lane] = next*(int) nb11;
++        R[hg][cur ^ 1][lane] = next*(V_Q4_0 ? 1 : (int) nb11);
+         for (int k1 = 0; k1 < KQ_NB && k0 + k1 < n; k1 += KQ_KB) {
+             const bool same = k1 + KQ_KB < KQ_NB;
+             const char * base = same ? V : K;
+             const int * off = R[hg][same ? cur : cur ^ 1];
++            const int b = lane >> 2, p2 = (b & 1) ? 1 : 2;
++            const int pk = (34*b + 2 + 8*(lane & 3)) & ~3, pv = (18*b + 2 + 8*(lane & 1)) & ~3;
++            const char * bp = base + (same ? pv : pk);
++            const int d_off = same ? (18*b - pv) : (34*b - pk);
++            const int    st = same ? (int) nb21 : (int) nb11;
+ #pragma unroll
+             for (int k = 0; k < KQ_KB; ++k) {
+                 float x[8];
+-                kq_decode(x, w0[k], w1[k], w2[k], d[k], sel);
+-                kq_load(base + off[(k1 + KQ_KB + k) & (KQ_NB - 1)], lane, w0[k], w1[k], w2[k], d[k]);
++                if constexpr (V_Q4_0) { kq_decode_q4_0(x, w0[k], w1[k], w2[k], d[k], sel, lane); }
++                else                  { kq_decode(x, w0[k], w1[k], w2[k], d[k], sel); }
++                const int idx = off[(k1 + KQ_KB + k) & (KQ_NB - 1)];
++                if constexpr (V_Q4_0) { kq_load_ptr(bp, d_off, idx*st, p2, w0[k], w1[k], w2[k], d[k]); }
++                else                  { kq_load(base + idx, lane, w0[k], w1[k], w2[k], d[k]); }
+                 const float4 p = *(const float4 *) P[hg][k1 + k];
+ #pragma unroll
+                 for (int i = 0; i < 8; ++i) {
+@@ -214,10 +256,11 @@ static constexpr int KD_SPLIT = 256; // most blocks per query
+ // The same for the few queries of a decode batch: the cell list of a query is split over many blocks, each leaves its unnormalised
+ // sums with their maximum and total, and kepler_qsa_dec_sum puts them together. 2 queries x 2051 cells with the sum: 87 us on the
+ // K40m, 64 on the K40c; the tile kernel took 143 / 114. Benchmark: bench/qd1/qsadec.cu
++template <bool V_Q4_0 = false>
+ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_dec_q8_0(
+         const char * GGML_CUDA_RESTRICT Q, const char * GGML_CUDA_RESTRICT K, const char * GGML_CUDA_RESTRICT V, const int * GGML_CUDA_RESTRICT rows,
+         float * GGML_CUDA_RESTRICT part, float2 * GGML_CUDA_RESTRICT meta, const float scale, const int cap, const int n_kv_head, const int n_split,
+-        const int64_t nb02, const int64_t nb03, const int64_t nb11, const int64_t nb12, const int64_t nb22) {
++        const int64_t nb02, const int64_t nb03, const int64_t nb11, const int64_t nb12, const int64_t nb21, const int64_t nb22) {
+     constexpr int NT = 32*KQ_NH/KQ_HW;
+     constexpr int NS = KQ_KB*KQ_HW;
+ 
+@@ -247,7 +290,7 @@ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_dec_q8_0(
+         ((float4 *) A)[i] = q;
+     }
+     if (nv > 0) {
+-        R[threadIdx.x] = __ldg(rows + k0 + min((int) threadIdx.x, nv - 1))*(int) nb11;
++        R[threadIdx.x] = __ldg(rows + k0 + min((int) threadIdx.x, nv - 1))*(V_Q4_0 ? 1 : (int) nb11);
+     }
+     __syncthreads();
+ 
+@@ -266,7 +309,7 @@ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_dec_q8_0(
+         float d[KQ_KB];
+ #pragma unroll
+         for (int k = 0; k < KQ_KB; ++k) {
+-            kq_load(K + R[k], lane, w0[k], w1[k], w2[k], d[k]);
++            kq_load(K + R[k]*(V_Q4_0 ? (int) nb11 : 1), lane, w0[k], w1[k], w2[k], d[k]);
+         }
+         {
+             float q[KQ_HW][8];
+@@ -283,11 +326,17 @@ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_dec_q8_0(
+                 const bool same = k1 + KQ_KB < nk;
+                 const char * base = same ? K : V;
+                 const int * off = R + (same ? k1 + KQ_KB : 0);
++                const int b = lane >> 2, p2 = (b & 1) ? 1 : 2;
++                const int pk = (34*b + 2 + 8*(lane & 3)) & ~3, pv = (18*b + 2 + 8*(lane & 1)) & ~3;
++                const char * bp = base + (same ? pk : pv);
++                const int d_off = same ? (34*b - pk) : (18*b - pv);
++                const int    st = same ? (int) nb11 : (int) nb21;
+ #pragma unroll
+                 for (int k = 0; k < KQ_KB; ++k) {
+                     float x[8];
+                     kq_decode(x, w0[k], w1[k], w2[k], d[k], sel);
+-                    kq_load(base + off[k], lane, w0[k], w1[k], w2[k], d[k]);
++                    if constexpr (V_Q4_0) { kq_load_ptr(bp, d_off, off[k]*st, p2, w0[k], w1[k], w2[k], d[k]); }
++                    else                  { kq_load(base + off[k], lane, w0[k], w1[k], w2[k], d[k]); }
+ #pragma unroll
+                     for (int h = 0; h < KQ_HW; ++h) {
+                         float t = q[h][0]*x[0];
+@@ -344,11 +393,20 @@ static __global__ void __launch_bounds__(32*KQ_NH/KQ_HW, 8) kepler_qsa_dec_q8_0(
+         }
+         for (int k1 = 0; k1 < nk; k1 += KQ_KB) {
+             const int * off = R + min(k1 + KQ_KB, nk - KQ_KB); // the last group is loaded twice, a hit
++            const int b = lane >> 2, p2 = (b & 1) ? 1 : 2;
++            const int pv = (18*b + 2 + 8*(lane & 1)) & ~3;
++            const char * vp = V + pv;
++            const int d_off = 18*b - pv;
+ #pragma unroll
+             for (int k = 0; k < KQ_KB; ++k) {
+                 float x[8];
+-                kq_decode(x, w0[k], w1[k], w2[k], d[k], sel);
+-                kq_load(V + off[k], lane, w0[k], w1[k], w2[k], d[k]);
++                if constexpr (V_Q4_0) {
++                    kq_decode_q4_0(x, w0[k], w1[k], w2[k], d[k], sel, lane);
++                    kq_load_ptr(vp, d_off, off[k]*(int) nb21, p2, w0[k], w1[k], w2[k], d[k]);
++                } else {
++                    kq_decode(x, w0[k], w1[k], w2[k], d[k], sel);
++                    kq_load(V + off[k], lane, w0[k], w1[k], w2[k], d[k]);
++                }
+                 const float4 p = *(const float4 *) P[hg][k1 + k];
+ #pragma unroll
+                 for (int i = 0; i < 8; ++i) {
+@@ -451,10 +509,11 @@ static bool kepler_qsa_shapes_ok(const ggml_tensor * dst, int cc) {
+     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+     memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
+     // the lists are one per sequence (= token), all tokens read the same cache
+-    return max_bias == 0.0f && softcap == 0.0f && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && Q->type == GGML_TYPE_F32 &&
++    const bool v_ok = (V->type == GGML_TYPE_Q8_0 && K->nb[1] == V->nb[1]) || (V->type == GGML_TYPE_Q4_0);
++    return max_bias == 0.0f && softcap == 0.0f && K->type == GGML_TYPE_Q8_0 && v_ok && Q->type == GGML_TYPE_F32 &&
+         Q->ne[0] == KQ_D && K->ne[0] == KQ_D && V->ne[0] == KQ_D && Q->ne[1] == 1 && Q->ne[2] == KQ_NH*K->ne[2] &&
+         rows->ne[1]*rows->ne[2]*rows->ne[3] == Q->ne[3] &&
+-        K->nb[1] == V->nb[1] && K->ne[1]*(int64_t) K->nb[1] <= INT32_MAX &&
++        K->ne[1]*(int64_t) K->nb[1] <= INT32_MAX && V->ne[1]*(int64_t) V->nb[1] <= INT32_MAX &&
+         Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 && K->nb[1] % 4 == 0 && K->nb[2] % 4 == 0 && V->nb[1] % 4 == 0 && V->nb[2] % 4 == 0 &&
+         (uintptr_t) Q->data % 16 == 0 && (uintptr_t) dst->data % 16 == 0 && (uintptr_t) K->data % 4 == 0 && (uintptr_t) V->data % 4 == 0 &&
+         ggml_is_contiguous(dst) && ggml_is_contiguous(rows);
+@@ -462,7 +521,15 @@ static bool kepler_qsa_shapes_ok(const ggml_tensor * dst, int cc) {
+ 
+ bool ggml_cuda_kepler_qsa_pp_supported(const ggml_tensor * dst, int cc) {
+     static const int min_blocks = getenv("KG_QSA_PP") ? atoi(getenv("KG_QSA_PP")) : 256; // 0: off
+-    return min_blocks > 0 && kepler_qsa_shapes_ok(dst, cc) && dst->src[0]->ne[3]*dst->src[1]->ne[2] >= min_blocks;
++    if (min_blocks <= 0 || !kepler_qsa_shapes_ok(dst, cc)) {
++        return false;
++    }
++    const int64_t nq = dst->src[0]->ne[3]*dst->src[1]->ne[2];
++    if (dst->src[2]->type == GGML_TYPE_Q4_0) {
++        // For V=q4_0 there is no compiled quant fattn-tile fallback, so handle all non-decode kv_rows batches natively
++        return !ggml_cuda_kepler_qsa_dec_supported(dst, cc) && nq >= 1;
++    }
++    return nq >= min_blocks;
+ }
+ 
+ void ggml_cuda_kepler_qsa_pp(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -472,9 +539,15 @@ void ggml_cuda_kepler_qsa_pp(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     const ggml_tensor * rows = dst->src[5];
+     float scale;
+     memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+-    kepler_qsa_pp_q8_0<<<Q->ne[3]*K->ne[2], 32*KQ_NH/KQ_HW, 0, ctx.stream()>>>(
+-        (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const int *) rows->data, (float *) dst->data, scale,
+-        (int) rows->ne[0] - 1, (int) K->ne[2], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], V->nb[1], V->nb[2]);
++    if (V->type == GGML_TYPE_Q4_0) {
++        kepler_qsa_pp_q8_0<true><<<Q->ne[3]*K->ne[2], 32*KQ_NH/KQ_HW, 0, ctx.stream()>>>(
++            (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const int *) rows->data, (float *) dst->data, scale,
++            (int) rows->ne[0] - 1, (int) K->ne[2], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], V->nb[1], V->nb[2]);
++    } else {
++        kepler_qsa_pp_q8_0<false><<<Q->ne[3]*K->ne[2], 32*KQ_NH/KQ_HW, 0, ctx.stream()>>>(
++            (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const int *) rows->data, (float *) dst->data, scale,
++            (int) rows->ne[0] - 1, (int) K->ne[2], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], V->nb[1], V->nb[2]);
++    }
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+@@ -501,9 +574,15 @@ void ggml_cuda_kepler_qsa_dec(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+ 
+     ggml_cuda_pool_alloc<float>  part(ctx.pool(), (size_t) nq*KQ_NH*split*KQ_D);
+     ggml_cuda_pool_alloc<float2> meta(ctx.pool(), (size_t) nq*KQ_NH*split);
+-    kepler_qsa_dec_q8_0<<<nq*split, 32*KQ_NH/KQ_HW, 0, ctx.stream()>>>(
+-        (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const int *) rows->data, part.get(), meta.get(), scale,
+-        cap, (int) K->ne[2], split, Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], V->nb[2]);
++    if (V->type == GGML_TYPE_Q4_0) {
++        kepler_qsa_dec_q8_0<true><<<nq*split, 32*KQ_NH/KQ_HW, 0, ctx.stream()>>>(
++            (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const int *) rows->data, part.get(), meta.get(), scale,
++            cap, (int) K->ne[2], split, Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], V->nb[1], V->nb[2]);
++    } else {
++        kepler_qsa_dec_q8_0<false><<<nq*split, 32*KQ_NH/KQ_HW, 0, ctx.stream()>>>(
++            (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const int *) rows->data, part.get(), meta.get(), scale,
++            cap, (int) K->ne[2], split, Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], V->nb[1], V->nb[2]);
++    }
+     kepler_qsa_dec_sum<<<nq*KQ_NH, KQ_D/4, 0, ctx.stream()>>>(part.get(), meta.get(), (float *) dst->data, split);
+     CUDA_CHECK(cudaGetLastError());
+ }
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index de3a4cc..01b0db1 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -278,12 +278,14 @@ llama_kv_cache::llama_kv_cache(
+ 
+     // KG_KV_HOST=1: K/V of the target in host RAM, the cells in use in VRAM (kepler-kvtier.cu). not for the caches of an indexer or a draft head
+     static const bool kv_host = getenv("KG_KV_HOST") && atoi(getenv("KG_KV_HOST")) != 0;
+-    const bool tier = kv_host && offload && !*name_tag && n_stream == 1 && layers.size() > 1 && type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0;
++    const bool tier = kv_host && offload && !*name_tag && n_stream == 1 && layers.size() > 1 &&
++        type_k == GGML_TYPE_Q8_0 && (type_v == GGML_TYPE_Q8_0 || type_v == GGML_TYPE_Q4_0);
+     struct tier_hint {
+         explicit tier_hint(int n) { ggml_backend_set_kv_tier_hint(n); }
+         ~tier_hint() { ggml_backend_set_kv_tier_hint(0); } // also when an allocation throws
+     };
+-    auto hint = std::make_unique<tier_hint>(tier ? (int) layers.size() : 0);
++    const int hint_val = tier ? ((int) layers.size() | (type_v == GGML_TYPE_Q4_0 ? (1 << 16) : 0)) : 0;
++    auto hint = std::make_unique<tier_hint>(hint_val);
+ 
+     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
+     for (auto & [buft, ctx] : ctx_map) {
+-- 
+2.34.1
+

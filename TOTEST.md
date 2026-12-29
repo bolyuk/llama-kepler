@@ -1,4 +1,4 @@
-# To test (state 0149, 2026-12-29)
+# To test (state 0150, 2026-12-29)
 
 How to check each open idea. The order of work is in PLAN.md; a confirmed item moves there or to DONE.md, numbers go to RESULTS.md. Checked and closed claims: `research/closed-claims.md`; 2026-12-29 audit breakdown: `research/2026-12-29-audit-notes.md`.
 Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path sits behind an env switch.
@@ -49,7 +49,7 @@ Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path 
 ## Change the quality (owner's word first)
 | idea | first check | risk, expected gain |
 |---|---|---|
-| **Mixed KV `K=q8_0, V=q4_0` (`q5_0` backup)** (A9) | **Verified on Colab L4 & 2x K40 (`a9-kv-vq4.diff`, 2026-12-29) — awaits owner OK:** Colab 32k+98k QA **95/96** (`q8/q8` 92/96, 0 regressions; keep KV Hadamard rotation ON); 2x K40 `-c 409600`: `draftlog` 40-prompt **`85.79` vs `85.56 t/s`**, 380k prefill **`378.9 t/s`** (exact parity), **3/3 needles across 380k** (`10% / 33% / 90%`), 380k decode `65.7–68.9 t/s`, `11942 MiB` | **Measured:** `416` vs `544 B/cell` (`-23.5 %` KV): **`+31.2 %` hot VRAM slots** (`56,952 -> 74,748`/layer at `slot=300 MiB`, or `-73 MiB` VRAM at `slot=230 MiB`), **`-1.0 GiB` pinned RAM** (`4250 -> 3250 MiB`), `-23.5 %` disk chat cache size |
+| **Mixed KV `K=q8_0, V=q4_0` (`q5_0` backup)** (A9) | **done & deployed (`0150`, 2026-12-29, owner OK):** `BIG=2 NMAX=2 CTV=q4_0 fulltest.sh` **17/17 PASS** (`pp4096 476.39`, 380k `381 t/s` -> `65.7 t/s`, edits `107.26`, `11978 MiB`, `76 C`); Colab QA **95/96** (keep KV Hadamard rotation ON); 380k 3-depth needles **3/3**; `draftlog` 40-prompt **`85.79` vs `85.56 t/s`** | **Measured & deployed:** `416` vs `544 B/cell` (`-23.5 %` KV): **`+31.2 %` hot VRAM slots** (`56,952 -> 74,748`/layer), **`-1.0 GiB` pinned RAM** (`4250 -> 3250 MiB`), `-23.5 %` disk chat cache size |
 | **Indexer `kpool` `F16 -> int8` (A44)** | **closed for speed (2026-12-29):** `bench_qsa_idx.cu` @ 380k `T=2` measured `INT8` `197.5 us` vs `F16` `184.6 us` (`-7 %` slower on Kepler due to `I2F`) | no speed win |
 | **FWHT-256 + `Q4_0 (b64)` / `Q4_1 (b128)` for 24 `iq4_xs` gate/up layers** (A12) | **closed (Colab L4, 2026-12-29):** worse median & trimmed KLD than `IQ4_XS` under both frozen and free routing (`+0.09/+0.12` median, `+0.54/+0.71` trimmed x1e-3) | quality worse than `IQ4_XS` |
 | **one cell list for both verify tokens** (Q9-1, report #10 — **deprioritized**) | KLD + ΔNLL on 98k-depth text + multi-turn needle; close immediately if above noise floor | **high quality risk**: token 1 loses 25-39 % of top-2050 cells (up to 50 % worst layer) and *SparseRepairer* shows inherited KV corruption; ceiling only -0.50..-0.63 ms at 95k (~0.1 ms short) |
@@ -74,7 +74,7 @@ Upstream since our base (1c67757a4 -> 54fa06524, 2026-12-25): 397 commits in 11 
 
 ## Hardware settings (owner only, very last)
 - **Core clock by VBIOS:** 875 -> 950 -> 1000 -> 1025-1050 MHz within the stock 925-950 mV, power limit <= 240-245 W, GDDR5 stays at 3004 MHz. **1025 MHz is published only with +25 mV and 275 W, by offsets on Windows; at the stock voltage it is untested** (`XBAR`/`L2C` scale ~0.90x with core clock; no way above 875 MHz under Linux on driver 470 was found, not tested here). Both cards: `est. -2.5..-3.0 ms/round` (`~87-89 t/s`, +13-15 %) and `-260..-310 ms/1024` prompts. **Safe fallback if `k40c_orig.rom` (rare cc 3.7 / GK210) does not parse cleanly in KBT v1.27:** leave K40c untouched and flash **K40m only** (upper limit, est.: ` -1.2..-1.7 ms/round` -> `~82-84 t/s` and `-150..-200 ms/1024` prompts, since K40m sets the pace on both phases). Exchanges and reads over PCIe do not scale with core clock. Checklist in PLAN.md.
-- **PCIe, read on 2026-12-24:** both cards MaxReadReq 512, relaxed ordering and ExtTag already on, ASPM off, MaxPayload 256 (K40m) and 128 (K40c, limit of its root port). Left: MaxReadReq 4096 and StreamMemOps, est. at most -0.05..-0.15 ms per round.
+- **PCIe, tested on 2026-12-29:** both cards stock MaxReadReq 512, relaxed ordering and ExtTag already on, ASPM off, MaxPayload 256 (K40m) and 128 (K40c, limit of its root port). `MaxReadReq=4096` via `setpci` measured **0.00 t/s delta** (`77.78` vs `77.78/77.73 t/s`, `25.2 ms/r`, RESULTS) -> **closed**.
 
 ## Facts to keep
 - Skipping the `cont` of the attention gate on the CUDA side is unsafe: gallocr reuses `Qcur_full` after it. Do it in the graph (sigmoid on the strided view; the unary + mul fusion has a 3-D strided path).
