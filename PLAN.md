@@ -14,7 +14,7 @@ all closed rows and the old queue: PLAN-OLD.md. Work through the list without as
 |---|---|---|
 | A34 | **two drafts per round: done**, 0137 + 0139-0141, in production: 85 t/s on the mean of ten kinds of text | limits swept again, flat; a third draft token loses 4-5 %; the router inside `kepler_hc_site_q8r<3>` is neutral (RESULTS) |
 | A15 | **contexts of 256k and 400k: done, 0142-0144** (full test at 400k with two drafts passed; 23 of 24 answers right in two documents of 380k; prompt of 380k at 379 t/s, then 62 t/s) | - |
-| A38 | **chat cache on disk at 400k: done**, 0146 + 0147, in production since 2026-12-29 (owner's yes, 20 GiB) | back to a 380k chat in 9 s instead of ~1000 |
+| A38 | **chat cache on disk at 400k: done**, 0146 + 0147, in production since 2026-12-29 (owner's yes, 40 GiB) | back to a 380k chat in 9 s instead of ~1000 |
 | A39 | **long reading after a new user message: done**, 0145 + `--reasoning-preserve` + 8 checkpoints, in production since 2026-12-29 | 0.4-1.0 s instead of 29-47 s in the test (RESULTS) |
 | A40 | upstream #35898: save the outgoing chat also when two chats share a long beginning | **done**, 0146 |
 | A41 | upstream #36042: nvcc <= 12.6 drops `#pragma unroll` after a discarded `if constexpr` | **closed**: 16 places, but the machine code stays the same (RESULTS) |
