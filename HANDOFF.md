@@ -24,10 +24,10 @@ between items; push after each finished item; everything (negatives too) goes in
   MTP keep their speed (72.7 / 75.9 t/s). build-rig has AVX + F16C on since 2026-12-23, so a
   plain copy of its libraries is fine.
 - **Context 102400 since 2026-12-23 05:50** (same drop-in) with `-ub 1024 --spec-draft-n-ubatch 256 -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0`, frozen binaries
-  0141 (backups: `bin.bak-20261226-0109` with `mmproj.conf.bak-20261226-0109` and the model `...-Mix-33G.gguf`, `bin.bak-20261224-0104`, `bin.bak-20261224-0091`, `bin.bak-20261223-0088` with `/opt/llm/serve/mmproj.conf.bak-100k-ub512`, `bin.bak-20261223-0081` with `mmproj.conf.bak-40k`).
+  0141 (kept backups: `bin.bak-20261227-0141` and `bin.bak-20261229-0144` with the drop-ins of the same name; older ones were deleted on 2026-12-29, rebuild them from the patches).
   98k-token prompt 215 s (456 t/s), then 72 t/s; 12065 of 12206 MiB at most, do not raise `-c`. F16 instead of q8_0 K/V fits up to about 60k (not measured since 0088).
-- **Back to 0109:** stop, `bin` and drop-in <- the backups of 20261226, daemon-reload, start. The model with the head A1 is `Qwen4-35B-A3B-abliterated-Mix-33G-headA1.gguf`; `tmp-Mix-head.gguf` is a link to it for the test scripts, do not delete the target.
-- **Back to 40k:** stop, `bin` <- the backup, drop-in <- the backup, daemon-reload, start (the old binaries also run without the q8_0 flags only).
+- Back to a version before the head A1: build the tree at that patch, use the model `...-Mix-33G.gguf`. The model with the head A1 is `Qwen4-35B-A3B-abliterated-Mix-33G-headA1.gguf`; `tmp-Mix-head.gguf` is a link to it for the test scripts, do not delete the target.
+- Deleted on 2026-12-29 (owner's yes): CUDA 10.2, the test models (Qwen3.5 4B / 9B, Gemma 12B), the draft heads v3 and v5, `Mix-q4k-im.gguf`, `q4mini-8L.gguf`, old test builds. Kept for a new quantization: `models/qwen4/bf16`, `/opt/llm/tmp/kld`.
 - gpu-watchdog (82 C kill, 90 C / nvidia-smi failure power-off) and gpu-fan run as units. Since 2026-12-23 (owner's OK) the watchdog also sends SIGKILL to
   what survives SIGTERM for 10 s, takes every process that uses a card, and restarts llama-server.service when `/slots` gives no answer for 180 s with a
   busy card or 900 s otherwise. It does not watch servers on other ports. The address for its alerts is no longer in `tools/gpu-watchdog.sh`:
