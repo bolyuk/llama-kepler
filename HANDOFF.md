@@ -1,15 +1,16 @@
-# Handoff (2026-12-26)
+# Handoff (2026-12-29)
 
 Read in this order: this file -> TOTEST.md (pending checks, nothing there is verified yet) -> PLAN.md (open work) ->
 DONE.md / RESULTS.md (closed items, all numbers and negatives). Owner rule: work through the queue without asking
 between items; push after each finished item; everything (negatives too) goes into RESULTS.md.
 
 ## Rig state
-- **Powered off on 2026-12-27 (owner).** llama-server starts by itself at every boot (0144, 400k): stop it before any test.
-- Production: **0144 with a context of 400k since 2026-12-27** (owner's OK), head A1, up to two drafts: `KG_KV_HOST=1 KG_KV_SLOT_MIB=300`, `-c 409600 --cache-ram 0 --ctx-checkpoints 4`. Other chats are no longer kept in RAM. Checked on the service: 79.0 t/s, 9 of 9 texts reproducible, 11964 MiB. Back to 100k (0141): `mmproj.conf.bak-20261227-0141` and `bin.bak-20261227-0141` in `/opt/llm/serve`. Full test: `fulltest.sh`.
+- llama-server starts by itself at every boot (0147, 400k): stop it before any test. The rig switches itself off after 20 min without use; `/run/aeon-power.hold` prevents that during tests, remove it afterwards.
+- Production: **0147 since 2026-12-29** (owner's OK), context 400k, head A1, up to two drafts: `KG_KV_HOST=1 KG_KV_SLOT_MIB=300`, `-c 409600 --cache-ram 512 --cache-disk /opt/llm/chat-cache --cache-disk-max-size 20480 --ctx-checkpoints 8 --reasoning-preserve`, `TimeoutStopSec=120` (a large chat is written at the stop). Chats are on the disk in plain text (folder 700).
+  Back to 0144: stop, `bin` <- `bin.bak-20261229-0144`, drop-in <- `/opt/llm/serve/mmproj.conf.bak-20261229-0144`, daemon-reload, start.
 - gpu-rig (address and login: not in this public repo). Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0, K40c (reports cc 3.7, like GK210) CPU 00:01.1, both **PCIe Gen3 x8** since 2026-12-23 (before: x16 and Gen2 x4). Driver 470.256.02, CUDA 11.8.
-- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0144, also built in build-rig (check `git status` first, tests apply diffs there). The old q8r_exact
+- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0147, also built in build-rig (check `git status` first, tests apply diffs there). The old q8r_exact
   WIP is dropped (negative), diff in `patches/wip-0071-q8r-exact.diff`.
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to

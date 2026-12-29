@@ -1,4 +1,4 @@
-# To test (state 0137, 2026-12-26)
+# To test (state 0147, 2026-12-29)
 
 How to check each open idea. The order of work is in PLAN.md; a confirmed item moves there or to DONE.md, numbers go to RESULTS.md. Checked and closed claims: `research/closed-claims.md`.
 Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path sits behind an env switch.

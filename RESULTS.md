@@ -3157,6 +3157,10 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - Second document of 380k: 12 of 12 answers right (the first one 11 of 12): the misread digit of 2026-12-27 looks like chance. At least 7848 MiB of host RAM available, 12037 MiB of VRAM.
 - `test-server-component`: 3 of 472 checks fail, all in "shared". They need two files with different time stamps, written directly after each other, so probably equal stamps on this rig; not checked on the tree before 0145.
 
+### Full test of 0147 at 400k with two drafts, 8 checkpoints and `--reasoning-preserve` (`BIG=2 NMAX=2 bench/fulltest.sh`, 2026-12-29): PASS
+- Prompts 472.6 t/s (pp4096), 380k prompt 379 t/s, then 61.8 t/s; decode 78.9 t/s; 15 new tokens in a chat 293 ms; edits 105.7 t/s at the slowest; 40 varied requests, 30 images, 0 errors, at most 11968 MiB, 77 C.
+- In production with the disk cache (limit 20 GiB). Checked on the service: return to a chat reads 13-15 tokens in 0.3-0.7 s; back to an image chat 0.4 s instead of 12.8 (`bench/imgswitch.py`), the image is not encoded again.
+
 ### Core clock: what a faster K40m alone would give (`bench/ab269.sh`, `bench/clk.sh`, 2026-12-28)
 | K40m / K40c, MHz | pp4096 | tg128 | server |
 |---|---|---|---|

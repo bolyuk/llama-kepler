@@ -3,10 +3,10 @@
 Single-model project: anything that helps only this model is in scope. Numbers and negatives: RESULTS.md; patch log: DONE.md; how to check an idea: TOTEST.md;
 all closed rows and the old queue: PLAN-OLD.md. Work through the list without asking between items (owner); push after each finished item. "est." = not measured.
 
-## Status (2026-12-27, patches up to 0144)
+## Status (2026-12-29, patches up to 0147)
 - 77.3 t/s, 22.7 ms per round; prompts 473 t/s, a full 98k prompt 453 t/s, then 69-73 t/s; edits and copies 106-115 t/s; back to an 86k chat in 3 s.
 - 0137 with the head A1 and up to two drafts: code, JSON, maths +4-9 %, prose -0.4..+2 %, but -2 % on the six standard prompts (RESULTS).
-- Production runs 0144 with 400k, the head A1 and up to two drafts since 2026-12-27 (`BIG=2 bench/fulltest.sh` passed).
+- Production runs 0147 with 400k, the head A1, up to two drafts and the chat cache on disk since 2026-12-29 (`BIG=2 bench/fulltest.sh` passed).
 - Where a round goes (profile of 0136, RESULTS): hyper-connection sites with the exchange 6.9 ms, experts 5.0, dense q8 5.4, delta net 1.9, draft head 1.7.
 
 ## A. No owner decision needed, in this order
@@ -14,8 +14,8 @@ all closed rows and the old queue: PLAN-OLD.md. Work through the list without as
 |---|---|---|
 | A34 | **two drafts per round: done**, 0137 + 0139-0141, in production: 85 t/s on the mean of ten kinds of text | limits swept again, flat; a third draft token loses 4-5 %; the router inside `kepler_hc_site_q8r<3>` is neutral (RESULTS) |
 | A15 | **contexts of 256k and 400k: done, 0142-0144** (full test at 400k with two drafts passed; 23 of 24 answers right in two documents of 380k; prompt of 380k at 379 t/s, then 62 t/s) | - |
-| A38 | **chat cache on disk at 400k: works**, 0146 + 0147, back to a 380k chat in 9 s instead of 1000 | needs the owner's yes (chats in plain text on the disk) and room on the disk: 26 GB free, ~4.5 GB per 380k chat |
-| A39 | **long reading after a new user message: done**, 0145 + `--reasoning-preserve` + 8 checkpoints | 0.4-1.0 s instead of 29-47 s in the test (RESULTS); goes to production after the full test |
+| A38 | **chat cache on disk at 400k: done**, 0146 + 0147, in production since 2026-12-29 (owner's yes, 20 GiB) | back to a 380k chat in 9 s instead of ~1000 |
+| A39 | **long reading after a new user message: done**, 0145 + `--reasoning-preserve` + 8 checkpoints, in production since 2026-12-29 | 0.4-1.0 s instead of 29-47 s in the test (RESULTS) |
 | A40 | upstream #35898: save the outgoing chat also when two chats share a long beginning | **done**, 0146 |
 | A41 | upstream #36042: nvcc <= 12.6 drops `#pragma unroll` after a discarded `if constexpr` | 10 places, among them `fattn-tile.cuh` and `mmvf.cu`, which we use with 11.8; one build, one A/B |
 | A33 | new upstream base for the whole series | **not worth it now** (448 commits checked, 2026-12-28): the CUDA speed-ups are for newer cards or for kernels we replaced; take single changes (A40, A41). 36 conflicts in 21 files on 2026-12-25 |
