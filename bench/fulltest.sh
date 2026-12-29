@@ -6,8 +6,9 @@ T=${1:-/opt/llm/llama.cpp-master}; C=/opt/llm/cuda-11.8; R=${R:-/opt/llm/tmp/reu
 cd $T || exit 1
 export PATH=$C/bin:$PATH CUDA_DEVICE_ORDER=PCI_BUS_ID
 FAILS=0; CTX=102400; LONG=98000; LIM="75.5 435 66"; X=; XA=
-[ -n "$BIG" ] && { CTX=261888; LONG=240000; LIM="74 390 60"; X="KG_KV_HOST=1 KG_KV_SLOT_MIB=300"; XA="--cache-ram 0 --ctx-checkpoints 8"; } # 16 GB of host RAM
+[ -n "$BIG" ] && { CTX=261888; LONG=240000; LIM="74 390 60"; X="KG_KV_HOST=1 KG_KV_SLOT_MIB=${SLOT_MIB:-300}"; XA="--cache-ram 0 --ctx-checkpoints 8"; } # 16 GB of host RAM
 [ "$BIG" = 2 ] && { CTX=409600; LONG=380000; LIM="73 330 52"; }
+[ -n "$MMTIER" ] && X="$X KG_MMPROJ_TIER=$MMTIER"
 [ -n "$MTPCTX" ] && X="$X KG_MTP_CTX=$MTPCTX"
 read MIN_DEC MIN_PP MIN_DEEP <<< "$LIM"
 check() { # name, value, min or -, max or -

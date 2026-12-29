@@ -3288,6 +3288,31 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **`dsv4_hc_pre_vec` (`float4`, adapted from upstream `#36036`, `e7cf04479`):** A/B/A/B on `llama-bench pp4096` (`-ctv q4_0`): `KG_HCPRE_VEC=0` `476.50 / 477.91` (mean `477.21 t/s`) vs `KG_HCPRE_VEC=1` `477.80 / 474.56` (mean `476.18 t/s`) -> **neutral** (Qwen4 uses fused `affine` F32 `dsv4_hc_pre`; reverted cleanly to `219e9f9`).
 - **PCIe `MaxReadReq` `512 -> 4096 B` (`setpci` `CAP_EXP+0x08.w` `2930/2910 -> 5930/5910` on both K40s):** `head_test.py` (`0150`, `-c 409600`, `NMAX=2`, `-ctv q4_0`): `512 B` `77.78 t/s` (`25.2 ms/r`) -> `4096 B` **`77.78 t/s`** (`25.2 ms/r`) -> restored `512 B` `77.73 t/s` (`25.2 ms/r`) -> **0.00 t/s delta, closed**.
 
+### Deployed lossless: A45 GPU-streamed `mmproj-F16` reusing `kepler-kvtier` VRAM table (patch `0151`, commit `4bf6d03`, 2026-12-29)
+- **Design (5 files, `+265/-12` lines, `KG_MMPROJ_TIER=1`):** `mmproj-F16.gguf` (`857.6 MiB`, largest weight `mm.0.weight = 40.50 MiB`, 27 ViT layers, `head_dim=72` running on native Kepler `fattn-tile` FlashAttention) lives in pinned host RAM (`KT_HINT_MMPROJ_WEIGHTS`); the `120.1 MiB` ViT compute buffer aliases `kepler-kvtier`'s `d->tab` VRAM table (`KT_HINT_MMPROJ_COMPUTE` across all 3 `mtmd_subcontext` reserve sites -> **`0 MiB` extra startup VRAM**, `11559/11559 MiB`), and the top `48 MiB` of `d->tab` stages each op's weights via async H2D in `ggml_cuda_compute_forward` (following `view_src` chains). Disables CUDA graph capture & op fusion on `mmproj` graphs, clears KV cache tags via `kt_forget` on begin, and destroys `mtmd`'s separate `cublasHandle`/`cublasWorkspace`/`cublasLtHandle` + resets pools on end.
+- **At `KG_KV_SLOT_MIB=250` with `V=q4_0`:** 1 full 400k layer = `162.6 MiB <= 250 MiB`, `mtmd` compute+stage = `168.1 MiB <= 250 MiB`, hot KV VRAM slots = **`62,144` cells/layer** (`+9.1 %` vs `0149`'s `56,952`).
+- **Measured 100 % lossless image speedup (`mmproj-F16.gguf`):**
+  - `512x384` (`216-229` tok): CPU `12.2 s` (`14.6 s` total) -> **`1.9-2.4 s`** (`4.2-4.8 s` total, **`5.1-6.4x` faster**).
+  - `1600x1200` (`996` tok): CPU `69.8 s` (`72.1 s` total) -> **`6.9-8.0 s`** (`9.3-10.5 s` total, **`~9-10x` faster**; ViT alone `~67.7 -> ~4.8-5.9 s` = **`~12-14x`**).
+  - `imgswitch.py` (`448x448`): `12.8 s ->` **`2.0 s`** (`6.4x` faster).
+  - `imgloop.py` (`30` images): `~320 s ->` **`58-63 s`** (`30/30 ok`, `0` failed).
+- **Full 400k production test (`BIG=2 NMAX=2 CTV=q4_0 SLOT_MIB=250 MMTIER=1 MODEL=tmp-Mix-head.gguf bench/fulltest.sh`, commit `4bf6d03`, patch `0151`, 2026-12-29): 17/17 PASS in `31m46s` (`4m18s` faster than `0150`) -> deployed to `/opt/llm/serve/bin`:**
+  - `pp4096 469.68 t/s`, `decode (head_test) 77.28 t/s`, `13/13` repeated prompts, `15-tok turn 294 ms`, `380k prompt 376 t/s` -> needle found (`1/1`) -> decode after it `64.9 t/s`, restored checkpoints `1/1`, aborted prompts `1/1`, logprobs `1/1`, `40/40` varied requests, code edits slowest `106.02 t/s`, `30/30` images, `0` server errors, peak VRAM **`12069 MiB`** (`<= 12150`, `137 MiB` free after 380k + 30 images), max temp `76 C` (`<= 78`).
+  - Live service verification (`:8080`, `KG_KV_HOST=1 KG_KV_SLOT_MIB=250 KG_MMPROJ_TIER=1`, no `--no-mmproj-offload`): text `OK-0151-MMTIER` OK, **`512x384` image `prompt 216 tok 1.9 s` (`total 4.3 s`, `gen 81.6 t/s`, `draft 137/112`)**, VRAM `11903 / 11809 MiB` (`55 / 51 C`), host RAM `shared 4388 MiB`, `available 9118 MiB`; `0150` backed up as `*-20261229-0150`.
+
+### Closed (Colab A100, 2026-12-30): MTP `blk.40` retrain (`A1 K=1`, `A2 K=2 1/0.25`) & EAGLE-3 (`B h2+h20+h37`)
+- Trained 3 variants on `245k` on-policy tokens (40k val, `blk.40` non-expert weights only; experts & `lm_head` frozen) and evaluated across 120 control prompts (code, JSON, EN, RU, thinking) + 24 math + 24 `head_test2` at `T=0` and `T=0.6` (`research/2026-12-29-post-0151-research.md`):
+  - **Working old `headA1` (already deployed):** `p1 = 80.1 %`, **`p12 = 59.6 %`**, **`2.397 tok/round`** (`NMAX=2`, RU `2.188`, `T=0.6` **`2.375`**) — **BEST, keep deployed**.
+  - `v3` ref: `79.8 % / 57.2 % / 2.371 tok/r` (`T=0.6` `2.352`); stock head (Mix-33G): `81.3 % / 36.6 % / 2.179`; Unsloth head: `77.4 % / 56.9 % / 2.343`.
+  - **`A1` (`K=1`, KL / KL+LK, LR `5e-5` & `1e-5`):** `p1 = 81.4 %`, `p12 = 37.0 %`, `2.184 tok/r` (`NMAX=1` `1.824` vs stock `1.823`; val `p1` `83.01 -> 83.06 %`, LK neutral) -> **CLOSED** (single-layer `p1` saturated at stock `81.3 %`).
+  - **`A2` (`K=2`, `1/0.25`, Q8_0):** `p1 = 80.1 %`, `p12 = 56.4 %`, `2.365 tok/r` (`T=0.6` `2.350`) -> **CLOSED** (trails `v3` & working `headA1`).
+  - **`B` (EAGLE-3 `h2+h20+h37`, shared `6144->2048`):** `p1 = 79.3 %`, `p12 = 55.8 %`, `2.351 tok/r` (`T=0.6` `2.329`) -> **CLOSED** (worse than `A2` & `headA1`).
+
+### Closed on analysis (post-0151 Deep Research, 2026-12-29)
+- **`IQ4_XS -> q8r` hot-expert repacking (`130-200 MiB` free VRAM):** 2.00x byte barrier (`1088` vs `544 KiB`/exp -> fits `<= 185` of `12,288` experts), flat Zipf (`alpha ~ 0.86-0.93`) + tiny cross-domain Jaccard (`0.032-0.085`) -> `< 0.15 ms/r` static, `+0.05..+0.10 ms/r` slower in LRU, steals `37k-50k` hot KV slots.
+- **`K=0` skip before `blk.40`:** break-even `p1 < 31.98 %` (already closed in `ab181 <= +0.15 %`).
+- **Lossless cold-KV compression (`KVTC`/`CacheGen`/`PanoSpec`) & cross-layer QSA indexer inheritance:** Hadamard `q8/q4` KV already near max entropy; 3 intervening GDN layers break cross-layer indexer recall.
+
 ### Hardware check: single Tesla K80 (`2x GK210`, `cc 3.7`, 24 GiB) vs 2x Tesla K40 (`0149`, 2026-12-29)
 - Single Tesla K80 (`13 SMX/chip`, `128K regs`, `112 KiB smem`, `0` retired pages, `875 / 2505 MHz`, `ECC OFF` -> `12206 MiB x 2`, `PIX` hardware P2P over PLX PEX8747 `Gen3 x16`: `7.98 GB/s` 64 MB copy, `7.91 us` 8 KB copy).
 - **36-bit Ivy Bridge (64 GiB physical) addressing limit:** K80's two 16 GiB BAR1s behind the PLX bridge require a `48.0 GiB` (`0xc00000000`) aligned bridge window in Linux, leaving `0 B` above `0x400000000` (required `mem=16G` to trim the top `512 MiB` of RAM at `0x400000000..0x41fffffff`). This also makes **`K80 + K40` (`48 + 16 = 64 GiB` + RAM > `64 GiB`) physically unmappable** on 36-bit Xeon E3 v2.

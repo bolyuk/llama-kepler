@@ -1,0 +1,429 @@
+From 4bf6d03fafecfdbbdafa761ca28496a87a64cfa5 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 30 Dec 2026 00:01:43 +0100
+Subject: [PATCH] cuda,mtmd: GPU-streamed mmproj weights in pinned RAM reusing
+ kv_tier VRAM table
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu      |  21 ++-
+ ggml/src/ggml-cuda/kepler-kvtier.cu  | 203 ++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/kepler-kvtier.cuh |  13 ++
+ tools/mtmd/mtmd-subcontext.cpp       |  23 ++-
+ tools/mtmd/mtmd.cpp                  |  17 ++-
+ 5 files changed, 265 insertions(+), 12 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 2691c21..fec9d3a 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2715,7 +2715,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+ }
+ #endif // USE_CUDA_GRAPH
+ 
+-static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
++static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key, const bool mm_tier = false) {
+     bool graph_evaluated_or_captured = false;
+ 
+     // flag used to determine whether it is an integrated_gpu
+@@ -2886,7 +2886,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     ggml_cuda_ar_flush_pending(cuda_ctx->device);
+                 }
+ 
+-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
++                int nodes_to_skip = (mm_tier || ggml_cuda_fusion_disabled()) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+ 
+                 // only the first node of a fused group can join
+                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
+@@ -2920,7 +2920,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 GGML_UNUSED(integrated);
+ #endif  // NDEBUG
+ 
+-                bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
++                bool ok;
++                {
++                    ggml_cuda_kv_tier_stage_guard mm_stage(*cuda_ctx, node, mm_tier);
++                    ok = ggml_cuda_compute_forward(*cuda_ctx, node);
++                }
+                 if (!ok) {
+                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                 }
+@@ -3058,16 +3062,19 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+ 
+     ggml_cuda_set_device(cuda_ctx->device);
+ 
++    const bool mm_tier              = ggml_cuda_kv_tier_graph_begin(*cuda_ctx, cgraph);
+     bool use_cuda_graph             = false;
+     bool cuda_graph_update_required = false;
+     const void * graph_key = nullptr;
+ 
+ #ifdef USE_CUDA_GRAPH
++    ggml_cuda_graph * graph = nullptr;
++    if (!mm_tier) {
+     graph_key = ggml_cuda_graph_get_key(cgraph);
+ 
+     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+ 
+-    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
++    graph = cuda_ctx->cuda_graph(graph_key);
+     if (graph->is_enabled()) {
+         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
+         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
+@@ -3124,6 +3131,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     if (use_cuda_graph && cuda_graph_update_required) {
+         ggml_cuda_graph_limit_instances(cuda_ctx, graph_key);
+     }
++    } // !mm_tier
+ #endif // USE_CUDA_GRAPH
+ 
+     if (use_cuda_graph) {
+@@ -3141,7 +3149,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+     }
+ 
+-    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
++    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key, mm_tier);
++    if (mm_tier) {
++        ggml_cuda_kv_tier_graph_end(*cuda_ctx);
++    }
+ 
+ #ifdef USE_CUDA_GRAPH
+     if (use_cuda_graph) {
+diff --git a/ggml/src/ggml-cuda/kepler-kvtier.cu b/ggml/src/ggml-cuda/kepler-kvtier.cu
+index d58db56..98b09b6 100644
+--- a/ggml/src/ggml-cuda/kepler-kvtier.cu
++++ b/ggml/src/ggml-cuda/kepler-kvtier.cu
+@@ -52,9 +52,47 @@ struct kt_dev {
+     char * lv()   const { return tab + GGML_PAD(n_cell*row_k, 256); } // V of a whole layer, its K starts at tab
+ };
+ 
+-static std::mutex            kt_mutex;
+-static std::vector<kt_dev *> kt_devs;
+-static std::atomic<int>      kt_n{0};      // their number, 0: nothing to look up
++struct kt_mm_buf {
++    char * ptr = nullptr;
++    size_t size = 0;
++    int    device = 0;
++};
++
++static constexpr size_t KT_MM_STAGE = 48ull << 20; // top 48 MiB of d->tab reserved for staging (largest mmproj tensor = 40.5 MiB)
++
++static std::mutex               kt_mutex;
++static std::vector<kt_dev *>    kt_devs;
++static std::atomic<int>         kt_n{0};      // their number, 0: nothing to look up
++static std::vector<kt_mm_buf>   kt_mm_hosts;  // pinned host buffers holding mmproj weights
++static std::vector<kt_mm_buf>   kt_mm_aliases;// non-owning aliases into d->tab for mmproj compute
++static std::atomic<int>         kt_mm_n{0};
++static std::atomic<uintptr_t>   kt_mm_lo{UINTPTR_MAX};
++static std::atomic<uintptr_t>   kt_mm_hi{0};
++
++static void kt_mm_recompute_bounds_locked() {
++    uintptr_t lo = UINTPTR_MAX, hi = 0;
++    for (const auto & b : kt_mm_hosts) {
++        lo = std::min(lo, (uintptr_t) b.ptr);
++        hi = std::max(hi, (uintptr_t) (b.ptr + b.size));
++    }
++    kt_mm_lo.store(lo, std::memory_order_release);
++    kt_mm_hi.store(hi, std::memory_order_release);
++}
++
++static inline bool kt_is_mm_host_fast(const void * ptr) {
++    const uintptr_t a = (uintptr_t) ptr;
++    return a >= kt_mm_lo.load(std::memory_order_acquire) && a < kt_mm_hi.load(std::memory_order_acquire);
++}
++
++static kt_dev * kt_find_dev(int device) {
++    std::lock_guard<std::mutex> lock(kt_mutex);
++    for (kt_dev * d : kt_devs) {
++        if (d->device == device) {
++            return d;
++        }
++    }
++    return nullptr;
++}
+ 
+ static kt_dev * kt_find(const void * ptr) {
+     std::lock_guard<std::mutex> lock(kt_mutex);
+@@ -75,6 +113,44 @@ bool ggml_cuda_kv_tier_alloc(int device, size_t size, void ** ptr) {
+     if (raw_hint <= 0) {
+         return false;
+     }
++    if (raw_hint == KT_HINT_MMPROJ_WEIGHTS) {
++        void * host = nullptr;
++        if (cudaHostAlloc(&host, size, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
++            (void) cudaGetLastError();
++            GGML_LOG_ERROR("%s: no %.1f MiB of pinned host memory for mmproj\n", __func__, size/1048576.0);
++            return false;
++        }
++        {
++            std::lock_guard<std::mutex> lock(kt_mutex);
++            kt_mm_hosts.push_back({ (char *) host, size, device });
++            kt_mm_recompute_bounds_locked();
++            ++kt_mm_n;
++        }
++        GGML_LOG_INFO("%s: device %d: %.1f MiB of mmproj weights in pinned host RAM\n", __func__, device, size/1048576.0);
++        *ptr = host;
++        return true;
++    }
++    if (raw_hint == KT_HINT_MMPROJ_COMPUTE) {
++        kt_dev * d = kt_find_dev(device);
++        if (d != nullptr && d->bytes > KT_MM_STAGE && size <= d->bytes - KT_MM_STAGE) {
++            CUDA_CHECK(cudaDeviceSynchronize());
++            kt_forget(d, cudaStreamPerThread);
++            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++            {
++                std::lock_guard<std::mutex> lock(kt_mutex);
++                kt_mm_aliases.push_back({ d->tab, size, device });
++            }
++            GGML_LOG_INFO("%s: device %d: %.1f MiB mmproj compute buffer aliased into %.0f MiB kv_tier table (0 MiB extra VRAM)\n",
++                __func__, device, size/1048576.0, d->bytes/1048576.0);
++            *ptr = d->tab;
++            return true;
++        }
++        if (d != nullptr) {
++            GGML_LOG_WARN("%s: device %d: mmproj compute buffer %.1f MiB does not fit in kv_tier table (avail %.1f MiB), using cudaMalloc\n",
++                __func__, device, size/1048576.0, (d->bytes > KT_MM_STAGE) ? (d->bytes - KT_MM_STAGE)/1048576.0 : 0.0);
++        }
++        return false;
++    }
+     const int n_layer = raw_hint & 0xffff;
+     const int row_k   = KT_ROW_K;
+     const int row_v   = (raw_hint & (1 << 16)) ? KT_ROW_VQ4 : KT_ROW_K;
+@@ -124,6 +200,21 @@ bool ggml_cuda_kv_tier_alloc(int device, size_t size, void ** ptr) {
+ 
+ bool ggml_cuda_kv_tier_free(void * ptr) {
+     std::lock_guard<std::mutex> lock(kt_mutex);
++    for (size_t i = 0; i < kt_mm_aliases.size(); ++i) {
++        if (kt_mm_aliases[i].ptr == ptr) {
++            kt_mm_aliases.erase(kt_mm_aliases.begin() + i);
++            return true; // non-owning alias into d->tab, do not cudaFree
++        }
++    }
++    for (size_t i = 0; i < kt_mm_hosts.size(); ++i) {
++        if (kt_mm_hosts[i].ptr == ptr) {
++            CUDA_CHECK(cudaFreeHost(ptr));
++            kt_mm_hosts.erase(kt_mm_hosts.begin() + i);
++            kt_mm_recompute_bounds_locked();
++            --kt_mm_n;
++            return true;
++        }
++    }
+     for (size_t i = 0; i < kt_devs.size(); ++i) {
+         kt_dev * d = kt_devs[i];
+         if (d->host != ptr) { continue; }
+@@ -336,3 +427,109 @@ bool ggml_cuda_kv_tier_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     ggml_cuda_flash_attn_ext(ctx, &d2);
+     return true;
+ }
++
++bool ggml_cuda_kv_tier_graph_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
++    if (kt_mm_n.load(std::memory_order_relaxed) == 0) {
++        return false;
++    }
++    bool found = false;
++    for (int i = 0; i < cgraph->n_leafs; ++i) {
++        const ggml_tensor * t = cgraph->leafs[i];
++        if (t && t->data && kt_is_mm_host_fast(t->data)) {
++            found = true;
++            break;
++        }
++    }
++    if (!found) {
++        return false;
++    }
++    kt_dev * d = kt_find_dev(ctx.device);
++    if (d != nullptr) {
++        // Ensure LLM streams are done with d->tab, then invalidate KV tags before mmproj uses d->tab
++        CUDA_CHECK(cudaDeviceSynchronize());
++        kt_forget(d, ctx.stream());
++    }
++    return true;
++}
++
++void ggml_cuda_kv_tier_graph_end(ggml_backend_cuda_context & ctx) {
++    // Wait for mmproj stream to finish touching d->tab and release temporary pool + duplicate cuBLAS handle (0 MiB permanent VRAM)
++    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++    ctx.pools[ctx.device][ctx.curr_stream_no].reset();
++    if (ctx.cublas_handles[ctx.device][ctx.curr_stream_no] != nullptr) {
++        CUBLAS_CHECK(cublasDestroy(ctx.cublas_handles[ctx.device][ctx.curr_stream_no]));
++        ctx.cublas_handles[ctx.device][ctx.curr_stream_no] = nullptr;
++    }
++    if (ctx.cublas_workspaces[ctx.device][ctx.curr_stream_no] != nullptr) {
++        CUDA_CHECK(cudaFree(ctx.cublas_workspaces[ctx.device][ctx.curr_stream_no]));
++        ctx.cublas_workspaces[ctx.device][ctx.curr_stream_no] = nullptr;
++    }
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
++    if (ctx.cublaslt_handles[ctx.device] != nullptr) {
++        CUBLAS_CHECK(cublasLtDestroy(ctx.cublaslt_handles[ctx.device]));
++        ctx.cublaslt_handles[ctx.device] = nullptr;
++    }
++#endif
++}
++
++ggml_cuda_kv_tier_stage_guard::ggml_cuda_kv_tier_stage_guard(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool active) {
++    if (!active || ggml_op_is_empty(dst->op)) {
++        return;
++    }
++    bool any = false;
++    for (int j = 0; j < GGML_MAX_SRC; ++j) {
++        if (dst->src[j] && dst->src[j]->data && kt_is_mm_host_fast(dst->src[j]->data)) {
++            any = true;
++            break;
++        }
++    }
++    if (!any) {
++        return;
++    }
++    kt_dev * d = kt_find_dev(ctx.device);
++    GGML_ASSERT(d != nullptr && d->bytes >= KT_MM_STAGE && "KG_MMPROJ_TIER=1 requires KG_KV_HOST=1 with >= 48 MiB table");
++    char * stage_base = d->tab + d->bytes - KT_MM_STAGE;
++    size_t off = 0;
++    const ggml_tensor * roots[GGML_MAX_SRC];
++    char * root_dst[GGML_MAX_SRC];
++    int n_roots = 0;
++
++    for (int j = 0; j < GGML_MAX_SRC; ++j) {
++        ggml_tensor * s = dst->src[j];
++        if (!s || !s->data || !kt_is_mm_host_fast(s->data)) {
++            continue;
++        }
++        const ggml_tensor * root = s;
++        while (root->view_src) {
++            root = root->view_src;
++        }
++        char * mapped = nullptr;
++        for (int r = 0; r < n_roots; ++r) {
++            if (roots[r] == root) {
++                mapped = root_dst[r];
++                break;
++            }
++        }
++        if (mapped == nullptr) {
++            const size_t nbytes = ggml_nbytes(root);
++            GGML_ASSERT(off + nbytes <= KT_MM_STAGE && "mmproj weight exceeds 48 MiB staging slice");
++            mapped = stage_base + off;
++            CUDA_CHECK(cudaMemcpyAsync(mapped, root->data, nbytes, cudaMemcpyHostToDevice, ctx.stream()));
++            roots[n_roots] = root;
++            root_dst[n_roots] = mapped;
++            ++n_roots;
++            off += GGML_PAD(nbytes, 256);
++        }
++        const ptrdiff_t rel = (const char *) s->data - (const char *) root->data;
++        saved_t[n_saved] = s;
++        saved_p[n_saved] = s->data;
++        ++n_saved;
++        s->data = mapped + rel;
++    }
++}
++
++ggml_cuda_kv_tier_stage_guard::~ggml_cuda_kv_tier_stage_guard() {
++    for (int i = n_saved - 1; i >= 0; --i) {
++        saved_t[i]->data = saved_p[i];
++    }
++}
+diff --git a/ggml/src/ggml-cuda/kepler-kvtier.cuh b/ggml/src/ggml-cuda/kepler-kvtier.cuh
+index 7b9729a..29f812d 100644
+--- a/ggml/src/ggml-cuda/kepler-kvtier.cuh
++++ b/ggml/src/ggml-cuda/kepler-kvtier.cuh
+@@ -7,3 +7,16 @@ bool ggml_cuda_kv_tier_free(void * ptr);                            // false: no
+ void ggml_cuda_kv_tier_written(const void * ptr);                   // the host or a copy wrote into the buffer: forget the table
+ bool ggml_cuda_kv_tier_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst); // false: not one of these buffers
+ bool ggml_cuda_kv_tier_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst); // false: K/V are not in such a buffer
++
++// GPU-streamed mmproj weights in pinned host RAM + compute buffer aliased into kv_tier VRAM table (KG_MMPROJ_TIER=1)
++static constexpr int KT_HINT_MMPROJ_WEIGHTS = 1 << 20;
++static constexpr int KT_HINT_MMPROJ_COMPUTE = 1 << 21;
++bool ggml_cuda_kv_tier_graph_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
++void ggml_cuda_kv_tier_graph_end(ggml_backend_cuda_context & ctx);
++struct ggml_cuda_kv_tier_stage_guard {
++    ggml_tensor * saved_t[GGML_MAX_SRC];
++    void        * saved_p[GGML_MAX_SRC];
++    int           n_saved = 0;
++    ggml_cuda_kv_tier_stage_guard(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool active);
++    ~ggml_cuda_kv_tier_stage_guard();
++};
+diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
+index 3f1ede9..0d05ce4 100644
+--- a/tools/mtmd/mtmd-subcontext.cpp
++++ b/tools/mtmd/mtmd-subcontext.cpp
+@@ -146,6 +146,11 @@ ggml_cgraph * mtmd_backends::alloc_graph(const std::function<ggml_cgraph * ()> &
+     ggml_cgraph * gf = build();
+     const uint64_t sig = mtmd_graph_signature(gf);
+     if (sig != last_graph_sig) {
++        static const bool mm_tier = std::getenv("KG_MMPROJ_TIER") && std::atoi(std::getenv("KG_MMPROJ_TIER")) != 0;
++        struct mm_comp_guard {
++            explicit mm_comp_guard(int v) { if (v) ggml_backend_set_kv_tier_hint(v); }
++            ~mm_comp_guard() { ggml_backend_set_kv_tier_hint(0); }
++        } hint((mm_tier && backend != backend_cpu) ? (1 << 21) : 0);
+         if (!ggml_backend_sched_reserve(sched.get(), gf)) {
+             return nullptr;
+         }
+@@ -293,7 +298,14 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
+ }
+ 
+ void mtmd_subcontext::reserve_step(const mtmd_image_f32_batch & imgs, const mtmd_subctx_encode_params & params) {
+-    ggml_backend_sched_reserve(backends.sched.get(), mtmd_get_graph_builder(this, imgs, &params)->build());
++    {
++        static const bool mm_tier = std::getenv("KG_MMPROJ_TIER") && std::atoi(std::getenv("KG_MMPROJ_TIER")) != 0;
++        struct mm_comp_guard {
++            explicit mm_comp_guard(int v) { if (v) ggml_backend_set_kv_tier_hint(v); }
++            ~mm_comp_guard() { ggml_backend_set_kv_tier_hint(0); }
++        } hint((mm_tier && backends.backend != backends.backend_cpu) ? (1 << 21) : 0);
++        ggml_backend_sched_reserve(backends.sched.get(), mtmd_get_graph_builder(this, imgs, &params)->build());
++    }
+     backends.last_graph_sig = 0;
+ }
+ 
+@@ -591,7 +603,14 @@ void mtmd_subcontext::warmup_steps() {
+ 
+ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const mtmd_image_f32_batch & batch) {
+     ggml_cgraph * gf = mtmd_get_graph_builder(this, batch)->build();
+-    ggml_backend_sched_reserve(backends.sched.get(), gf);
++    {
++        static const bool mm_tier = std::getenv("KG_MMPROJ_TIER") && std::atoi(std::getenv("KG_MMPROJ_TIER")) != 0;
++        struct mm_comp_guard {
++            explicit mm_comp_guard(int v) { if (v) ggml_backend_set_kv_tier_hint(v); }
++            ~mm_comp_guard() { ggml_backend_set_kv_tier_hint(0); }
++        } hint((mm_tier && backends.backend != backends.backend_cpu) ? (1 << 21) : 0);
++        ggml_backend_sched_reserve(backends.sched.get(), gf);
++    }
+     backends.last_graph_sig = 0;
+ 
+     const int n_splits = ggml_backend_sched_get_n_splits(backends.sched.get());
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index cb0d2b6..e9580a8 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -933,7 +933,14 @@ struct mtmd_context {
+             }
+         }
+ 
+-        ggml_backend_dev_t device = mtmd_select_device(ctx_params.use_gpu, ctx_params.device);
++        const bool mm_tier = std::getenv("KG_MMPROJ_TIER") && std::atoi(std::getenv("KG_MMPROJ_TIER")) != 0;
++        ggml_backend_dev_t dev_req = ctx_params.device;
++        if (mm_tier && dev_req == nullptr && std::getenv("KG_MMPROJ_DEV")) {
++            char name[32];
++            std::snprintf(name, sizeof(name), "CUDA%d", std::atoi(std::getenv("KG_MMPROJ_DEV")));
++            dev_req = ggml_backend_dev_by_name(name);
++        }
++        ggml_backend_dev_t device = mtmd_select_device(ctx_params.use_gpu || mm_tier, dev_req);
+ 
+         mtmd_model_params model_params;
+         model_params.image_min_tokens            = ctx_params.image_min_tokens;
+@@ -945,7 +952,13 @@ struct mtmd_context {
+         ggml_backend_buffer_type_t buft = device
+             ? ggml_backend_dev_buffer_type(device)
+             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+-        models = mtmd_model_load(mmproj_fname, model_params, buft);
++        {
++            struct mm_hint_guard {
++                explicit mm_hint_guard(int v) { if (v) ggml_backend_set_kv_tier_hint(v); }
++                ~mm_hint_guard() { ggml_backend_set_kv_tier_hint(0); }
++            } hint((mm_tier && device && !no_alloc) ? (1 << 20) : 0);
++            models = mtmd_model_load(mmproj_fname, model_params, buft);
++        }
+ 
+         // soprano and pocket-tts without voice cloning have no encoder
+         if (!models.v && !models.a && !models.gen_a) {
+-- 
+2.34.1
+

@@ -1,7 +1,22 @@
-# To test (state 0150, 2026-12-29)
+# To test (state 0151, 2026-12-29)
 
-How to check each open idea. The order of work is in PLAN.md; a confirmed item moves there or to DONE.md, numbers go to RESULTS.md. Checked and closed claims: `research/closed-claims.md`; 2026-12-29 audit breakdown: `research/2026-12-29-audit-notes.md`.
+How to check each open idea. The order of work is in PLAN.md; a confirmed item moves there or to DONE.md, numbers go to RESULTS.md. Checked and closed claims: `research/closed-claims.md`; 2026-12-29 audit breakdown: `research/2026-12-29-audit-notes.md`; post-0151 research & Colab A100 MTP pilot: `research/2026-12-29-post-0151-research.md`.
 Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path sits behind an env switch.
+
+## Open lossless items (from post-0151 research, `PLAN.md` A46-A49)
+- **A46 — HISA 2-level F16 QSA indexer (`arXiv:2603.28458`, `est. -1.20..-1.80 ms/r` on 380k-400k, `+3-5 t/s`):**
+  - First gate (offline/rig dump): measure top-512 recall of `B=16` super-pools (`+16.4 MiB`, top-512 super-pools -> F16 fine scan over `8192` pools) on real 380k QSA keys. Require `>= 99.5 %` recall (or exact Canopy `[min, max]` bound `+32.8 MiB`, `arXiv:2612.21620`). Plan B if recall < 99.5 %: 2-bit LSH `popc` + F16 rescore (`Twindex`, `arXiv:2611.25078`, `est. -0.90..-1.40 ms/r`).
+  - Kernel gate: `bench_qsa_idx.cu` at 380k `T=2/3`, `STACK:0 LOCAL:0`, `>= 1.0 ms` saved across 10 layers; then 380k multi-needle + `fulltest.sh`.
+- **A47 — 2-bit Frequency-Protected 4-way eviction + ECHO intra-layer UVA prefetch (`est. -0.50..-1.10 ms/r` on 380k-400k):**
+  - First gate: instrument `kepler-kvtier.cu` at 380k (`longtest.py`) to log cold-miss rate and how often attention sinks (`0..63`) get evicted. Stop if cold misses account for `< 0.4 ms/r`.
+  - Implementation: 2-bit freq/second-chance metadata in existing host/tag slots (`0 B` VRAM, pin sinks `0..63`), plus async intra-layer UVA prefetch (`ECHO`, OSDI 2026) overlapping `kt_fill` with `kepler_qsa_dec`. Gate: bit-exact output, `>= 0.4 ms/r` saved at 380k.
+- **A48 — Two-stage `EVICT` + online logistic `K in {1, 2}` gate (`est. -0.25..-0.50 ms/r`, `+1-2 %` on RU prose & `temp=0.7`):**
+  - First gate: replay logged `draftlog` / `head_test2` traces (`T=0` & `T=0.6-0.7`) in `bench/draftsim.py` using `logit(q_max,2)` from the 480 sketch candidates to decide `post-draft2 abort-to-T2` when `p_hat_1 * p_hat_2 <= 0.20 * (1 + p_hat_1)`. Stop if simulated E2E gain `< +0.8 %` across 10 categories (or regresses code).
+- **A49 — `0x4B000000` (`PRMT+FADD`) for 16 `Q4_K`/`Q5_K` MoE expert layers + 8-byte smem banks on `T=3` (`est. -0.15..-0.35 ms/r`, bit-exact):**
+  - First gate: standalone `bench/moeprod.cu` + `cold.cuh` (cold I-cache, K40m & K40c, `0` spills, bit-exact `max_diff <= 1e-6`). Stop if cold-I-cache gain across the 16 layers is `< 0.15 ms/r`.
+
+## GPU-streamed `mmproj` reusing `kepler-kvtier` VRAM table (A45, lossless — **done, 0151**)
+- Landed & deployed as `patches/0151-cuda-mtmd-GPU-streamed-mmproj-weights-in-pinned-RAM-.patch` (`KG_MMPROJ_TIER=1`, `KG_KV_SLOT_MIB=250`): `512x384` `12.2 -> 1.9-2.4 s` (`5-6x`), `1600x1200` `69.8 -> 6.9-8.0 s` (`9-10x`), `BIG=2 NMAX=2 CTV=q4_0 SLOT_MIB=250 MMTIER=1 fulltest.sh` **17/17 PASS** (`31m46s`, `12069 MiB`, `76 C`).
 
 ## 400k QSA speedup: 45/55 sharded indexer + multi-block `float4` top-k (A42, lossless — **done, 0149**)
 - Landed & deployed as `patches/0149-cuda-45-55-sharded-QSA-decode-indexer-dedicated-T-3-.patch` (`STACK:0 LOCAL:0`, guarded by `ggml_cuda_has_2gpu_ar()`): 386k steady `60.82 -> 65.28 t/s` (`+7.3 %`, `-1.98 ms/round`), `BIG=2 NMAX=2 fulltest.sh` 380k decode `66.3 t/s` (17/17 PASS), 100 % bit-exact.
@@ -62,6 +77,7 @@ Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path 
 | # | finding | check |
 |---|---|---|
 | **R7** | **DFlash2 with upstream fixes (`6d44fea7e`, `e24105dc9`) — CLOSED (Colab L4, 2026-12-29)** | Re-tested on our abliterated target across 24 prompts: **48.9 %** both-accepted (< 50 % break-even, trails `v3` 56.8 %: 2.18 vs 2.36 tok/round; Russian 48 % vs 72 %; width 3 unchanged). Closed. |
+| **R7b** | **Colab A100 MTP pilot (`A1 K=1`, `A2 K=2 1/0.25`, `B EAGLE-3 h2+h20+h37`) — ALL CLOSED (2026-12-30)** | Trained on 245k on-policy corpus, tested on 120 + 24 math + 24 `head_test2` (`T=0` & `T=0.6`): `A1` `p1 = 81.4 %` = stock `81.3 %` (saturated, LK neutral), `A2` `2.365 tok/r`, `B` `2.351 tok/r`, Unsloth head `2.343 tok/r` — all trail already-deployed **`headA1` (`2.397 tok/r`, `p12 = 59.6 %`)**. Closed. |
 | **R9** | no CI. Without a GPU these can run: `git am` of the series, compile, `tools/spillgate.py`, and "documented default = code default" (would have caught R1; 104 env switches in the code, 20 in the README) | Jenkins job on push (owner's word: change of the homelab). `tools/spill-baseline.txt` is from 2026-12-23, renew it first |
 
 Upstream since our base (1c67757a4 -> 54fa06524, 2026-12-25): 397 commits in 11 days. `git am -3` stops at patch 0001; a trial merge of the finished tree conflicts in 21 files, 36 places, most in `gated_delta_net.cu` (6), `fusion.cu` and `ggml-cuda.cu` (4 each).

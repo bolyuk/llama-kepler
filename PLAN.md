@@ -3,14 +3,19 @@
 Single-model project: anything that helps only this model is in scope. Numbers and negatives: RESULTS.md; patch log: DONE.md; how to check an idea: TOTEST.md;
 all closed rows and the old queue: PLAN-OLD.md. Work through the list without asking between items (owner); push after each finished item. "est." = not measured.
 
-## Status (2026-12-29, patches up to 0150)
-- `head_test` **78.0–79.5 t/s** (10-text mean **85.8–86.0 t/s** with head A1 & up to 2 drafts); prompts **476 t/s**; 98k prompt 453 t/s then **74.5 t/s**; 380k prompt **381 t/s** then **65.7–68.9 t/s**; edits and copies **107–115 t/s**; back to a 380k chat in 9 s.
-- Production runs **0150** with 400k, **`K=q8_0, V=q4_0`** (`-1.0 GiB` host RAM, `+31 %` hot VRAM slots, `-23.5 %` disk chat cache), head A1, up to two drafts, chat cache on disk, merged CUDA graphs (`0148`), and 45/55 sharded QSA decode (`0149`) since 2026-12-29 (`BIG=2 NMAX=2 CTV=q4_0 bench/fulltest.sh` 17/17 PASS: `pp4096 476.39`, `decode 77.96`, 380k `381 t/s` -> `65.7 t/s`, edits `107.26`, `11978 MiB`, `76 C`).
+## Status (2026-12-29, patches up to 0151)
+- `head_test` **77.3–79.5 t/s** (10-text mean **85.8–86.0 t/s** with head A1 & up to 2 drafts); prompts **470–476 t/s**; 98k prompt 453 t/s then **74.5 t/s**; 380k prompt **376–381 t/s** then **64.9–68.9 t/s**; edits and copies **106–115 t/s**; back to a 380k chat in 9 s; **images on GPU (lossless `mmproj-F16`)**: `512x384` in **1.9–2.4 s** (was 12.2 s, `5-6x`), `1600x1200` (996 tok) in **6.9–8.0 s** (was 69.8 s, `9-10x`).
+- Production runs **0151** (`4bf6d03`) with 400k, **`K=q8_0, V=q4_0`** (`-1.0 GiB` host RAM, `-23.5 %` disk chat cache), **GPU-streamed `mmproj` (`KG_MMPROJ_TIER=1`, `KG_KV_SLOT_MIB=250`, `62,144` hot KV slots/layer)**, head A1, up to two drafts, chat cache on disk, merged CUDA graphs (`0148`), and 45/55 sharded QSA decode (`0149`) since 2026-12-29 (`BIG=2 NMAX=2 CTV=q4_0 SLOT_MIB=250 MMTIER=1 bench/fulltest.sh` **17/17 PASS** in `31m46s`: `pp4096 469.68`, `decode 77.28`, 380k `376 t/s` -> `64.9 t/s`, edits `106.02`, `30/30` images, `12069 MiB`, `76 C`).
 - Where a round goes (profile of 0136, RESULTS): hyper-connection sites with the exchange 6.9 ms, experts 5.0, dense q8 5.4, delta net 1.9, draft head 1.7.
 
-## A. No owner decision needed (lossless, all 2026-12-29 items done/closed)
+## A. No owner decision needed (lossless)
 | # | item | state |
 |---|---|---|
+| **A46** | **400k HISA 2-level F16 QSA indexer** (`arXiv:2603.28458`, `B=16` super-pools `+16.4 MiB`, top-512 super-pools -> F16 fine over `8192` pools = `7x` less scan + single-block smem top-k; optional Canopy `[min,max]` `+32.8 MiB`, `arXiv:2612.21620`; Plan B: 2-bit LSH `popc` + F16 rescore `Twindex`) | **open (`est. -1.20..-1.80 ms/r` on 380k-400k, `+3-5 t/s`)**: recall gate on real 380k keys first (TOTEST) |
+| **A47** | **2-bit Frequency-Protected 4-way eviction** (Second-Chance / mini-S3-FIFO in `kepler-kvtier.cu`, `0 B` VRAM, protects attention sinks `0..63`) + **ECHO intra-layer UVA prefetch** (OSDI 2026) | **open (`est. -0.50..-1.10 ms/r` on 380k-400k)**: log cold misses & sink evictions at 380k first (TOTEST) |
+| **A48** | **Two-stage `EVICT` + online logistic `K in {1, 2}` gate** (`post-draft2 abort-to-T2` from 480 sketch candidates, threshold `p_hat_1 * p_hat_2 <= 0.20 * (1 + p_hat_1)`) | **open (`est. -0.25..-0.50 ms/r`, `+1-2 %` on RU prose & `temp=0.7`)**: simulate in `bench/draftsim.py` first (TOTEST) |
+| **A49** | **`0x4B000000` (`PRMT+FADD`) for 16 `Q4_K`/`Q5_K` MoE expert layers + 8-byte smem banks on `T=3`** | **open (`est. -0.15..-0.35 ms/r`, bit-exact)**: verify in `bench/moeprod.cu` + `cold.cuh` first (TOTEST) |
+| **A45** | **GPU-streamed `mmproj-F16` in pinned host RAM + compute buffer aliased into `kepler-kvtier` VRAM table (`KG_MMPROJ_TIER=1`, `KG_KV_SLOT_MIB=250`)** | **done & deployed (`0151`, 2026-12-29)**: 100 % lossless; `512x384` `12.2 -> 1.9-2.4 s` (`5-6x`), `1600x1200` `69.8 -> 6.9-8.0 s` (`9-10x`), `30` images `~320 -> 58-63 s`, `0 MiB` extra startup VRAM, `fulltest.sh` **17/17 PASS** (`12069 MiB`, `76 C`) |
 | **A42** | **400k QSA speedup: 45/55 sharded indexer + dedicated `T=3` + multi-block `float4` top-k + 4 KB/tok pinned-RAM merge** | **done & deployed (`0149`, 2026-12-29)**: `STACK:0 LOCAL:0`, guarded by `ggml_cuda_has_2gpu_ar()`, 100 % bit-exact; **386k steady `60.82 -> 65.28 t/s` (`+7.3 %`, `-1.98 ms/round`)** with `0148`, `fulltest.sh` 380k decode **`66.3 t/s`** (was `62.0`), 100k `74.10 -> 74.54 t/s` |
 | **A43** | **Merged CUDA graphs with short prologue (`KG_GRAPH_MERGE=8`, `KG_GRAPH_FIRST=1`, exact `total_weight`, small-first LRU, capture-both-before-launch)** | **done & deployed (`0148`, 2026-12-29)**: 100 % bit-exact; `head_test` `79.00 -> 79.54 t/s` (`+0.68 %`, `-1 MiB` VRAM), `draftlog` 10-text mean `85.15 -> 85.96 t/s` (`+0.95 %`, 8.8x fewer graph evictions) |
 | A34 | **two drafts per round: done**, 0137 + 0139-0141, in production: 85 t/s on the mean of ten kinds of text | limits swept again, flat; a third draft token loses 4-5 %; the router inside `kepler_hc_site_q8r<3>` is neutral (RESULTS) |
@@ -24,15 +29,16 @@ all closed rows and the old queue: PLAN-OLD.md. Work through the list without as
 | A21 | `kepler_gemv_q8r_t2_multi` keeps the loop form that nvcc 11.8 compiled wrongly in 0109 | robustness only, no gain; the current build is bit-identical |
 | A5 | expert dedup for 2-3 tokens | **closed at `NMAX=2`** (2026-12-29): `smem`/`__ldg`/`kx8`/`half2` all slower; bit-exact register `kx_glu_pair<0,10>` (96 regs, 0 spills, `0110` I2F) tied E2E (`79.00` vs `79.10/79.15 t/s`, RESULTS) |
 
-Report for `research/2026-12-26-prompt.md` saved in `research/2026-12-26-report.md`; 2026-12-29 audit saved in `research/2026-12-29-audit-qwen4-k40.pdf` and verified in `research/2026-12-29-audit-notes.md`; closed directions recorded in `research/closed-claims.md`.
+Report for `research/2026-12-26-prompt.md` saved in `research/2026-12-26-report.md`; 2026-12-29 audit saved in `research/2026-12-29-audit-qwen4-k40.pdf` and verified in `research/2026-12-29-audit-notes.md`; post-0151 Deep Research + Colab A100 MTP pilot synthesis in `research/2026-12-29-post-0151-research.md`; closed directions recorded in `research/closed-claims.md`.
 
 ## B. Owner's word needed
 | item | state |
 |---|---|
-| VBIOS: core clock 875 -> 1000-1050 MHz, memory stays at 3004 | the largest single lever, est. +10-18 %; checklist below; owner only, very last. K40m alone: est. +4-6 % (`ab269`), the K40c is the limit then |
+| VBIOS: core clock 875 -> 1000-1050 MHz, memory stays at 3004 | the largest single lever, est. **`-1.76..-2.06 ms/r` (`+8.4-10.0 %` decode -> `93-94 t/s`, `+11.9-14.2 %` prefill)**; upgraded safety checklist below; owner only, very last. K40m alone: est. `-1.20..-1.70 ms/r` (`+4-6 %`, `ab269`), the K40c is the limit then |
 | PCIe: MaxReadReq 4096, StreamMemOps | **MaxReadReq=4096 closed (2026-12-29):** `77.78` vs `77.78 / 77.73 t/s` (0.00 ms delta, RESULTS) |
 | CI in Jenkins without a GPU: `git am`, compile, spillgate, documented defaults against the code | TOTEST R9; change of the homelab |
-| DFlash2 again with the upstream fixes (A30 / R7) | **closed (Colab L4, 2026-12-29):** `p12 = 48.9 %` (`45.9 %` at `n_draft=3`), trails `v3` `56.8 %` (`2.18` vs `2.36` tok/round; Russian `48 %` vs `72 %`). Next drafter option if ever wanted: 1-layer `K_train=1` MTP or EAGLE-3 (`[2,20,37]->3d->d`) |
+| Drafters: DFlash2 (R7) & MTP `blk.40` retrain / EAGLE-3 pilot | **ALL CLOSED (Colab L4 & A100, 2026-12-29/30):** `DFlash2` `p12 = 48.9 %` (< 50 %); Colab A100 pilot (`245k` corpus): `A1 (K=1)` `p1 = 81.4 %` = stock `81.3 %` (saturated, LK neutral), `A2 (K=2, 1/0.25)` `2.365 tok/r`, `B (EAGLE-3 h2+h20+h37)` `2.351 tok/r`, Unsloth head `2.343 tok/r` — all trail already-deployed working **`headA1` (`2.397 tok/r`, `p12 = 59.6 %`)**. Keep `headA1`. |
+| `IQ4_XS -> q8r` hot-expert repacking in free VRAM (`130-200 MiB`) | **closed (2026-12-29 research):** 2.00x byte barrier (`1088` vs `544 KiB`/exp -> <= 185/12,288 experts) + flat Zipf (`alpha ~ 0.86-0.93`) + tiny cross-domain Jaccard (`0.032-0.085`) -> `< 0.15 ms/r` static, `+0.05..+0.10 ms/r` slower in LRU, steals 37k-50k KV slots |
 | B-UD35 | **requantize the experts with the importance matrix of Unsloth Dynamic 3.5** (2026-12-28), same formats as now, so speed and VRAM stay. Prebuilt `SC117` GGUFs checked 2026-12-29: `UD-Q4_K_XL` (v3.5) = 23.37 GiB (OOM), `UD-Q4_K_M` & `UD-IQ4_XS` still v3.1, `UD-Q3_K_XL` has `48x IQ3_S` (slower on Kepler). Waits for the v3.5 imatrix (`47db5944…` is still v3.1). |
 
 **Changes the quality:**
@@ -57,20 +63,21 @@ Report for `research/2026-12-26-prompt.md` saved in `research/2026-12-26-report.
 ## Checklist for the VBIOS (owner only, never done by a session)
 Newer than the text below: raise the **core only**, keep GDDR5 at 3004 MHz (no VRAM temperature sensor, the K40m has 2 retired pages).
 
-- [ ] **Tesla K40 VBIOS OC / UV** (Kepler BIOS Tweaker v1.27 + `nvflash`, +10-18 % estimated end-to-end; both K40s
-      verified today at full `875/3004 MHz` P0 under load, ~53 C in tensor decode):
-      - **Own ROM per card & GK180/cc 3.7 warning:** our `K40c` is a rare **GK180/GK210 (`cc 3.7`, 128K regs, 112 KB smem,
-        15 SMX)** while `K40m` is **GK110B (`cc 3.5`)**. NEVER cross-flash, NEVER use `--eraseeeprom` or `-6`, NEVER use
-        HP OEM BIOS. Open `k40c_orig.rom` in KBT v1.27 and verify all tables + checksum parse cleanly before modifying
-        K40c (abort K40c VBIOS edit on any parsing anomaly!). Put GPUs into P08 (`nvidia-smi -ac 324,324`) before flashing.
+- [ ] **Tesla K40 VBIOS OC / UV** (Kepler BIOS Tweaker v1.27 + `nvflash`, **`-1.76..-2.06 ms/r` / `+8.4-10.0 %` decode -> `93-94 t/s`, `+11.9-14.2 %` prefill est.**; both K40s
+      verified at full `875/3004 MHz` P0 under load):
+      - **Own ROM per card & GK210/cc 3.7 no-op round-trip gate:** our `K40c` is **GK180/GK210 (`cc 3.7`, 128K regs, 112 KB smem,
+        15 SMX)** while `K40m` is **GK110B (`cc 3.5`)**. NEVER cross-flash, NEVER use `--eraseeeprom`, `-4`, `-5`, `-6`, `iromflsh_ext`, or
+        HP OEM BIOS. Put GPUs into P08 (`nvidia-smi -ac 324,324`) and take a **double backup (`nvflash --save` + `nvflash --entire`)** of BOTH cards first (preserving InfoROM & K40m's 2 retired pages). Open `k40c_orig.rom` in KBT v1.27 and save WITHOUT editing as `k40c_noop.rom`, then run **`cmp -l k40c_orig.rom k40c_noop.rom`** — **abort K40c VBIOS edit if even 1 byte differs!**
+      - **Recovery prep before flashing:** add a GRUB fallback entry with `module_blacklist=nvidia,nvidia_drm,nvidia_uvm,nvidia_modeset,nouveau` so headless SSH recovery works even if a card misbehaves at boot.
       - **No published example of this exact plan** (checked 2026-12-26): kepler-on-steroids reached 1025 MHz with MSI Afterburner offsets on
         Windows, on a BIOS with +25 mV and 275 W; its ROM differs from the stock one only in voltage, power limit and checksum (compared byte by byte), and there are no test logs. 1025 MHz at the stock 925 mV
-        is our own experiment: go up in small steps and check for wrong results, not only for crashes.
+        is our own experiment: go up in small steps and check for wrong results (SDC), not only for crashes.
       - **Compare the PCI ID first** (`lspci -nn`): the ROMs in that repo are `10DE:1024`, board P2081 SKU 0206. Never flash a foreign ROM.
-      - **InfoROM recovery restores the factory image and loses the list of retired pages** (HPE note in that repo); the K40m has 2. Save the InfoROM first.
+      - **InfoROM recovery restores the factory image and loses the list of retired pages** (HPE note in that repo); the K40m has 2. Keep the `--entire` image safe.
       - **UV/OC without voltage bump (700 W PSU safe):** keep P00 voltage in stock BC04 corridor (`925-950 mV`), raise
         GPC + SYS + XBAR + L2C clocks synchronously (`875 -> 950 -> 1000-1025 MHz`, up to `1050 MHz` if silicon permits)
-        while keeping **GDDR5 fixed at `3004 MHz`** (`XBAR`/`L2C` track core ~0.90x). If `k40c_orig.rom` shows any KBT
-        v1.27 parsing anomaly, **flash K40m only** (at most ~82-84 t/s, est.: this needs nearly the whole lead of the K40c; zero risk to the rare K40c).
-      - **Power & thermal limits:** 700 W PSU (`pp512` draws `210-222 W/card` stock -> cap VBIOS PL `<= 245-250 W`,
-        runtime `nvidia-smi -pl 240`), keep **`T < 70 C`**, verify zero `SW Power Cap / HW Slowdown` and byte-identical MD5.
+        while keeping **GDDR5 fixed at `3004 MHz`** (`XBAR`/`L2C` track core ~0.90x). If `k40c_orig.rom` fails the KBT v1.27
+        no-op `cmp -l` check, **flash K40m only** (`est. -1.20..-1.70 ms/r`, zero risk to the rare K40c).
+      - **Power, thermal & 4-stage SDC verification:** 700 W PSU (`pp512` draws `210-222 W/card` stock -> cap VBIOS PL `<= 245 W`,
+        runtime `nvidia-smi -pl 240`), keep **`T < 75 C`**, then pass all 4 stages at each clock step:
+        (1) `gpu-burn` (FP64 + FP32), (2) `cuda_memtest` (stresses XBAR/L2C at higher core clock), (3) `det_test` / `mtpdet_test` / `fulltest.sh` bit-identical MD5 vs 875 MHz, (4) `nvidia-smi dmon` confirming `0` `SW Power Cap / HW Slowdown` and `0` Xid errors.
