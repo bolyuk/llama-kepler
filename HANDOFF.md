@@ -57,7 +57,7 @@ server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55,
 ## Next, in order (handoff for next session)
 1. **C2:** the speed gate is done (RESULTS, C2-K40): `Q4_0 b64` saves 0.4-0.7 ms per round **only without FWHT**, prompts stay the same. Waiting for the Colab
    quality gate of `Q4_0 b64` + GPTQ without FWHT, layers 16-23 (`COLAB-PLAN.md` step 2a, owner's yes). Then all 24 layers, loader and kernels (`bench/q40b64.diff`), full test.
-2. **A53** microbenchmark: `kepler_hc_site_q8r<3>` with 1024 threads, less code in `hc_site<2,2,true>`. A gain in a microbenchmark below ~0.1 ms per round does not show in the server (`bench/ab273.sh`).
+2. **A53** is closed (RESULTS). A gain in a microbenchmark below ~0.1 ms per round does not show in the server (`bench/ab273.sh`).
 3. **Very last (owner only):** VBIOS Core OC (`875 -> 1000-1025 MHz`, GDDR5 `3004 MHz`, checklist in `PLAN.md`).
 4. Compare KLD with the noise floor of the text (RESULTS, "Noise floor"): below ~0.005 a mean says nothing on our text; use the median too.
 

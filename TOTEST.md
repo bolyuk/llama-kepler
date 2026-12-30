@@ -3,15 +3,14 @@
 How to check each open idea. The order of work is in PLAN.md; a confirmed item moves there or to DONE.md, numbers go to RESULTS.md. Checked and closed claims: `research/closed-claims.md`; 2026-12-29 audit breakdown: `research/2026-12-29-audit-notes.md`; post-0151 research & Colab A100 MTP pilot: `research/2026-12-29-post-0151-research.md`.
 Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path sits behind an env switch.
 
-## Open lossless items (`PLAN.md` A53)
+## Lossless items after 0151 (all done or closed)
 - **A50 — `kepler-kvtier.cu` write-allocate + parallel `K+V` `kt_fill<144>` + `__umulhi` `% n_set` + sink pin — DONE & DEPLOYED (`0152`, 2026-12-30):**
   - Landed in `patches/0152-cuda-Kepler-KV-tier-write-allocate-parallel-K-V-fill.patch` (`STACK:0 LOCAL:0`, `0 MiB` extra VRAM, 100 % bit-exact): `head_test` `77.38/77.37 -> 77.73 t/s` (6/6 faster), `T=0` `82.69/82.63 -> 82.85`, `T=0.7` `77.69/77.78 -> 78.04 t/s` (6/6 faster).
 - **A51 — Target & draft `lm_head` fast rescore (`kgs2_rescore_st<4,3>`) — DONE & DEPLOYED (`0154`, 2026-12-30):**
   - Landed in `patches/0154-cuda-vectorized-persistent-PRMT-Q6_K-rescore-for-Kep.patch` (`REG:159 STACK:0 LOCAL:0`, 8B smem banks, 18/18 bit-exact hashes): `bench_a51` `-240/-359 us` (`NC=2/3`), `head_test` `78.38 -> 79.19 t/s` (`+1.04 %`), `T=0` `84.66 -> 85.39 t/s`, `T=0.7` `79.20 -> 79.76 t/s` (`KG_TSK_GLOB=512` tested opt-in, within `0.07 t/s` of exact `1920`, kept default `0`).
 - **A52 — `k_qsa_merge` (`0149`) PCIe reduction — DONE & DEPLOYED (`0155`, 2026-12-30):**
   - Landed in `patches/0155-cuda-8B-uint2-local-VRAM-mirror-and-fused-sync-in-sh.patch` (`STACK:0 LOCAL:0`, 6x fewer PCIe read txns, `-10` launches/round): standalone `16.6->8.9 / 18.9->9.5 us/layer` (`T=2/3`), 405k steady `66.34 -> 67.98 t/s`.
-- **A53 — `kepler_hc_site_q8r<3>` 1024-thread block + shrink `hc_site<2,2,true>` code size (`14.8 -> ~8-10 KB`):**
-  - First gate: cold-I-cache microbench (`sitephase` / `cold.cuh`) on K40m & K40c, 0 spills, bit-exact.
+- **A53 — site kernel with 1024 threads / less code — CLOSED (2026-12-30):** slower with 2, 3 and 4 tokens (RESULTS).
 - **A54 — Deep-chat short turns (`n = 5..64` tokens) without `kt_forget` — DONE & DEPLOYED (`0156`, 2026-12-30):**
   - Landed in `patches/0156-cuda-chunk-short-deep-chat-turns-5.64-tok-through-KV.patch` (`KG_KT_CHUNK_MAX=64`, `0 MiB` VRAM): at 92k `-58..-72 ms` prompt + `+7.4 t/s` warm decode; at 405k `-208..-324 ms` prompt (`-25..-35 %`) + `+3.4..+7.5 t/s` warm decode (`68.57 t/s` steady).
 - **A55 — Keep `decode_cache` across prefill ubatches + meta relink — DONE & DEPLOYED (`0157` + `0158`, 2026-12-30):**

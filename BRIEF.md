@@ -57,5 +57,5 @@ dense q8 5.4, delta net 1.9, sparse attention ~1.5, draft head 1.7, lm_head 0.8.
 
 ## Open (PLAN.md & COLAB-PLAN.md)
 1. **Top priority (`C2`, `COLAB-PLAN.md`):** speed gate done on the rig (2026-12-30): `Q4_0 b64` for `gate/up` saves 0.4-0.7 ms per round **only without FWHT**; prompts do not get faster. **Next:** Colab gate for the quality of `Q4_0 b64` + GPTQ without FWHT, layers 16-23 (owner's yes needed), then all 24 layers, then loader + kernels from `bench/q40b64.diff`.
-2. Lossless CUDA queue (`PLAN.md` A53): `hc_site<3>` 1024-thread occupancy + shrink `hc_site<2,2,true>` under 8 KiB I-cache (run on same rig boot as `C2-K40`).
+2. The lossless CUDA queue is empty: A53 closed on 2026-12-30. The dense q8 kernels are limited by memory bandwidth, so only fewer bytes would help there.
 3. Core clock by VBIOS (`875 -> 1000–1025 MHz`, GDDR5 `3004 MHz`, est. `+8–10 %` decode / `+12–14 %` prefill), owner only, very last.

@@ -3313,6 +3313,23 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **`K=0` skip before `blk.40`:** break-even `p1 < 31.98 %` (already closed in `ab181 <= +0.15 %`).
 - **Lossless cold-KV compression (`KVTC`/`CacheGen`/`PanoSpec`) & cross-layer QSA indexer inheritance:** Hadamard `q8/q4` KV already near max entropy; 3 intervening GDN layers break cross-layer indexer recall.
 
+### Closed: A53, hyper-connection site with 1024 threads per block, and cheaper int8 -> float (`bench/hc/hc_site_k.cuh`, `mksitek.py`, `mksiteb.py`, `siteb.sh`, 2026-12-30)
+- **1024 threads** (a thread holds 8 instead of 16 weights, 64 registers, 32 warps per SMX on the K40m): outputs agree to 8e-8, but slower everywhere. us per site, cold, both cards:
+
+| | 2 tokens | 3 tokens | 4 tokens |
+|---|---|---|---|
+| production (512 threads) | **56.5** | **66.7** | **77.8** |
+| 1024 threads, 2 rows per step, 1 block per SMX (K40m) and 2 (K40c) | 64.8 | 75.1 | 96.0 (spills) |
+| 1024 threads, 4 rows per step | 62.7 | 72.4 | 94.5 (spills) |
+
+  Likely reason: 8-byte instead of 16-byte loads, so twice as many loads for the same weights.
+- **One PRMT per weight without the FADD** (float 32768 + u, the offset 32896*sum(x) once per row; 13 instead of 17 instructions per 4 weights with 2 tokens): 56.0 -> 55.3 us with 2 tokens, 66.7 -> 69.8 with 3.
+  The site reads 4.5 MB of weights, 23 us at the measured 193 GB/s: the loops of the dense q8 kernels wait for memory more than for arithmetic. Closed.
+- Less code in `hc_site<2,2,true>`: cold minus warm is only ~2.5 us per site, so 40 sites could give at most ~0.1 ms per round. Not built.
+- **Trap:** `__ldg` counts as constant memory. After an unrelated change `ptxas` moved the loads of `xn` above the grid-wide wait, and 28 of 30 blocks read old values. It looked like -3 us (-5 %).
+  An empty `asm volatile` on the pointer does not help (it is gone in the PTX); an address that depends on a value written to shared memory after the wait does. The production kernel is not affected today
+  (bit-identical to the three separate kernels), but **every change of `kepler_hc_site_q8r` needs the comparison of `siteb.sh` again.**
+
 ### C2-K40 speed gate: `Q4_0 b64` for the 24 IQ4_XS gate/up layers - GO without FWHT, no gain on prompts (2026-12-30)
 - **Microbenchmark** (`bench/bench_q40b64.cu`, `bench/bench_c2grid.cu`; cold caches, 8 experts, checked against a CPU sum, error ~1e-6 except the LUT kernel, see below), us per launch, K40m / K40c:
 
