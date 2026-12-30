@@ -30,8 +30,9 @@ Archive: `kepler_night_2026-12-30.zip` (scripts `g/fit.py`, `g/rq.py`, `g/down.p
 |---|---|---|---|
 | **1. `C2-K40`** | K40 speed gate | **gpu-rig, done 2026-12-30** | **GO only WITHOUT FWHT** (RESULTS, C2-K40). Server, real weights rounded to `Q4_0 b64`: round `24.8 -> 24.1 ms` (`NMAX=2`), `21.9 -> 21.5 ms` (`NMAX=1`), prompts unchanged. FWHT-256 on `x` costs 5-7 us per layer and round, which leaves ~0.3-0.4 ms: below the gate. LUT b64 decodes slower than `Q4_0`. |
 | **2a. `C2-Colab` gate** | `Q4_0 b64` + GPTQ without FWHT, `gate/up` layers 16-23 | **Colab L4, done 2026-12-30** | **PASS**, small margin (RESULTS): median KLD 0.573 against 0.616 frozen, 2.311 against 2.382 free. |
-| **2b. `C2-Colab` full** | the same for all 24 `IQ4_XS` layers (0-23), raw codes + scales as arrays | **Colab L4**, est. 1.5-2 h (layers 16-23 are done) | Full-model KLD/dNLL not worse than `IQ4_XS` on EN/RU/code/JSON + 32k/98k QA. Row format: `bench/q40b64-retype.cpp`. |
-| **3. `C2-Runtime`** | `Q4_0 b64` kernels + loader (prototype: `bench/q40b64.diff`, still needs its own tensor type or a GGUF key instead of an env switch) | **gpu-rig** | `STACK:0 LOCAL:0`, `0 MiB` extra VRAM, `fulltest.sh` 17/17 PASS + KLD/QA parity. New weights in production need the owner's word. |
+| **2b. `C2-Colab` full** | the same for all 24 `IQ4_XS` layers (0-23), raw codes + scales as arrays | **Colab L4, done 2026-12-30** | **PASS** (RESULTS): median KLD 1.013 against 1.112 frozen, 5.524 against 5.895 free. JSON checked on the rig, equal. |
+| **2c. `C2+`** | the same for `gate/up` of layers 24-39, now `Q4_K` | **Colab L4, open** | Full-model KLD not worse than `Q4_K`. Gain if it passes: about -0.15 / -0.26 ms per round with 2 / 3 tokens, ~80 MiB per card. |
+| **3. `C2-Runtime`** | `Q4_0 b64` kernels + tensor type | **gpu-rig, done 2026-12-30 (0160), 17/17** | `STACK:0 LOCAL:0`, `0 MiB` extra VRAM, `fulltest.sh` 17/17 PASS + KLD/QA parity. New weights in production need the owner's word. |
 | **Parked: `C3`** | **`hc_down`/`hc_up` `r=160/128` via full end-to-end PyTorch KL distillation** | **Colab A100** (~60-120 units) | Only revisit after `C2` (and only if a full PyTorch Qwen4-35B forward/backward KL loop is built; local per-site training is insufficient). |
 
 ## Closed on Colab (do not re-run)

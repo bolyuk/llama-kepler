@@ -5,7 +5,7 @@ DONE.md / RESULTS.md (closed items, all numbers and negatives). Owner rule: work
 between items; push after each finished item; everything (negatives too) goes into RESULTS.md.
 
 ## Rig state
-- **Rig free since 2026-12-30 (hold removed), `llama-server.service` runs `0159` (`c5a41fb`), same flags as 0158.** Tree HEAD = `c5a41fb`, clean, built in `build-rig`.
+- **Rig free since 2026-12-30 (hold removed), `llama-server.service` runs `0159` (`c5a41fb`), same flags as 0158.** Tree HEAD = 0160 (`d0bbd4e`), clean, built in `build-rig`, not deployed.
   Back to 0158 (has the KV table bug): stop, `bin` <- `bin.bak-20261230-0158`, start.
 - Saved diffs & benchmarks on rig in `/opt/llm/tmp/dedup/`: `a9-kv-vq4.diff`, `0150-cuda-mixed-KV-cache-K-q8_0-V-q4_0-for-Kepler-QSA-and.patch`, `a43-merged-graphs.diff`, `a42-qsa-shard.diff`, `bench_qsa_idx.cu`, `bench_topk_mb.cu`, `test_qsa_2gpu.cu`, `test_a5_i2f.cu`, `cublas_diag.cu`, `rt_ab.sh`, `ab_step12.sh`, `bench_a49_fast.cu`, `bench_a51.cu`, `bench_a52_2gpu.cu`, `eval_a46.cpp`, `slotsim_a47.cpp`, `sim_a48.py`.
 - llama-server starts by itself at every boot (0159, 400k, `-ctv q4_0`, GPU-streamed `mmproj`): stop it before any test. The rig switches itself off after 20 min without use; `/run/aeon-power.hold` prevents that during tests, remove it afterwards.
@@ -13,7 +13,7 @@ between items; push after each finished item; everything (negatives too) goes in
   Back to 0151: stop, `bin` <- `bin.bak-20261230-0151`, `VERSION` <- `VERSION.bak-20261230-0151`, start. Back to 0150 (CPU `mmproj`, `KG_KV_SLOT_MIB=300`): stop, `bin` <- `bin.bak-20261229-0150`, `VERSION` <- `VERSION.bak-20261229-0150`, drop-in <- `/opt/llm/serve/mmproj.conf.bak-20261229-0150`, daemon-reload, start. Back to 0149 (`-ctv q8_0` strictly lossless): `*-20261229-0149` (or flip `-ctv q4_0` -> `-ctv q8_0` in `mmproj.conf`). Back to 0147: `bin.bak-20261229-0147`. Back to 0144: `bin.bak-20261229-0144`.
 - gpu-rig (address and login: not in this public repo). Since 2026-12-21: **Xeon E3-1220 v2 (AVX) + 16 GB RAM** (was Celeron G1610 + 4 GB).
   K40m (cc 3.5) CPU 00:01.0, K40c (reports cc 3.7, like GK210) CPU 00:01.1, both **PCIe Gen3 x8** since 2026-12-23 (before: x16 and Gen2 x4). Driver 470.256.02, CUDA 11.8.
-- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0159 (`c5a41fb`), also built in build-rig (check `git status` first, tests apply diffs there). The old q8r_exact
+- Tree `/opt/llm/llama.cpp-master`, HEAD = patch 0160 (`d0bbd4e`), also built in build-rig (check `git status` first, tests apply diffs there). The old q8r_exact
   WIP is dropped (negative), diff in `patches/wip-0071-q8r-exact.diff`.
 - `sudo` asks for a password (owner's credential; not stored in this repo).
 - **llama-server is a systemd unit** (`/etc/systemd/system/llama-server.service`, enabled, starts on boot, ~75 s to
@@ -56,7 +56,8 @@ server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55,
   (~80 MiB left). v3 with 2 drafts is still 2.4-3.4 % behind on it: closed.
 
 ## Next, in order (handoff for next session)
-1. **C2:** speed gate and Colab step 2a are passed (RESULTS). Next: all 24 layers on Colab (`COLAB-PLAN.md` 2b, owner's yes to that session), then loader and kernels (`bench/q40b64.diff`), full test.
+1. **C2 is ready, only the owner's word is missing.** Model: `/opt/llm/models/qwen4/test-q40b64.gguf` (type 142), build: tree HEAD 0160 in `build-rig`. To switch: stop, `bin` <- build-rig, model path in the drop-in, start. The 0159 build cannot read the new file.
+   Then C2+ on Colab (`COLAB-PLAN.md` 2c) and A56 (A/B at 380k).
 2. **A53** is closed (RESULTS). A gain in a microbenchmark below ~0.1 ms per round does not show in the server (`bench/ab273.sh`).
 3. **Very last (owner only):** VBIOS Core OC (`875 -> 1000-1025 MHz`, GDDR5 `3004 MHz`, checklist in `PLAN.md`).
 4. Compare KLD with the noise floor of the text (RESULTS, "Noise floor"): below ~0.005 a mean says nothing on our text; use the median too.

@@ -37,7 +37,7 @@ run long  $R/longtest.py $LONG $U;       check "long prompt ($LONG), t/s" "$(gre
                                          check "decode after it, t/s" "$(grep -oE 'at [0-9.]+ t/s' $O/long.txt | head -1 | cut -d' ' -f2)" $MIN_DEEP -
 run ckpt  $R/ckpt.py $U;                 check "restored checkpoints, same text" "$(grep -E 'changed last|back two' $O/ckpt.txt | sed -n '1p;4p' | awk '{print $NF}' | sort -u | wc -l)" 1 1
 run abort $R/cancel.py $U;               check "aborted prompts, same text" "$(grep -c 'texts equal' $O/abort.txt)" 1 1
-run exact $R/exact.py $U;                check "logprobs reported" "$(grep -c '(75) last -' $O/exact.txt)" 1 1
+run exact $R/exact.py $U;                check "same text with logprobs, all there" "$(awk '{ for (i = 1; i < NF; ++i) { if ($(i+1) == "tokens") n = $i; if ($i == "text") t = $(i+1) } } NR == 1 { t0 = t } NR == 2 { print (t == t0 && n > 0 && index($0, "(" n ") last -") > 0) }' $O/exact.txt)" 1 1
 run vary  $R/vary.py $U;                 check "varied requests" "$(grep -oE '^[0-9]+ ok' $O/vary.txt | cut -d' ' -f1)" 40 40
 run edit  $R/edittest.py $U e src/llama-context.cpp; check "edits, slowest, t/s" "$(grep -oE '[0-9.]+ t/s' $O/edit.txt | cut -d' ' -f1 | sort -n | head -1)" 100 -
 run img   $R/imgloop.py $U 1;            check "images" "$(grep -oE '[0-9]+ ok' $O/img.txt | cut -d' ' -f1)" 30 30

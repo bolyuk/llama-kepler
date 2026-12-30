@@ -3325,6 +3325,26 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **For later tests:** texts of 0152-0158 after long prompts are not a reference. Any change of `kepler-kvtier.cu` has to pass `ktrace.py` and `kvrace.sh`.
 - The rest of 0148-0158 was read without another finding: shard conditions of index and top-k agree, the merge reads the peer's slot after the wait without `__ldg`, `can_reuse` covers the KV size, head, rs and pool shapes.
 
+### C2 step 2b (all 24 layers) and patch 0160: `Q4_0 b64` experts work on the rig, +2.8..3.3 % decode - ready, not in production (2026-12-30)
+KLD x1e-3, `gate/up` of layers 0-23 replaced together, reference = the same 48 tensors in F16, 64 documents. Reported by the Colab session, computed on `(q-8)*d`, not on the K40 kernel.
+
+| routing | | median | trimmed 99 % | mean |
+|---|---|---|---|---|
+| frozen | IQ4_XS | 1.112 | 7.23 | 17.7 |
+| frozen | Q4_0 b64 | **1.013** | **6.52** | 15.4 |
+| free | IQ4_XS | 5.895 | 62.6 | 111 |
+| free | Q4_0 b64 | **5.524** | **59.8** | 106 |
+
+- Paired differences, frozen: median -0.098 +- 0.023, trimmed -0.71 +- 0.16; free: -0.371 +- 0.095, -2.8 +- 0.9. English and Russian gain most, code is equal.
+- Reservation: on JSON with free routing the text loss against the reference is +25 +- 15 (IQ4_XS: -8 +- 15). Maybe noise. Therefore the JSON test below.
+- **Files checked on the rig** (`bench/q40b64-inject.cpp`): 48 SHA-256 right; against the production (abliterated) model each tensor differs by 0.017-0.022 (squared, relative), so layout, order and base model fit.
+- **JSON and tool calls** (`bench/jsontest.py`, 180 tasks with known answers, temperature 0): both files 60/60 tool calls, 59/60 extractions, 60/60 edits. Each fails one extraction, not the same one.
+- **Speed,** same server, `head_test`: 81.82 -> **84.56 t/s**, round 24.8 -> **24.1 ms**.
+- **0160:** own tensor type `q4_0_b64` (142) instead of the env switch `KG_Q40B64`. A block is a whole row, so nothing can split it. 48 type numbers in the header change, the size does not. The 0159 build refuses the file.
+  2 new kernels, no new spills. Same texts and probabilities as the prototype.
+- **`fulltest.sh`** (`BIG=2 NMAX=2 CTV=q4_0 SLOT_MIB=250 MMTIER=1`, new weights) **17/17**: pp4096 479.1, decode 83.77 (prototype 84.30), turn 263 ms, 380k prompt 382 t/s then 72.3, edits 108.2, images 30/30, 12084 MiB, 76 C.
+- `fulltest.sh` had the answer length of the old weights (75 tokens) in its logprobs check and failed once because of that. Now it compares the text with and without logprobs.
+
 ### C2 step 2a (Colab L4, 2026-12-30): `Q4_0 b64` + GPTQ without FWHT is not worse than `IQ4_XS` - PASS, small margin
 KLD x1e-3, `gate/up` of layers 16-23, reference = the same tensors in F16, 64 documents. Reported by the Colab session, computed on `(q-8)*d`, not on the K40 kernel.
 

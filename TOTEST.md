@@ -36,7 +36,6 @@ Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path 
 ## Two drafts per round (A34, built in 0137)
 - Two drafts pay when `p12 > 0.28 x (1 + p1)`, `p1` = first draft accepted, `p12` = both. The rule in 0137: `p1 x EMA(accept) > 0.70`, 0.60 while the last round had two.
 - **Cost of a change of the length:** `bench/ab252.sh` logs the time before the draft, in it and in the verification, grouped by the round before. If a certain width or number of catch-up rows is slow, look for graphs that are rebuilt or run eagerly there. Stop if the difference is below 1 ms per change.
-- Fuse the MoE router into `kepler_hc_site_q8r<3>` (`0115` did it for 2 tokens only; est. -0.20 ms per 3-token round). Limit: -0.1 ms measured, same texts.
 - Stock head back in place: `bench/mtp-tail.py restore`.
 
 ## Context of 256k, then 400k (A15; q8_0 K/V in VRAM + pinned RAM, owner approved)

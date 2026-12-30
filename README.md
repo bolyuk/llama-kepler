@@ -2,7 +2,7 @@
 
 A reproducible **patch series**, custom CUDA kernel suite, profiler, and benchmark harness for running modern LLMs on **NVIDIA Kepler GPUs** (**Tesla K40 / K80**, `sm_35` / `sm_37`, Driver `470.x`, CUDA `11.8`) on top of [`llama.cpp`](https://github.com/ggml-org/llama.cpp).
 
-Rather than maintaining a diverging fork, `llama-kepler` is structured as an ordered series of `git format-patch` commits (`patches/0001..0159`) applied cleanly on top of a pinned upstream `llama.cpp` commit (`1c67757`). Any individual change can be inspected, toggled via environment variable, or reverted cleanly.
+Rather than maintaining a diverging fork, `llama-kepler` is structured as an ordered series of `git format-patch` commits (`patches/0001..0160`) applied cleanly on top of a pinned upstream `llama.cpp` commit (`1c67757`). Any individual change can be inspected, toggled via environment variable, or reverted cleanly.
 
 ---
 
@@ -72,7 +72,7 @@ Kepler (`sm_35` / `sm_37`) lacks `dp4a`, Tensor Cores, FP16 math, cooperative gr
 
 ```bash
 # Clones llama.cpp (if needed), checks out pinned commit 1c67757 (an existing branch `kepler` is renamed),
-# applies patches/0001..0159, and builds with CUDA 11.8 for sm_35.
+# applies patches/0001..0160, and builds with CUDA 11.8 for sm_35.
 CUDA=/opt/llm/cuda-11.8 ./build.sh /path/to/llama.cpp
 ```
 
@@ -91,6 +91,19 @@ KG_MTP_SKETCH=1 \
   -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0 -np 1 \
   --spec-type draft-mtp --spec-draft-n-max 1 --spec-draft-n-ubatch 256 \
   --host 127.0.0.1 --port 8080
+```
+
+**400k context, as in production** (K/V in host RAM, two drafts per round, images on the GPU; needs 16 GB of host RAM):
+
+```bash
+GGML_CUDA_GRAPHS_PRE_VOLTA=1 KG_XR=0 KG_MTP_SKETCH=1 KG_Q8R_EXACT=0 \
+KG_KV_HOST=1 KG_KV_SLOT_MIB=250 KG_MMPROJ_TIER=1 \
+./build-sm35/bin/llama-server \
+  -m /path/to/Qwen4-35B-A3B.gguf --mmproj /path/to/mmproj-F16.gguf --image-max-tokens 1024 \
+  -sm tensor -ts 50/50 -ngl 99 -fa 1 -ot per_layer_token_embd=CPU \
+  -c 409600 -ub 1024 --spec-draft-n-ubatch 256 --ctx-checkpoints 8 --cache-ram 512 \
+  -ctk q8_0 -ctv q4_0 -ctkd q8_0 -ctvd q8_0 -np 1 --reasoning-preserve \
+  --spec-type draft-mtp --spec-draft-n-max 2 --host 127.0.0.1 --port 8080
 ```
 
 > **Network:** the server listens on this machine only. For access from outside add `--host 0.0.0.0 --api-key <key>`, there is no other protection.
@@ -167,7 +180,7 @@ Documented with full numbers in [`BRIEF.md`](BRIEF.md) and [`RESULTS.md`](RESULT
 | Path | Purpose |
 |---|---|
 | [`build.sh`](build.sh) | Clones `llama.cpp`, checks out pinned commit, applies `patches/*.patch`, builds for `sm_35`. |
-| [`patches/`](patches/) | Ordered `git format-patch` series (`0001`–`0159`) on top of upstream `llama.cpp`. |
+| [`patches/`](patches/) | Ordered `git format-patch` series (`0001`–`0160`) on top of upstream `llama.cpp`. |
 | [`bench/`](bench/) | Standalone Kepler CUDA microbenchmarks, A/B scripts, and `kprof3.cpp` (`LD_PRELOAD` per-kernel GPU timer for rigs where `nvprof` / Nsight fail). |
 | [`tools/`](tools/) | `gpu-watchdog.sh` (thermal guard at 82 °C + `/slots` hang recovery), `spillgate.py` (lists kernels that spill more than the saved baseline), KLD/bit-flip helpers. |
 | [`BRIEF.md`](BRIEF.md) | One-page architecture, results, and negative-results summary. |

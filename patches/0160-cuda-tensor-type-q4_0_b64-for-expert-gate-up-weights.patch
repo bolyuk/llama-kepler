@@ -1,0 +1,320 @@
+From d0bbd4e88307490885f7334ed56f817f1693e702 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 30 Dec 2026 21:23:10 +0100
+Subject: [PATCH] cuda: tensor type q4_0_b64 for expert gate/up weights on
+ Kepler
+
+A row of 2048 weights is one block: 32 F16 scales, then 1024 bytes of
+nibbles, 4.25 bits per weight like iq4_xs, but unpacked with half of the
+work. The fused GLU of a few tokens and the grouped product of prompts
+read it, nothing else does: the CPU backend refuses it, other builds
+refuse the file. Two drafts per round: 24.8 -> 24.1 ms.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/include/ggml.h               |  1 +
+ ggml/src/ggml-cpu/ggml-cpu.cpp    |  3 ++
+ ggml/src/ggml-cuda/ggml-cuda.cu   |  3 ++
+ ggml/src/ggml-cuda/kepler-gemv.cu | 75 ++++++++++++++++++++++++++++---
+ ggml/src/ggml-quants.c            | 26 +++++++++++
+ ggml/src/ggml-quants.h            |  1 +
+ ggml/src/ggml.c                   |  7 +++
+ gguf-py/gguf/constants.py         |  2 +
+ 8 files changed, 111 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index b5506d3..a25ed51 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -260,6 +260,7 @@ extern "C" {
+         GGML_TYPE_Q1_0    = 41,
+         GGML_TYPE_Q2_0    = 42,
+         GGML_TYPE_F8_E4M3 = 43,
++        GGML_TYPE_Q4_0_B64 = 142, // rows of 2048 weights: 32 F16 scales, then 1024 bytes of nibbles. Expert gate/up weights on Kepler only
+         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
+         GGML_TYPE_COUNT   = 144,
+     };
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index c2a8876..83dc67c 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -476,6 +476,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+             if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
+                 return false;
+             }
++            if (src0->type == GGML_TYPE_Q4_0_B64) { // no CPU kernel
++                return false;
++            }
+             // src1 is converted to vec_dot_type from F32 or BF16 only
+             return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
+                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index fec9d3a..ed11775 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4029,6 +4029,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                     case GGML_TYPE_IQ4_XS:
+                     case GGML_TYPE_BF16:
+                         return true;
++                    case GGML_TYPE_Q4_0_B64:
++                        return op->op == GGML_OP_MUL_MAT_ID && a->ne[0] == 2048 && b->type == GGML_TYPE_F32 &&
++                            GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[dev_ctx->device].cc) && ggml_cuda_info().devices[dev_ctx->device].cc < 500;
+                     default:
+                         return false;
+                 }
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 54e2f30..d48adc9 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -1567,15 +1567,57 @@ static __global__ void __launch_bounds__(NW*32, MINB) kx_down(const kg_args a) {
+     }
+ }
+ 
++// GGML_TYPE_Q4_0_B64: F16 scale per 64 weights, row of 2048 = 32 scales, then 1024 bytes of nibbles. 32 weights per lane: words w.x..w.w,
++// low nibbles of a word = weights 8w..8w+3, high = 8w+4..8w+7. Half of them through I2F
++template <int RP, int MINB>
++static __global__ void __launch_bounds__(64, MINB) kx_glu_q40(const kg_args a) {
++    constexpr int R = 2*RP;
++    __shared__ float red[2][2][R];
++    const int tid = threadIdx.x, lane = tid & 31, seg = tid;
++    const char * W, * W2; const float * xb; float * y;
++    if (!kg_channel(a, W, xb, y, &W2)) { for (int i = blockIdx.x*64 + tid; i < a.nrows; i += gridDim.x*64) y[i] = 0.0f; return; }
++    float4 xv[8]; float op = 0.0f, oi = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) { xv[i] = __ldg((const float4 *) (xb + 32*seg) + i); op += xv[i].x + xv[i].y; oi += xv[i].z + xv[i].w; }
++    const float off = 136.0f*op + 8.0f*oi; // KG_NIB2F: 0.5 + q/256
++    const uint32_t bo = 64 + 16*seg, so = 2*(seg >> 1); int buf = 0;
++    for (int row0 = blockIdx.x*RP; row0 < a.nrows; row0 += gridDim.x*RP) {
++        uint4 q[R]; uint32_t sc[R]; float acc[R];
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++            const char * p = (r >= RP ? W2 : W) + (uint32_t) min(row0 + r % RP, a.nrows - 1)*(uint32_t) a.row_stride;
++            q[r] = __ldg((const uint4 *) (p + bo)); sc[r] = __ldcg((const unsigned short *) (p + so));
++        }
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++            const uint32_t qq[4] = {q[r].x, q[r].y, q[r].z, q[r].w}; float sp = 0.0f, si = 0.0f;
++#pragma unroll
++            for (int w = 0; w < 4; ++w) {
++                const uint32_t t0 = qq[w] & 0x0F0F0F0Fu, t1 = (qq[w] >> 4) & 0x0F0F0F0Fu; const float4 A = xv[2*w], C = xv[2*w + 1];
++                sp = fmaf(KG_NIB2F(t0, 0), A.x, sp); sp = fmaf(KG_NIB2F(t0, 1), A.y, sp); si = fmaf(kg_cvt_u8<2>(t0), A.z, si); si = fmaf(kg_cvt_u8<3>(t0), A.w, si);
++                sp = fmaf(KG_NIB2F(t1, 0), C.x, sp); sp = fmaf(KG_NIB2F(t1, 1), C.y, sp); si = fmaf(kg_cvt_u8<2>(t1), C.z, si); si = fmaf(kg_cvt_u8<3>(t1), C.w, si);
++            }
++            acc[r] = __half2float(__ushort_as_half((unsigned short) sc[r]))*fmaf(256.0f, sp, si - off);
++        }
++        kx_reduce<R, 32>(acc, lane);
++        if (lane % (32/R) == 0) red[buf][tid >> 5][lane/(32/R)] = acc[0];
++        __syncthreads();
++        if (tid < RP && row0 + tid < a.nrows)
++            y[row0 + tid] = kg_swiglu(red[buf][0][RP + tid] + red[buf][1][RP + tid], red[buf][0][tid] + red[buf][1][tid]);
++        buf ^= 1;
++    }
++}
++
+ static bool kg_launch_xreg(const kg_args & a, const ggml_type type, const bool glu, const int channels, cudaStream_t stream) {
+     static const bool en = !getenv("KG_XREG") || atoi(getenv("KG_XREG")) != 0;
+-    if (!en || a.ids == nullptr || a.nb != (glu ? 8 : 1)) {
++    if ((!en && type != GGML_TYPE_Q4_0_B64) || a.ids == nullptr || a.nb != (glu ? 8 : 1)) {
+         return false;
+     }
+     if (glu) {
+         const dim3 grid(min(64, a.nrows), channels);
+         switch (type) {
+             case GGML_TYPE_IQ4_XS: kx_glu<0, 1, 12><<<grid, 64, 0, stream>>>(a); return true;
++            case GGML_TYPE_Q4_0_B64: kx_glu_q40<2, 12><<<dim3(min(32, a.nrows), channels), 64, 0, stream>>>(a); return true;
+             case GGML_TYPE_Q4_K:   kx_glu<1, 2, 12><<<grid, 64, 0, stream>>>(a); return true;
+             default: return false;
+         }
+@@ -3288,7 +3330,7 @@ static void kg_launch_xr(const kg_args & a, const int channels, cudaStream_t str
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+-bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
++static bool kg_gemv_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc, bool glu) {
+     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= 500 || !kepler_gemv_enabled()) {
+         return false;
+     }
+@@ -3299,7 +3341,8 @@ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor
+             ggml_is_contiguous(dst) && ggml_get_src_scale(dst, 0) == nullptr;
+     }
+     if ((src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K &&
+-                src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_IQ4_XS) ||
++                src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_IQ4_XS &&
++                !(glu && src0->type == GGML_TYPE_Q4_0_B64 && dst->op == GGML_OP_MUL_MAT_ID && src0->ne[0] == 2048)) ||
+             src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+         return false;
+     }
+@@ -3363,7 +3406,7 @@ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor
+     if (src0->type == GGML_TYPE_Q6_K && ((src0->ne[0] / QK_K) % 2 != 0 || src0->nb[1] % 4 != 0)) {
+         return false; // the q6_K kernel takes blocks in pairs of equal alignment
+     }
+-    const bool k_quant16 = src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K; // 16-byte loads
++    const bool k_quant16 = src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q4_0_B64; // 16-byte loads
+     if (src0->type == GGML_TYPE_IQ4_XS && (src0->nb[1] % 8 != 0 || (uintptr_t) src0->data % 8 != 0 ||
+                 (dst->op == GGML_OP_MUL_MAT_ID && src0->nb[2] % 8 != 0))) {
+         return false;
+@@ -3378,6 +3421,11 @@ bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor
+     return ggml_get_src_scale(dst, 0) == nullptr;
+ }
+ 
++// q4_0_b64 experts: only the fused GLU has a kernel for a few tokens, a lone product goes to kepler_mmid_gemm
++bool ggml_cuda_kepler_gemv_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
++    return kg_gemv_supported(src0, src1, dst, cc, false);
++}
++
+ // ---- 1-bit sketch lm_head for the MTP draft (KG_MTP_SKETCH=1, node named "*_mtpsk") ----
+ // The draft only needs its argmax: a wrong draft costs acceptance, never output. Per weight row r: the sign bits of
+ // c = w_r - mu (mu = column mean) and s_r = mean|c|; score_r = s_r * (2 * sum_{bit=1} x - sum x) ranks the rows
+@@ -5597,6 +5645,9 @@ static __device__ __forceinline__ void km_load(const char * __restrict__ row, co
+         const uint2 qa = __ldg((const uint2 *) (blk + 8 + 16*j)), qb = __ldg((const uint2 *) (blk + 16 + 16*j));
+         r.h = make_uint4(hd.x, hd.y, 0, 0);
+         r.q = make_uint4(qa.x, qa.y, qb.x, qb.y); // all 16 bytes: low nibbles = weights 0..15, high = 16..31
++    } else if constexpr (type == GGML_TYPE_Q4_0_B64) { // see kx_glu_q40
++        const uint2 q = __ldg((const uint2 *) (row + 64 + 16*kc + 8*half));
++        r.q = make_uint4(q.x, q.y, 0, 0); r.h.x = __ldg((const unsigned short *) (row + 2*(kc >> 1)));
+     }
+ }
+ 
+@@ -5638,6 +5689,14 @@ static __device__ __forceinline__ void km_deq16(const km_raw & r, const int kc,
+                 w[4*i + k] = dl * (float) (int8_t) (v >> (8*k));
+             }
+         }
++    } else if constexpr (type == GGML_TYPE_Q4_0_B64) {
++        const float d = __half2float(__ushort_as_half((unsigned short) r.h.x)), o = -8.0f*d;
++        const uint32_t qq[2] = {r.q.x, r.q.y};
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const uint32_t v = (i & 1 ? qq[i >> 1] >> 4 : qq[i >> 1]) & 0x0F0F0F0Fu;
++            w[4*i + 0] = fmaf(d, kg_cvt_u8<0>(v), o); w[4*i + 1] = fmaf(d, kg_cvt_u8<1>(v), o); w[4*i + 2] = fmaf(d, kg_cvt_u8<2>(v), o); w[4*i + 3] = fmaf(d, kg_cvt_u8<3>(v), o);
++        }
+     }
+ }
+ 
+@@ -5656,10 +5715,10 @@ bool ggml_cuda_kepler_gemv_glu_supported(const ggml_tensor * up, const ggml_tens
+     const bool q5_q8r_glu = up->op == GGML_OP_MUL_MAT && w->type == GGML_TYPE_Q5_K && wg->type == GGML_TYPE_Q5_K &&
+         ggml_cuda_kepler_q5_q8r_eligible(w) && ggml_cuda_kepler_q5_q8r_eligible(wg);
+     if (w->type != wg->type || !ggml_are_same_shape(w, wg) || !ggml_are_same_stride(w, wg) ||
+-            (w->type != GGML_TYPE_IQ4_XS && w->type != GGML_TYPE_Q8_0 && w->type != GGML_TYPE_Q4_K && !q5_q8r_glu)) {
++            (w->type != GGML_TYPE_IQ4_XS && w->type != GGML_TYPE_Q4_0_B64 && w->type != GGML_TYPE_Q8_0 && w->type != GGML_TYPE_Q4_K && !q5_q8r_glu)) {
+         return false;
+     }
+-    if (!ggml_cuda_kepler_gemv_supported(w, up->src[1], up, cc) || !ggml_cuda_kepler_gemv_supported(wg, gate->src[1], gate, cc)) {
++    if (!kg_gemv_supported(w, up->src[1], up, cc, true) || !kg_gemv_supported(wg, gate->src[1], gate, cc, true)) {
+         return false;
+     }
+     // several columns (speculative verification): only the q8r kernel takes them, up to 4
+@@ -6070,7 +6129,8 @@ bool ggml_cuda_kepler_mmid_supported(const ggml_tensor * src0, const ggml_tensor
+     if (!enabled || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= 500 || dst->op != GGML_OP_MUL_MAT_ID) {
+         return false;
+     }
+-    if (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_IQ4_XS) {
++    if (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_IQ4_XS &&
++            !(src0->type == GGML_TYPE_Q4_0_B64 && src0->ne[0] == 2048)) {
+         return false;
+     }
+     const ggml_tensor * ids = dst->src[2];
+@@ -6129,6 +6189,7 @@ void ggml_cuda_kepler_mmid(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         case GGML_TYPE_Q4_K:   kepler_mmid_gemm<GGML_TYPE_Q4_K>  <<<grid, 256, 0, stream>>>(KM_ARGS); break;
+         case GGML_TYPE_Q5_K:   kepler_mmid_gemm<GGML_TYPE_Q5_K>  <<<grid, 256, 0, stream>>>(KM_ARGS); break;
+         case GGML_TYPE_IQ4_XS: kepler_mmid_gemm<GGML_TYPE_IQ4_XS><<<grid, 256, 0, stream>>>(KM_ARGS); break;
++        case GGML_TYPE_Q4_0_B64: kepler_mmid_gemm<GGML_TYPE_Q4_0_B64><<<grid, 256, 0, stream>>>(KM_ARGS); break;
+         default: GGML_ABORT("fatal error");
+     }
+ #undef KM_ARGS
+diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
+index e19c41c..2bb8d34 100644
+--- a/ggml/src/ggml-quants.c
++++ b/ggml/src/ggml-quants.c
+@@ -2554,6 +2554,20 @@ void quantize_row_ptq1_0_ref(const float * GGML_RESTRICT x, block_ptq1_0 * GGML_
+     }
+ }
+ 
++// a row: 32 F16 scales, then 1024 bytes; byte i of the 4 bytes at 4*w holds weight 8*w + i (low nibble) and 8*w + 4 + i (high), value (q - 8)*scale
++void dequantize_row_q4_0_b64(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
++    assert(k % 2048 == 0);
++    for (int64_t r = 0; r < k/2048; ++r) {
++        const uint8_t * row = (const uint8_t *) x + r*1088;
++        for (int i = 0; i < 2048; ++i) {
++            ggml_fp16_t d;
++            memcpy(&d, row + 2*(i/64), sizeof(d));
++            const uint8_t b = row[64 + 4*(i/8) + i%4];
++            y[r*2048 + i] = ((i%8 < 4 ? b & 15 : b >> 4) - 8)*GGML_FP16_TO_FP32(d);
++        }
++    }
++}
++
+ void dequantize_row_ptq1_0(const block_ptq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+     assert(k % QK_PTQ1_0 == 0);
+     const int64_t nb = k / QK_PTQ1_0;
+@@ -5812,6 +5826,18 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
+             {
+                 VALIDATE_ROW_DATA_D_F16_IMPL(block_ptq1_0, data, nb);
+             } break;
++        case GGML_TYPE_Q4_0_B64:
++            {
++                for (size_t i = 0; i < nb; ++i) {
++                    ggml_fp16_t d[32];
++                    memcpy(d, (const char *) data + i*1088, sizeof(d));
++                    for (int j = 0; j < 32; ++j) {
++                        if (!validate_fp16(d[j], i)) {
++                            return false;
++                        }
++                    }
++                }
++            } break;
+         case GGML_TYPE_IQ1_S:
+             {
+                 VALIDATE_ROW_DATA_D_F16_IMPL(block_iq1_s, data, nb);
+diff --git a/ggml/src/ggml-quants.h b/ggml/src/ggml-quants.h
+index 2572ae0..65fc3fc 100644
+--- a/ggml/src/ggml-quants.h
++++ b/ggml/src/ggml-quants.h
+@@ -68,6 +68,7 @@ GGML_API void dequantize_row_q8_K(const block_q8_K * GGML_RESTRICT x, float * GG
+ GGML_API void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+ GGML_API void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+ GGML_API void dequantize_row_ptq1_0(const block_ptq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
++GGML_API void dequantize_row_q4_0_b64(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k); // GGML_TYPE_Q4_0_B64
+ 
+ GGML_API void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+ GGML_API void dequantize_row_iq2_xs (const block_iq2_xs  * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 6036b75..18e7e45 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -942,6 +942,13 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
+         .to_float                 = (ggml_to_float_t) dequantize_row_tq2_0,
+         .from_float_ref           = (ggml_from_float_t) quantize_row_tq2_0_ref,
+     },
++    [GGML_TYPE_Q4_0_B64] = { // the block is the whole row, so nothing can split it
++        .type_name                = "q4_0_b64",
++        .blck_size                = 2048,
++        .type_size                = 1088,
++        .is_quantized             = true,
++        .to_float                 = (ggml_to_float_t) dequantize_row_q4_0_b64,
++    },
+     [GGML_TYPE_PTQ1_0] = {
+         .type_name                = "ptq1_0",
+         .blck_size                = QK_PTQ1_0,
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index fb3914e..f789507 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -7748,6 +7748,7 @@ class GGMLQuantizationType(IntEnum):
+     Q1_0    = 41
+     Q2_0    = 42
+     F8_E4M3 = 43
++    Q4_0_B64 = 142
+     PTQ1_0  = 143
+ 
+ 
+@@ -8006,6 +8007,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
+     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
+     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
+     GGMLQuantizationType.F8_E4M3: (1, 1),
++    GGMLQuantizationType.Q4_0_B64: (2048, 64 + 1024),
+     GGMLQuantizationType.PTQ1_0:  (128, 2 + 24 + 2),
+ }
+ 
+-- 
+2.34.1
+
