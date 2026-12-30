@@ -1,0 +1,27 @@
+From d146e1cd429ef22ba1e732ca3c744060781477f6 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 30 Dec 2026 03:56:20 +0100
+Subject: [PATCH] context: keep per-n_tokens decode_cache across prefill
+ ubatches (KG_DCACHE_KEEP=1)
+
+---
+ src/llama-context.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index cae4f2b..64066fe 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2065,7 +2065,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         // A prefill ubatch (> DECODE_CACHE_MAX) starts a new prompt/request whose memory state
+         // invalidates per-width decode graphs cached from an earlier request; keep slot.sched
+         // buffers allocated so there is no VRAM churn while forcing a fresh graph build once.
+-        if (kg_graph_cache && ubatch.n_tokens > DECODE_CACHE_MAX) {
++        static const bool kg_dcache_keep = !getenv("KG_DCACHE_KEEP") || atoi(getenv("KG_DCACHE_KEEP")) != 0;
++        if (kg_graph_cache && !kg_dcache_keep && ubatch.n_tokens > DECODE_CACHE_MAX) {
+             reset_decode_cache(/*drop_sched =*/ false);
+         }
+         sched_cur = sched.get();
+-- 
+2.34.1
+

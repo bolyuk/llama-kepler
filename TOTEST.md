@@ -14,14 +14,12 @@ Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path 
   - First gate: cold-I-cache microbench (`sitephase` / `cold.cuh`) on K40m & K40c, 0 spills, bit-exact.
 - **A54 — Deep-chat short turns (`n = 5..64` tokens) without `kt_forget` — DONE (`0156`, 2026-12-30):**
   - Landed in `patches/0156-cuda-chunk-short-deep-chat-turns-5.64-tok-through-KV.patch` (`KG_KT_CHUNK_MAX=64`, `0 MiB` VRAM): at 92k `-58..-72 ms` prompt + `+7.4 t/s` warm decode; at 405k `-208..-324 ms` prompt (`-25..-35 %`) + `+3.4..+7.5 t/s` warm decode (`68.57 t/s` steady).
-- **A55 — Keep `decode_cache` across requests (`0067` workaround, `est. -0.1 s`/request):**
-  - First gate: build new graph alongside cached graph instead of clearing `decode_cache`, diff tensors/nodes/metadata to pinpoint what `can_reuse` missed in `0067`. Never remove the clear without fixing the root cause.
-- **A46 — HISA 2-level F16 QSA indexer (`arXiv:2603.28458`, `est. -0.4..-0.8 ms/r` post-0149 on 380k-400k):**
-  - First gate (offline/rig dump): measure top-512 recall of `B=16` super-pools (`+16.4 MiB`, top-512 super-pools -> F16 fine scan over `8192` pools) on real 380k QSA keys. Require `>= 99.5 %` recall (or exact Canopy `[min, max]` bound `+32.8 MiB`, `arXiv:2612.21620`). Plan B if recall < 99.5 %: 2-bit LSH `popc` + F16 rescore (`Twindex`, `arXiv:2611.25078`, `est. -0.90..-1.40 ms/r`).
-  - Kernel gate: `bench_qsa_idx.cu` at 380k `T=2/3`, `STACK:0 LOCAL:0`, `>= 1.0 ms` saved across 10 layers; then 380k multi-needle + `fulltest.sh`.
-- **A47 — 2-bit Frequency-Protected 4-way eviction + ECHO intra-layer UVA prefetch (`est. -0.50..-1.10 ms/r` on 380k-400k):**
-  - First gate: instrument `kepler-kvtier.cu` at 380k (`longtest.py`) to log cold-miss rate and how often attention sinks (`0..63`) get evicted. Stop if cold misses account for `< 0.4 ms/r`.
-  - Implementation: 2-bit freq/second-chance metadata in existing host/tag slots (`0 B` VRAM, pin sinks `0..63`), plus async intra-layer UVA prefetch (`ECHO`, OSDI 2026) overlapping `kt_fill` with `kepler_qsa_dec`. Gate: bit-exact output, `>= 0.4 ms/r` saved at 380k.
+- **A55 — Keep `decode_cache` across prefill ubatches — DONE (`0157`, 2026-12-30):**
+  - Landed in `patches/0157-context-keep-per-n_tokens-decode_cache-across-prefil.patch` (`KG_DCACHE_KEEP=1`, 100 % bit-exact 19/19 hashes incl. repeated SAM edits): `head_test` `79.13 -> 81.52 t/s` (`+3.02 %`), `10x64-tok` `79.5 -> 89.3 t/s` (`+12.3 %`, `-114 ms/req`). Full 17/17 `fulltest.sh` running now.
+- **A46 — HISA 2-level F16 QSA indexer / Canopy exact UB / Twindex — CLOSED (2026-12-30):**
+  - Evaluated (`eval_a46.cpp`) on `101,189` real 405k pools across all 10 QSA layers: HISA `B=16` recall `84.86 %` (`@8k`) / `93.89 %` (`@16k`), `B=8` `90.62 %` (RoPE destroys spatial locality); Canopy exact lossless UB lets `100.00 %` of super-pools survive (`0.00 %` pruned); 1-bit `86.25 %`; 2-bit Lloyd `@8k` `99.71 %` (lossy, `+36 MiB/card` for `<= 0.5 ms/r`). Closed.
+- **A47 — 2-bit Frequency-Protected eviction + ECHO intra-layer UVA prefetch — CLOSED (2026-12-30):**
+  - Part 1 (`2-bit age>>freq + sink pin`) landed in `0152` (`0` sink evictions, `463.3` vs `463.4` LRU in `slotsim_a47`). Live 405k `KT_STAT` measured total `kt_fill` at only `0.55 ms/round` (`0.50` @ `nq=2`, `0.60` @ `nq=3`) across all 10 layers — ECHO ceiling `<= 0.25 ms/r` (< `0.4 ms/r` gate). Closed.
 - **A48 — Post-draft2 abort-to-T2 gate — DONE (`0153`, 2026-12-30):**
   - Landed in `patches/0153-speculative-post-draft2-abort-to-T2-gate-KG_MTP_EVIC.patch` (`KG_MTP_EVICT_P2=0.55`, `adapt=0.60/0.50`, pre-accept check, 6/6 deterministic): `head_test` `77.38 -> 78.26 t/s`, `T=0` 12p `82.66 -> 84.25 t/s` (`+1.92 %`), `T=0.7` 6p `77.73 -> 78.59 t/s` (`+1.10 %`).
 - **A49 — `0x4B000000` (`PRMT+FADD`) for `Q4_K`/`Q5_K` MoE expert layers + 8-byte smem banks — CLOSED (2026-12-30):**

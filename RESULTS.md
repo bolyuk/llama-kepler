@@ -3313,6 +3313,23 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **`K=0` skip before `blk.40`:** break-even `p1 < 31.98 %` (already closed in `ab181 <= +0.15 %`).
 - **Lossless cold-KV compression (`KVTC`/`CacheGen`/`PanoSpec`) & cross-layer QSA indexer inheritance:** Hadamard `q8/q4` KV already near max entropy; 3 intervening GDN layers break cross-layer indexer recall.
 
+### 0157 (A55, 2026-12-30): Keep per-`n_tokens` `decode_cache` across prefill ubatches (`src/llama-context.cpp`)
+- `0067` (`8f3cfd4`) fixed both the `ggml-backend-meta.cpp` `stc_compute` slot-aliasing bug AND added a belt-and-suspenders `reset_decode_cache(false)` on every prefill ubatch (`ubatch.n_tokens > DECODE_CACHE_MAX`), forcing every request/turn to rebuild & re-capture its decode graphs (~100–120 ms overhead). Audit of `llm_graph_params::allow_reuse()`, `llm_graph_input_mem_hybrid::can_reuse()`, `llm_graph_input_qwen4exp_idx::can_reuse()`, and `llm_graph_input_qwen4exp_ple::can_reuse()` confirmed every shape/memory/KV-step/head/rs field is checked (while `memory_update` & `sched_reserve` still call `reset_decode_cache`).
+- Gated behind `KG_DCACHE_KEEP=1` (default ON, `0` disables).
+- **Alternating A/B (`keep0_a / keep1_a / keep1_b / keep0_b` on `0156`, 16/16 + 3/3 repeated SAM `T=4` code edit hashes 100 % bit-exact!):**
+  - `head_test` (6p, 256 tok): `78.99 / 79.27` (mean **`79.13`**) -> **`81.49 / 81.54 t/s` (mean `81.52`, `+2.39 t/s` / `+3.02 %`, `25.45 -> 24.7 ms/r`, 6/6 faster!)**
+  - `10x64-tok` short requests / tool calls: `78.57 / 80.41 t/s` (`1130.1 / 1110.3 ms/req`) -> **`89.21 / 89.34 t/s` (`1007.1 / 1004.5 ms/req`, `+9.79 t/s` / `+12.3 %`, `-114 ms/req`!)**
+  - Repeated code edit (`SAM T=4`, exact `0067` regression case): 3/3 identical hash `a3cc84c0`, `r1 80.47 -> r2 103.29 / r3 102.82 t/s`.
+
+### Closed by 405k hardware measurement (2026-12-30): A46 (HISA / Canopy / Twindex QSA indexer) & A47 (ECHO prefetch)
+- Measured on real **404,750-token** QSA keys (`101,189` pools across all 10 QSA layers, `/tmp/qsa_405k.bin`) and live `KT_STAT` / `slotsim_a47` (`850` steady decode calls at `62,144` hot slots/layer, `0152` `WA + parV + umulhi + sink/freq`):
+  - **A47 (`kt_fill` cold-miss cost at 405k):** `nq=2` `369.4 misses/layer`, `fill_us = 50.1 us/layer` (`0.50 ms/round`), `attn_us = 99.4 us/layer` (`0.99 ms/round`); `nq=3` `545.4 misses/layer`, `fill_us = 60.0 us/layer` (`0.60 ms/round`), `attn_us = 120.6 us/layer` (`1.21 ms/round`); **all steady mean `fill_us = 55.0 us/layer` (`0.55 ms/round`)**. `slotsim_a47` (`W=62,144`) confirmed `0152`'s `2-bit (age>>freq) + sink pin` eliminates all 48 sink evictions while matching/beating 4-way LRU (`463.3` vs `463.4` misses/call; freq-first `467.6` and 3-bit `465.3` both worse). With total `kt_fill` at only `0.55 ms/round`, ECHO prefetch cannot reach the `>= 0.4 ms/r` gate -> **CLOSED**.
+  - **A46 (`eval_a46.cpp` on 101,189 real 405k pools across 10 layers, top-512 recall):**
+    - `HISA B=16 mean` (top-512 sp = 8k pools): **`84.86 %`** (top-1024 sp = 16k pools: **`93.89 %`**); `HISA B=8` (top-1024 sp = 8k pools): **`90.62 %`** -> fails `>= 99.5 %` gate (RoPE breaks spatial key locality).
+    - `Canopy [min, max]` exact lossless UB (`B=16` & `B=8`): **`100.00 %` of super-pools survive** on every layer (`0.00 %` pruned!) -> **CLOSED**.
+    - `1-bit sign sketch`: `71.99 %` (`@4k`) / `86.25 %` (`@8k`).
+    - `2-bit Lloyd sketch`: `97.09 %` (`@4k`) / **`99.71 %`** (`@8k`, `99.2–100.0 %` per layer) — still lossy (~1.5/512 misses/layer) and costs `+36 MiB/card` VRAM for at most `~0.4–0.6 ms/r` post-`0149` -> not lossless, **CLOSED** for Section A.
+
 ### 0155 (A52) & 0156 (A54) (2026-12-30): `k_qsa_merge` 6x PCIe reduction (`top-k.cu`) & short deep-chat turn chunking (`kepler-kvtier.cu`)
 - **0155 (A52, `top-k.cu`, all kernels `STACK:0 LOCAL:0`):** packs `{col, val}` into 8B `uint2` (`ld.global.cv.v2.u32`), mirrors each card's own half in `80 KiB` local VRAM so `k_qsa_merge` reads ONLY peer's half over PCIe (6x fewer PCIe read txns), and folds `k_qsa_sync` into `k_qsa_merge` (`-10` launches/round; `ctr_dev[0]` advanced once in `k_mb_sample` `row==0 && tid==0`).
   - Standalone 2-GPU `bench_a52_2gpu`: `T=2` `16.60 ->` **`8.92 us/layer`** (`1.86x`), `T=3` `18.85 ->` **`9.52 us/layer`** (`1.98x`).
