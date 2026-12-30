@@ -1,0 +1,303 @@
+From 90ab3f13eece8507453cfefd65227c94156575b5 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 30 Dec 2026 02:42:09 +0100
+Subject: [PATCH] cuda: vectorized persistent PRMT Q6_K rescore for Kepler
+ target & draft lm_head sketches
+
+---
+ ggml/src/ggml-cuda/kepler-gemv.cu | 213 +++++++++++++++++++++++++++++-
+ 1 file changed, 206 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 04958dc..54e2f30 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -3673,7 +3673,9 @@ struct kgs_sketch {
+     uint32_t * bits_lo = nullptr; // 2nd bit plane (Lloyd-Max symmetric {-3,-1,+1,+3})
+     float    * scale2  = nullptr; // exact least-squares per-row 2-bit scale
+     float    * mu      = nullptr; // column mean [K] kept on device for calibrated finite logits
+-    int      * cand2   = nullptr; // target candidates [3][nblk2 * KGS_T]
++    int      * cand2   = nullptr; // target candidates [3][nblk2 * KGS2_TMAX]
++    float    * cval2   = nullptr; // target sketch scores [3][nblk2 * KGS2_TMAX]
++    int      * cand2_g = nullptr; // global top-G target candidates [3][KGS2_GMAX]
+     int        nblk2   = 0;
+ };
+ 
+@@ -3719,6 +3721,8 @@ void ggml_cuda_kepler_sketch_forget(int device, const void * base, size_t size)
+             if (it->second.scale2)  { CUDA_CHECK(cudaFree(it->second.scale2));  }
+             if (it->second.mu)      { CUDA_CHECK(cudaFree(it->second.mu));      }
+             if (it->second.cand2)   { CUDA_CHECK(cudaFree(it->second.cand2));   }
++            if (it->second.cval2)   { CUDA_CHECK(cudaFree(it->second.cval2));   }
++            if (it->second.cand2_g) { CUDA_CHECK(cudaFree(it->second.cand2_g)); }
+             kgs_out_state & os = g_kgs_out[device];
+             if (os.cand == it->second.cand) {
+                 os.ran    = false;
+@@ -3750,6 +3754,13 @@ static bool kgs_wanted(const ggml_tensor * src0, const ggml_tensor * src1, const
+         ggml_is_contiguous(src1) && ggml_is_contiguous(dst) && (uintptr_t) src1->data % 16 == 0;
+ }
+ 
++template <int NW, int MINB>
++static __global__ void __launch_bounds__(NW*32, MINB) kgs2_rescore_st(
++        const char * __restrict__ W, const int64_t row_stride,
++        const float * __restrict__ x, const int64_t sx,
++        const int * __restrict__ cand, const int ncand_col,
++        float * __restrict__ y, const int64_t sy);
++
+ static void kgs_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     const int K = (int) src0->ne[0], nb = K / QK_K, nrows = (int) src0->ne[1];
+     const int64_t rs = (int64_t) src0->nb[1];
+@@ -3778,6 +3789,7 @@ static void kgs_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, c
+             CUDA_CHECK(cudaFree(part));
+             sk.mu = mu;
+             CUDA_CHECK(cudaFuncSetAttribute(kgs_score, cudaFuncAttributeMaxDynamicSharedMemorySize, K*16 + KGS_NT*8));
++            CUDA_CHECK(cudaFuncSetSharedMemConfig(kgs2_rescore_st<4, 3>, cudaSharedMemBankSizeEightByte));
+             kgs_cache[{ctx.device, src0->data}] = sk;
+             GGML_LOG_INFO("%s: device %d: 1-bit sketch of %s (%d x %d) built for the MTP draft head\n", __func__, ctx.device,
+                 src0->name, nrows, K);
+@@ -3796,7 +3808,14 @@ static void kgs_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, c
+         case 8:  kgs_score_bp<8, 2><<<sk.nblk, KGS_NT, KGS_NT*8, stream>>>((const uint4 *) sk.bits, sk.scale, nrows, K, x, sk.cand, y); break;
+         default: kgs_score<<<sk.nblk, KGS_NT, K*16 + KGS_NT*8, stream>>>((const uint4 *) sk.bits, sk.scale, nrows, K, x, sk.cand, y); break;
+     }
+-    kgs_rescore<<<sk.nblk*KGS_T, 256, 0, stream>>>((const char *) src0->data, rs, nb, x, sk.cand, y);
++    static const bool fast_rescore = !getenv("KG_TSK_FAST") || atoi(getenv("KG_TSK_FAST")) != 0;
++    const int ncand_dft = sk.nblk * KGS_T;
++    if (fast_rescore && nb == 8 && rs % 16 == 0 && (uintptr_t) src0->data % 16 == 0) {
++        const int nblk_r = std::min(3 * sk.nblk, (ncand_dft + 3) / 4);
++        kgs2_rescore_st<4, 3><<<dim3(nblk_r, 1), 128, 0, stream>>>((const char *) src0->data, rs, x, 0, sk.cand, ncand_dft, y, 0);
++    } else {
++        kgs_rescore<<<ncand_dft, 256, 0, stream>>>((const char *) src0->data, rs, nb, x, sk.cand, y);
++    }
+     CUDA_CHECK(cudaGetLastError());
+     ggml_cuda_kepler_sketch_rec rec;
+     rec.y     = dst->data;
+@@ -3893,6 +3912,7 @@ static __global__ void __launch_bounds__(KGS2_NT, 2) kgs2_score_bp(
+         const float * __restrict__ x,
+         const int64_t sx,
+         int * __restrict__ cand,
++        float * __restrict__ cval,
+         float * __restrict__ y,
+         const int64_t sy,
+         const bool il,
+@@ -4064,7 +4084,9 @@ static __global__ void __launch_bounds__(KGS2_NT, 2) kgs2_score_bp(
+             }
+         }
+         if (tid < nt) {
+-            cand[c * (gridDim.x * nt) + blockIdx.x * nt + tid] = ci[tid];
++            const int o = c * (gridDim.x * nt) + blockIdx.x * nt + tid;
++            cand[o] = ci[tid];
++            if (cval) { cval[o] = cs[tid]; }
+         }
+         __syncthreads();
+     }
+@@ -4093,6 +4115,164 @@ static __global__ void __launch_bounds__(256) kgs2_rescore(const char * W, const
+     }
+ }
+ 
++// Vectorized persistent PRMT Q6_K rescore for K=2048 (nb=8, row_stride=1680 B = 105 uint4).
++// Each warp loads x once into registers and walks strided candidate rows with double-buffered uint4 __ldg -> smem
++// and 8-byte smem banks via kg_q6_sdec (4.8-6.1x faster than scalar kgs2_rescore, zero spills).
++template <int NW, int MINB>
++static __global__ void __launch_bounds__(NW*32, MINB) kgs2_rescore_st(
++        const char * __restrict__ W, const int64_t row_stride,
++        const float * __restrict__ x, const int64_t sx,
++        const int * __restrict__ cand, const int ncand_col,
++        float * __restrict__ y, const int64_t sy) {
++    __shared__ uint4 sm_all[NW][105];
++    const int c = blockIdx.y;
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    const int wid = blockIdx.x * NW + warp;
++    const int nwarps = gridDim.x * NW;
++    if (wid >= ncand_col) {
++        return;
++    }
++
++    const float * xc = x + c * sx;
++    const int half16 = lane >> 4, n = (lane >> 3) & 1, l = 4 * (lane & 7);
++    float4 xv[4][4];
++    float  sxv[4][4];
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        const int jb = 2 * half16 + (k & 1) + 4 * (k >> 1);
++        const float4 * xp = (const float4 *) (xc + jb * QK_K + 128 * n + l);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            xv[k][i] = __ldg(xp + 8 * i);
++            sxv[k][i] = -160.f * ((xv[k][i].x + xv[k][i].y) + (xv[k][i].z + xv[k][i].w));
++        }
++    }
++
++    uint4 * sm = sm_all[warp];
++    const char * smc = (const char *) sm;
++    const int * cc = cand + c * ncand_col;
++
++    uint4 pf[4];
++    int cur_r = cc[wid];
++    if (cur_r >= 0) {
++        const uint4 * src = (const uint4 *) (W + (int64_t) cur_r * row_stride);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            if (lane + 32 * i < 105) { pf[i] = __ldg(src + lane + 32 * i); }
++        }
++    }
++
++    for (int idx = wid; idx < ncand_col; idx += nwarps) {
++        const int next_idx = idx + nwarps;
++        const int next_r = next_idx < ncand_col ? cc[next_idx] : -1;
++        if (cur_r >= 0) {
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                if (lane + 32 * i < 105) { sm[lane + 32 * i] = pf[i]; }
++            }
++            __syncwarp();
++            if (next_r >= 0) {
++                const uint4 * src = (const uint4 *) (W + (int64_t) next_r * row_stride);
++#pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    if (lane + 32 * i < 105) { pf[i] = __ldg(src + lane + 32 * i); }
++                }
++            }
++            float t = 0.0f;
++#pragma unroll
++            for (int k = 0; k < 4; ++k) {
++                const int jb = 2 * half16 + (k & 1) + 4 * (k >> 1);
++                t += (k & 1) ? kg_q6_sdec<true >(smc + jb * 210, xv[k], sxv[k], n, l)
++                             : kg_q6_sdec<false>(smc + jb * 210, xv[k], sxv[k], n, l);
++            }
++            const float v = warp_reduce_sum(t);
++            if (lane == 0) {
++                y[c * sy + cur_r] = v;
++            }
++            __syncwarp();
++        } else if (next_r >= 0) {
++            const uint4 * src = (const uint4 *) (W + (int64_t) next_r * row_stride);
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                if (lane + 32 * i < 105) { pf[i] = __ldg(src + lane + 32 * i); }
++            }
++        }
++        cur_r = next_r;
++    }
++}
++
++#define KGS2_GMAX 2048
++
++// Select global top-G rows from n_in <= 2048 per-block sketch candidates (1 block of 512 threads per column)
++static __global__ void __launch_bounds__(512) kgs2_global_topk(
++        const int * __restrict__ cand_in, const float * __restrict__ cval_in, const int n_in,
++        int * __restrict__ cand_out, const int G) {
++    __shared__ int ws[2][16];
++    __shared__ int out_cnt;
++    const int c = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const int * ci = cand_in + c * n_in;
++    const float * cv = cval_in + c * n_in;
++    int * co = cand_out + c * G;
++
++    uint32_t k[4];
++    int      r[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const int i = tid + j * 512;
++        if (i < n_in) {
++            const int row = ci[i];
++            r[j] = row;
++            if (row >= 0) {
++                const uint32_t u = __float_as_uint(cv[i]);
++                k[j] = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
++            } else {
++                k[j] = 0u;
++            }
++        } else {
++            r[j] = -1;
++            k[j] = 0u;
++        }
++    }
++    uint32_t p = 0u;
++#pragma unroll 1
++    for (int bit = 31; bit >= 0; --bit) {
++        const uint32_t cand_p = p | (1u << bit);
++        int q = 0;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) { q += (r[j] >= 0 && k[j] >= cand_p); }
++        for (int o = 16; o > 0; o >>= 1) { q += __shfl_xor_sync(0xffffffffu, q, o); }
++        int * w = ws[bit & 1];
++        if (lane == 0) { w[warp] = q; }
++        __syncthreads();
++        int tot = lane < 16 ? w[lane] : 0;
++        for (int o = 16; o > 0; o >>= 1) { tot += __shfl_xor_sync(0xffffffffu, tot, o); }
++        if (tot >= G) { p = cand_p; }
++    }
++    if (tid == 0) { out_cnt = 0; }
++    __syncthreads();
++    // Strictly greater than threshold p first
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        if (r[j] >= 0 && k[j] > p) {
++            const int pos = atomicAdd(&out_cnt, 1);
++            if (pos < G) { co[pos] = r[j]; }
++        }
++    }
++    __syncthreads();
++    // Fill remaining slots with ties == p
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        if (r[j] >= 0 && k[j] == p) {
++            const int pos = atomicAdd(&out_cnt, 1);
++            if (pos < G) { co[pos] = r[j]; }
++        }
++    }
++    __syncthreads();
++    for (int i = out_cnt + tid; i < G; i += 512) {
++        co[i] = -1;
++    }
++}
++
+ static bool kgs2_wanted(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+     static const bool on = !getenv("KG_TARGET_SKETCH") || atoi(getenv("KG_TARGET_SKETCH")) != 0;
+     if (!on || src0->type != GGML_TYPE_Q6_K || dst->op != GGML_OP_MUL_MAT || src1->type != GGML_TYPE_F32 ||
+@@ -4145,6 +4325,9 @@ static void kgs2_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+             CUDA_CHECK(cudaMalloc(&sk.bits_lo, (size_t) nrows * K / 8));
+             CUDA_CHECK(cudaMalloc(&sk.scale2,  (size_t) nrows * sizeof(float)));
+             CUDA_CHECK(cudaMalloc(&sk.cand2,   (size_t) 3 * sk.nblk2 * KGS2_TMAX * sizeof(int)));
++            CUDA_CHECK(cudaMalloc(&sk.cval2,   (size_t) 3 * sk.nblk2 * KGS2_TMAX * sizeof(float)));
++            CUDA_CHECK(cudaMalloc(&sk.cand2_g, (size_t) 3 * KGS2_GMAX * sizeof(int)));
++            CUDA_CHECK(cudaFuncSetSharedMemConfig(kgs2_rescore_st<4, 3>, cudaSharedMemBankSizeEightByte));
+             kgs2_build_bits_lo<<<(nrows + 7) / 8, 256, 0, st>>>((const char *) src0->data, rs, nrows, nb, sk.mu, sk.bits_lo, sk.scale2,
+                 !getenv("KG_TSK_UB") || atoi(getenv("KG_TSK_UB")) != 0);
+             CUDA_CHECK(cudaGetLastError());
+@@ -4165,13 +4348,29 @@ static void kgs2_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+     static const bool il = !getenv("KG_TSK_IL") || atoi(getenv("KG_TSK_IL")) != 0; // 0: contiguous row ranges per block (A/B)
+     static const int  nt = std::min(KGS2_TMAX, std::max(1, getenv("KG_TSK_T") ? atoi(getenv("KG_TSK_T")) : 64));
+     const int ncand_col = sk.nblk2 * nt;
++    static const bool fast_rescore = !getenv("KG_TSK_FAST") || atoi(getenv("KG_TSK_FAST")) != 0;
++    static const int  glob_k = getenv("KG_TSK_GLOB") ? atoi(getenv("KG_TSK_GLOB")) : 0;
++    const bool use_glob = glob_k > 0 && glob_k < ncand_col && ncand_col <= KGS2_GMAX;
++    float * cval_ptr = use_glob ? sk.cval2 : nullptr;
+     switch (nc) {
+-        case 1: kgs2_score_bp<1, 4, 2><<<sk.nblk2, KGS2_NT, 0, stream>>>((const uint4 *) sk.bits, (const uint4 *) sk.bits_lo, sk.scale2, sk.mu, nrows, x, sx, sk.cand2, y, sy, il, nt); break;
+-        case 2: kgs2_score_bp<2, 4, 1><<<sk.nblk2, KGS2_NT, 0, stream>>>((const uint4 *) sk.bits, (const uint4 *) sk.bits_lo, sk.scale2, sk.mu, nrows, x, sx, sk.cand2, y, sy, il, nt); break;
+-        case 3: kgs2_score_bp<3, 4, 1><<<sk.nblk2, KGS2_NT, 0, stream>>>((const uint4 *) sk.bits, (const uint4 *) sk.bits_lo, sk.scale2, sk.mu, nrows, x, sx, sk.cand2, y, sy, il, nt); break;
++        case 1: kgs2_score_bp<1, 4, 2><<<sk.nblk2, KGS2_NT, 0, stream>>>((const uint4 *) sk.bits, (const uint4 *) sk.bits_lo, sk.scale2, sk.mu, nrows, x, sx, sk.cand2, cval_ptr, y, sy, il, nt); break;
++        case 2: kgs2_score_bp<2, 4, 1><<<sk.nblk2, KGS2_NT, 0, stream>>>((const uint4 *) sk.bits, (const uint4 *) sk.bits_lo, sk.scale2, sk.mu, nrows, x, sx, sk.cand2, cval_ptr, y, sy, il, nt); break;
++        case 3: kgs2_score_bp<3, 4, 1><<<sk.nblk2, KGS2_NT, 0, stream>>>((const uint4 *) sk.bits, (const uint4 *) sk.bits_lo, sk.scale2, sk.mu, nrows, x, sx, sk.cand2, cval_ptr, y, sy, il, nt); break;
+         default: GGML_ABORT("unsupported nc");
+     }
+-    kgs2_rescore<<<dim3(ncand_col, nc), 256, 0, stream>>>((const char *) src0->data, rs, nb, x, sx, sk.cand2, ncand_col, y, sy);
++    const int * res_cand = sk.cand2;
++    int res_n = ncand_col;
++    if (use_glob) {
++        kgs2_global_topk<<<nc, 512, 0, stream>>>(sk.cand2, sk.cval2, ncand_col, sk.cand2_g, glob_k);
++        res_cand = sk.cand2_g;
++        res_n = glob_k;
++    }
++    if (fast_rescore && nb == 8 && rs % 16 == 0 && (uintptr_t) src0->data % 16 == 0) {
++        const int nblk_r = std::min(3 * sk.nblk, (res_n + 3) / 4);
++        kgs2_rescore_st<4, 3><<<dim3(nblk_r, nc), 128, 0, stream>>>((const char *) src0->data, rs, x, sx, res_cand, res_n, y, sy);
++    } else {
++        kgs2_rescore<<<dim3(res_n, nc), 256, 0, stream>>>((const char *) src0->data, rs, nb, x, sx, res_cand, res_n, y, sy);
++    }
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+-- 
+2.34.1
+

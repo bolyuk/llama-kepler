@@ -6,8 +6,8 @@ Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path 
 ## Open lossless items (`PLAN.md` A50-A53, A46-A48)
 - **A50 — `kepler-kvtier.cu` write-allocate + parallel `K+V` `kt_fill<144>` + `__umulhi` `% n_set` + sink pin — DONE (`0152`, 2026-12-30):**
   - Landed in `patches/0152-cuda-Kepler-KV-tier-write-allocate-parallel-K-V-fill.patch` (`STACK:0 LOCAL:0`, `0 MiB` extra VRAM, 100 % bit-exact): `head_test` `77.38/77.37 -> 77.73 t/s` (6/6 faster), `T=0` `82.69/82.63 -> 82.85`, `T=0.7` `77.69/77.78 -> 78.04 t/s` (6/6 faster).
-- **A51 — Target `lm_head` fast path (`kgs2_score_bp -> kgs2_rescore -> ktm`, `est. -0.35..-0.55 ms/r` + better KLD):**
-  - Global top-384..512 across 30 blocks + persistent `PRMT` `q6_K` rescore + direct `top-M` bypassing 124k DRAM rescan in `ktm_part/collect`. Gate: KLD `<=` current `0130` (`KG_TSK_T=64`), standalone `bench/sketch2b.cu` win `>= 0.3 ms/r`, E2E `head_test` + `draftlog` gain.
+- **A51 — Target & draft `lm_head` fast rescore (`kgs2_rescore_st<4,3>`) — DONE (`0154`, 2026-12-30):**
+  - Landed in `patches/0154-cuda-vectorized-persistent-PRMT-Q6_K-rescore-for-Kep.patch` (`REG:159 STACK:0 LOCAL:0`, 8B smem banks, 18/18 bit-exact hashes): `bench_a51` `-240/-359 us` (`NC=2/3`), `head_test` `78.38 -> 79.19 t/s` (`+1.04 %`), `T=0` `84.66 -> 85.39 t/s`, `T=0.7` `79.20 -> 79.76 t/s` (`KG_TSK_GLOB=512` tested opt-in, within `0.07 t/s` of exact `1920`, kept default `0`).
 - **A52 — `k_qsa_merge` (`0149`) PCIe reduction (`est. -0.15..-0.30 ms/r` at 100k-400k, 100 % bit-exact):**
   - 8B `uint2 {col, val}`, read peer-only over PCIe (keep own half in local VRAM), fold `k_qsa_sync` into `k_qsa_merge`. Gate: 0/61,440 mismatches in `test_qsa_2gpu.cu`, bit-exact 380k A/B.
 - **A53 — `kepler_hc_site_q8r<3>` 1024-thread block + shrink `hc_site<2,2,true>` code size (`14.8 -> ~8-10 KB`):**

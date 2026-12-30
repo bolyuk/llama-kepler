@@ -3313,6 +3313,18 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **`K=0` skip before `blk.40`:** break-even `p1 < 31.98 %` (already closed in `ab181 <= +0.15 %`).
 - **Lossless cold-KV compression (`KVTC`/`CacheGen`/`PanoSpec`) & cross-layer QSA indexer inheritance:** Hadamard `q8/q4` KV already near max entropy; 3 intervening GDN layers break cross-layer indexer recall.
 
+### 0154 (A51, 2026-12-30): Vectorized persistent `PRMT` `Q6_K` rescore for target & draft `lm_head` sketches (`kepler-gemv.cu`)
+- Replaced scalar `I2F` `kgs2_rescore` (`5,760` blocks at `NC=3`, re-reading `x` 1,920x/token) and draft `kgs_rescore` (`240` blocks) with persistent warp-per-row `kgs2_rescore_st<4,3>` (`45` blocks x `4` warps, `REG:159 STACK:0 LOCAL:0`, `SHARED:6720`, 8-byte smem banks, reusing exact `kg_q6_sdec` `PRMT` decoder, double-buffered `uint4 __ldg` row prefetch, `KG_TSK_FAST=1` default ON, `0` disables; also adds opt-in `KG_TSK_GLOB` global top-K via `kgs2_global_topk` `REG:25 STACK:0`, default `0` = exact same 1,920 candidates).
+- **Microbench (`bench_a51`, K40m / K40c, exact `ncand=1920`, `diff=2.4-2.8e-4`):**
+  - `NC=1`: `155.5 / 151.0` -> **`35.7 / 35.5 us`** (`-119.8 / -115.5 us`, `4.3x`)
+  - `NC=2`: `303.3 / 294.6` -> **`63.5 / 49.6 us`** (`-239.8 / -245.1 us`, `4.8–5.9x`)
+  - `NC=3`: `451.2 / 438.1` -> **`92.1 / 71.3 us`** (`-359.1 / -366.8 us`, `4.9–6.1x`)
+- **Alternating E2E A/B (`0154` vs `0153`, `11838 MiB` both, 18/18 100 % identical hashes across `head_test`, `T=0`, `T=0.7`):**
+  - `head_test` (6p): `base_a 78.27` / `base_b 78.48` -> **`fast_1920 79.19 t/s`** (`+0.81 t/s` / `+1.04 %`, `25.7 -> 25.4 ms/r`, 6/6 faster); `fast_512 79.26 t/s`.
+  - `T=0` (12p mean): `base_a 84.67` / `base_b 84.64` -> **`fast_1920 85.39 t/s`** (`+0.73 t/s`, 11/12 faster); `fast_512 85.57 t/s` (`+0.91 t/s`, 12/12 faster).
+  - `T=0.7` (6p mean): `base_a 79.42` / `base_b 78.97` -> **`fast_1920 79.76 t/s`** (`+0.56 t/s`, 6/6 faster); `fast_512 79.63 t/s`.
+  - Because `fast_1920` captures ~95 % of `fast_512` with zero candidate change (`Mean PPL 4.2676` on `mix2k.txt` vs `4.2725` in `0130`), `KG_TSK_GLOB=0` stays the lossless default.
+
 ### 0153 (A48, 2026-12-30): Post-draft2 abort-to-T2 gate (`common/speculative.cpp`)
 - Offline simulation (`sim_a48.py`) on `10,756` live `0151` rounds (`6,619` @ `T=0`, `4,137` @ `T=0.7`, `headA1`, `CTV=q4_0`) showed `adapt=0.60/0.50 + evict_p2=0.55` matched online logistic `LogEVICT` within `0.07 %` (`+0.67 %` @ `T=0`, `+0.80 %` @ `T=0.7`).
 - Because the 2nd draft step costs only `~1.7 ms` while a 3-token verify costs `~5.0 ms` more than a 2-token verify, lowering `adapt`/`adapt_down` from `0.70/0.60` to `0.60/0.50` and aborting the 2nd draft BEFORE `common_sampler_accept` & `result.push_back` whenever `p2 < 0.55` (`KG_MTP_EVICT_P2=0.55`, `0` disables) filters low-probability 2nd drafts without polluting sampler state (`server-context.cpp` already trims `ctx_dft` back to `ckpt.pos_max + 1`).
