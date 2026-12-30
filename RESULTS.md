@@ -3313,6 +3313,32 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **`K=0` skip before `blk.40`:** break-even `p1 < 31.98 %` (already closed in `ab181 <= +0.15 %`).
 - **Lossless cold-KV compression (`KVTC`/`CacheGen`/`PanoSpec`) & cross-layer QSA indexer inheritance:** Hadamard `q8/q4` KV already near max entropy; 3 intervening GDN layers break cross-layer indexer recall.
 
+### 0153 (A48, 2026-12-30): Post-draft2 abort-to-T2 gate (`common/speculative.cpp`)
+- Offline simulation (`sim_a48.py`) on `10,756` live `0151` rounds (`6,619` @ `T=0`, `4,137` @ `T=0.7`, `headA1`, `CTV=q4_0`) showed `adapt=0.60/0.50 + evict_p2=0.55` matched online logistic `LogEVICT` within `0.07 %` (`+0.67 %` @ `T=0`, `+0.80 %` @ `T=0.7`).
+- Because the 2nd draft step costs only `~1.7 ms` while a 3-token verify costs `~5.0 ms` more than a 2-token verify, lowering `adapt`/`adapt_down` from `0.70/0.60` to `0.60/0.50` and aborting the 2nd draft BEFORE `common_sampler_accept` & `result.push_back` whenever `p2 < 0.55` (`KG_MTP_EVICT_P2=0.55`, `0` disables) filters low-probability 2nd drafts without polluting sampler state (`server-context.cpp` already trims `ctx_dft` back to `ckpt.pos_max + 1`).
+- **Live A/B (`0152 + 0153` vs `0151`, `11838 MiB` both, 100 % deterministic across 2 runs — 6/6 identical hashes):**
+  - `head_test` (6p): `77.38/77.37` -> **`78.27 / 78.25 t/s`** (`+0.88 t/s` / `+1.14 %`, `acc 74.5 %` vs `72.6 %`, `2.01` vs `1.94 tok/r`)
+  - `T=0` (12p mean): `82.69/82.63` -> **`84.25 t/s`** (`+1.59 t/s` / `+1.92 %`; `json +3.2`, `code-th +3.0`, `math-th +3.3`, `prose-ru +2.6`, `prose-en +2.2`)
+  - `T=0.7` (6p mean): `77.69/77.78` -> **`78.59 t/s`** (`+0.86 t/s` / `+1.10 %`; `prose-ru +1.4`, `prose-en-th +2.5`, `prose-ru-th +1.6`, `code +0.7`)
+
+### 0152 (A50, 2026-12-30): Kepler KV-tier write-allocate, parallel K+V fill, `__umulhi` set mod, sink+freq eviction (`kepler-kvtier.cu`)
+- Four lossless optimizations in `kepler-kvtier.cu` (0 extra VRAM, all 15 kernels `STACK:0 LOCAL:0`):
+  1. **Decode write-allocate (`kt_store_wa`, `n <= 4`, `KG_KT_WA=1`):** writes new K/V directly to both pinned host RAM and the hot VRAM table in one pass (order-independent between K and V), eliminating 10 `kt_void` launches and 20–30 guaranteed PCIe round-trip cache misses per round on newly generated tokens.
+  2. **Parallel K+V warp load (`kt_fill<144>`, `KG_KT_PARV=1`):** splits each 32-lane warp into `0..16` (K, `272 B`) and `17..25` (V `q4_0`, `144 B`) so K and V cross PCIe concurrently (`2x` MLP per miss; regs drop `37 -> 32`).
+  3. **`__umulhi` reciprocal (`kt_mod`):** replaces runtime `% n_set` (~20-instr emulated division, ~61.5k times/round) with Granlund-Montgomery `__umulhi` (verified exact on `[0, 500000]` at init).
+  4. **Attention-sink protection (`c < 64`) + 2-bit saturating frequency (`KG_KT_FREQ=1`):** packed in the top 2 bits of `use[]` (`0 B` extra VRAM).
+- **Alternating A/B** (`base_a / a50_only / base_b`, `-c 409600 -ctk q8_0 -ctv q4_0`, `NMAX=2`, head `A1`, `KG_MTP_SKETCH=1`, `KG_KV_HOST=1 KG_KV_SLOT_MIB=250`, `11838 MiB` per card both):
+  - `head_test` (6p): `base_a 77.38` / `base_b 77.37` -> **`77.73 t/s` (`+0.35 t/s`, 6/6 faster, 100 % identical hashes)**
+  - `T=0` (12p mean): `base_a 82.69` / `base_b 82.63` -> **`82.85 t/s` (`+0.19 t/s`, 10/12 faster, 100 % identical hashes)**
+  - `T=0.7` (6p mean): `base_a 77.69` / `base_b 77.78` -> **`78.04 t/s` (`+0.30 t/s`, 6/6 faster, 100 % identical hashes)**
+
+### Closed by hardware microbench (2026-12-30): A49 `0x4B000000` for `Q4_K`/`Q5_K` MoE experts & 8-byte smem banks (`bench_a49_fast.cu`)
+- Code & SASS audit of `0107` (`kx_glu<1,2,12>`, `kx_down<1,2,4,4>`, `kx_down<2,2,4,6>`) showed all 32 `Q4_K`/`Q5_K` weights already use `KG_NIB2F` (`PRMT` `0.5 + q/256`, 0 `I2F`), leaving only the 4 scales/mins on `I2F` (`I2F=18 / PRMT=140` in `kx_glu`, `I2F=10 / PRMT=70` in `kx_down`).
+- Cold-I-cache + cold-L2 microbench on K40m / K40c (`NT=2` & `NT=3`, 0 spills):
+  - **`Q4_K GLU` (16 layers):** `0x4B000000` scales (0 `I2F`) **slowed K40m by `+4.10 us` (`+6.1 %`, `67.60 -> 71.70 us`) at `NT=2` and `+5.92 us` (`+6.2 %`, `96.06 -> 101.98 us`) at `NT=3`** because `PRMT` is already saturated while `I2F` runs in parallel; hybrid `2x4B+2xI2F` saved only `0.60 / 1.30 us` (`0.010-0.021 ms/r`); 8-byte smem banks neutral (`-0.18 / -0.15 us` K40m, `+0.29 / -0.11 us` K40c).
+  - **`Q4_K down` (32 layers) & `Q5_K down` (8 layers):** `0x4B000000` gave `-0.88 / -0.06 us` (`Q4_K`) and `-0.76 / -1.56 us` (`Q5_K`) on K40m, `+0.17 / +0.44 us` slower on K40c at `NT=2`.
+  - Pure `0x4B000000` is net **slower** on K40m (`+0.03..+0.08 ms/r`); best cherry-picked hybrid saves `<= 0.03-0.05 ms/r` (far below the `0.15 ms/r` gate) -> **CLOSED**.
+
 ### Hardware check: single Tesla K80 (`2x GK210`, `cc 3.7`, 24 GiB) vs 2x Tesla K40 (`0149`, 2026-12-29)
 - Single Tesla K80 (`13 SMX/chip`, `128K regs`, `112 KiB smem`, `0` retired pages, `875 / 2505 MHz`, `ECC OFF` -> `12206 MiB x 2`, `PIX` hardware P2P over PLX PEX8747 `Gen3 x16`: `7.98 GB/s` 64 MB copy, `7.91 us` 8 KB copy).
 - **36-bit Ivy Bridge (64 GiB physical) addressing limit:** K80's two 16 GiB BAR1s behind the PLX bridge require a `48.0 GiB` (`0xc00000000`) aligned bridge window in Linux, leaving `0 B` above `0x400000000` (required `mem=16G` to trim the top `512 MiB` of RAM at `0x400000000..0x41fffffff`). This also makes **`K80 + K40` (`48 + 16 = 64 GiB` + RAM > `64 GiB`) physically unmappable** on 36-bit Xeon E3 v2.

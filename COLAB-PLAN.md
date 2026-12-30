@@ -7,7 +7,7 @@ Keep this separate from the lossless 2x Tesla K40 runtime queue in `PLAN.md`. Ev
 Run all three diagnostics first before committing budget to full training:
 
 1. **C3-Gate: Activation-weighted SVD spectrum of `hc_down` / `hc_up` (40 layers x 2 sites = 80 sites, ~1-2 units)**
-   - **Why:** All 80 `hc_down` (`8192x260`) + `hc_up` (`256x8192`) matrices total only **338M params (0.9 % of the model)**, yet consume **`6.9 ms/round` (~30 % of 2x K40 decode)** because they are mirrored on both GPUs in `q8_0`.
+   - **Why:** All 80 `hc_down` (`8192x260`) + `hc_up` (`256x8192`) matrices total only **338M params (0.9 % of the model)**, yet consume **`~3.6 ms/round`** (within the `6.9 ms/round` total HC site budget) because they are mirrored on both GPUs in `q8_0`. Halving rank `256 -> 128` has a ceiling of **`~-1.8 ms/round` (`+6-8 t/s`)** + `+180 MiB` VRAM/card.
    - **Check:** Collect calibration activations `X` (256-512 sequences of code + JSON + RU + EN), compute activation-weighted SVD (*SVD-LLM* whitening) of each `hc_down`/`hc_up` pair, and log cumulative energy + zero-shot KLD at ranks `r = 224, 192, 160, 128`.
    - **Stop / Go:**
      - **GO to C3** if >= 95 % weighted energy fits in `r <= 160` (or `<= 128`) and zero-shot perplexity stays finite (recoverable by distillation).
@@ -32,7 +32,7 @@ Run all three diagnostics first before committing budget to full training:
 |---|---|---|---|---|
 | **C1 (`B-UD35`)** | **Custom Dynamic v3.5-style `imatrix` + requant BF16 -> `Mix-33G`** | **~5-15 units** (1-2 h A100 or L4) | **0 new kernels, 0 speed/VRAM penalty**; better agentic code/JSON/RU + ~10-20 % shorter redundant thinking | **Zero risk.** Wait for official Unsloth v3.5 imatrix, OR build our own multi-domain calibration corpus (agentic code, JSON, thinking, RU, EN) right away. |
 | **C2** | **Full 40-layer GPTQ + block-wise QAT MoE experts (`PRMT`-native `Q4_0` or learned `sign+3b LUT`)** | **~30-50 units** (3-5 h A100) | **`-0.8..-1.2 ms/round` (`+3-5 t/s`)** across all contexts; optionally **`+260 MiB VRAM/card`** if `Q5_K down` also moves to 4-bit | Requires writing/porting the matched Kepler MoE GEMV kernel (simple `1 PRMT + FMA` loop). Only start if C2-Gate beats `IQ4_XS`. |
-| **C3** | **`hc_down` / `hc_up` rank compression (`256 -> 128` or `160`) via `SVD-LLM` + end-to-end KL distillation** | **~60-120 units** (6-12 h A100 80 GB, 20-50M tokens, only 170M HC params trainable, rest frozen) | **`-2.5..-3.0 ms/round` (`+10-13 t/s`)** + **`+180 MiB VRAM/card`** | **High R&D risk** (residual stream sensitivity on long-context & code). Requires strict full-suite eval (32k/98k QA, code, math, RU, EN) + updating `hc_site` kernel `R=128/160`. Only start if C3-Gate shows compressible spectrum. |
+| **C3** | **`hc_down` / `hc_up` rank compression (`256 -> 128` or `160`) via `SVD-LLM` + end-to-end KL distillation** | **~60-120 units** (6-12 h A100 80 GB, 20-50M tokens, only 170M HC params trainable, rest frozen) | **`-1.4..-1.8 ms/round` (`+5-8 t/s`)** + **`+180 MiB VRAM/card`** | **High R&D risk** (residual stream sensitivity on long-context & code). Requires strict full-suite eval (32k/98k QA, code, math, RU, EN) + updating `hc_site` kernel `R=128/160`. Only start if C3-Gate shows compressible spectrum. |
 
 ## Already Closed on Colab (do not re-run)
 - `R7` (`DFlash2` width 2-3): `p12 = 48.9 %` (< 50 % break-even), Russian `48 %` -> **CLOSED** (2026-12-29).

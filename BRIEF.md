@@ -1,4 +1,4 @@
-# llama-kepler in one page (state 2026-12-29, patches 0001-0147; production runs 0147 with 400k)
+# llama-kepler in one page (state 2026-12-30, patches 0001-0151; production runs 0151 with 400k, `-ctv q4_0`, GPU-streamed `mmproj`)
 
 Compact context for reviewers with a small context window. Full numbers: RESULTS.md, open items: PLAN.md.
 
@@ -16,16 +16,17 @@ Compact context for reviewers with a small context window. Full numbers: RESULTS
   `--spec-type draft-mtp --spec-draft-n-max 1`, `KG_MTP_SKETCH=1 KG_Q8R_EXACT=0`; long context `-c 102400 -ub 1024 --spec-draft-n-ubatch 256`
   with q8_0 K/V for model and draft.
 
-## Numbers
-| t/s | start (2026-12-15) | now |
+## Numbers (0151, 400k, `-ctv q4_0`, head A1, up to 2 drafts, `KG_MMPROJ_TIER=1`)
+| metric | start (2026-12-15) | now (0151) |
 |---|---|---|
-| server, MTP, short context | 28 (without MTP) | 77.3 |
-| server, MTP, code edits and copies (suffix drafts) | - | 106-115 |
-| server, MTP, after a 98k prompt | - | 69-73 |
-| prompts, 4k / a full 98k prompt, `-ub 1024` | 143 (pp512) | 473 / 453 |
-| 15 new tokens in a chat, time to the answer | - | 0.28 s |
-| back to an 86k chat with `--cache-disk` | - | 3 s (184 s without) |
-| context | 32k | 102400 (12094 of 12206 MiB per card) |
+| server, MTP, short context (`head_test` / 10-text mean) | 28 (without MTP) | **77.3–79.5 / 85.8–86.0 t/s** |
+| server, MTP, code edits and copies (suffix drafts) | - | **106–115 t/s** |
+| server, MTP, after 98k / 380k prompt | OOM | **74.5 / 65–69 t/s** |
+| prompts, 4k / 98k / 380k, `-ub 1024` | 143 (pp512) | **470–476 / 453 / 376–381 t/s** |
+| 15 new tokens in a chat, time to the answer | - | **0.29 s** |
+| back to a 380k chat with `--cache-disk` | - | **9 s** (~1000 s without) |
+| images (`mmproj-F16`, lossless GPU-streamed) | 12.2 s / 69.8 s (CPU) | **1.9–2.4 s** (`512×384`) / **6.9–8.0 s** (`1600×1200`) |
+| context | 32k | **409,600** (K/V in pinned RAM `q8_0/q4_0`, `62k` hot VRAM slots/layer, peak `12069 MiB`) |
 
 All at 0136 with the stock head. 0137 adds a second draft for the retrained head A1: code, JSON, maths +4-9 %, prose about the same. A round with one draft takes 22.7 ms (2-token verify + draft, 1.76 tokens on average). On the K40m: hyper-connection sites with the exchange 6.9 ms, experts 5.0,
 dense q8 5.4, delta net 1.9, sparse attention ~1.5, draft head 1.7, lm_head 0.8. Only alternating A/Bs compare.
@@ -54,8 +55,7 @@ dense q8 5.4, delta net 1.9, sparse attention ~1.5, draft head 1.7, lm_head 0.8.
 - Closed in December after 0109: a head trained for the first token (at or below the stock head), suffix tree over earlier answers (+0.1 %), skipping weak attention cells (there are none),
   one list of cells as a union, int8 / BF16 wire for decode, partial results written to host memory by the producer kernels, write-combined memory, `cublasGemmEx` (does not run on Kepler), a cubic instead of the iq4_xs codebook.
 
-## Open (PLAN.md)
-1. Two drafts per round: the third token became cheaper since the retrained heads v3 and A1 were rejected; measure them again (A34).
-2. Context of 256k with K/V in RAM and VRAM as the cache (A15).
-3. Core clock by VBIOS, est. +10-18 %, owner only.
-4. Changes of the quality: 5-bit V cache, cheaper 4-bit codebook for the experts. Owner's word.
+## Open (PLAN.md & COLAB-PLAN.md)
+1. Lossless CUDA/runtime queue (`PLAN.md` A50–A55, A46–A48): `kepler-kvtier.cu` write-allocate + parallel K+V `kt_fill` + `__umulhi` (`A50`), fast target `lm_head` rescore + global top-512 (`A51`), `k_qsa_merge` PCIe reduction (`A52`), `hc_site<3>` 1024-thread occupancy (`A53`), deep-chat short-turn no-`kt_forget` (`A54`), `decode_cache` reuse across requests (`A55`), 400k HISA/Canopy indexer recall gate (`A46`).
+2. Colab offline R&D (`COLAB-PLAN.md`): Phase 0 recon (HC SVD spectrum `C3`, 8-layer GPTQ+QAT `C2`, custom v3.5 imatrix `C1`).
+3. Core clock by VBIOS (`875 -> 1000–1025 MHz`, GDDR5 `3004 MHz`, est. `+8–10 %` decode / `+12–14 %` prefill), owner only, very last.

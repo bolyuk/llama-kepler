@@ -1,0 +1,359 @@
+From 18aa4541f614cd614dc0f93233d636815d81c9b7 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 30 Dec 2026 02:07:06 +0100
+Subject: [PATCH] cuda: Kepler KV-tier write-allocate, parallel K+V fill,
+ umulhi mod, sink+freq eviction
+
+---
+ ggml/src/ggml-cuda/kepler-kvtier.cu | 250 +++++++++++++++++++++++-----
+ 1 file changed, 209 insertions(+), 41 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-kvtier.cu b/ggml/src/ggml-cuda/kepler-kvtier.cu
+index 98b09b6..693de07 100644
+--- a/ggml/src/ggml-cuda/kepler-kvtier.cu
++++ b/ggml/src/ggml-cuda/kepler-kvtier.cu
+@@ -35,6 +35,7 @@ struct kt_dev {
+     const char * host = nullptr;
+     size_t       host_size = 0;
+     int          device = 0, n_layer = 0, n_set = 0; // sets per layer
++    uint32_t     n_set_m = 0, n_set_s = 0;           // __umulhi reciprocal for c % n_set
+     int          row_k = KT_ROW_K, row_v = KT_ROW_K; // 272/272 (q8/q8) or 272/144 (q8/q4)
+     size_t       bytes = 0;                          // of the K and V tables with the stage area
+     char       * tab = nullptr;
+@@ -171,6 +172,29 @@ bool ggml_cuda_kv_tier_alloc(int device, size_t size, void ** ptr) {
+     GGML_ASSERT(d->bytes < (size_t) 4 << 30);
+     d->n_set = (int) ((d->bytes/row_sum - KT_STAGE)/n_layer/KT_WAYS);
+     GGML_ASSERT(d->n_set > 0 && (size_t) (d->rows() + KT_STAGE)*d->row_k <= INT32_MAX);
++    {
++        uint32_t div = (uint32_t) d->n_set;
++        uint32_t sh = 0;
++        while ((1ull << (sh + 1)) <= div) { ++sh; }
++        if ((1ull << sh) == div) {
++            d->n_set_m = 0; // power of two: mask with div - 1
++            d->n_set_s = div - 1;
++        } else {
++            // Exact unsigned division by div for all c < 2^31: q = __umulhi(c, m) >> sh (Granlund-Montgomery)
++            uint64_t m = ((1ull << (32 + sh)) + div - 1) / div;
++            while (m >= (1ull << 32)) { --sh; m = ((1ull << (32 + sh)) + div - 1) / div; }
++            // Verify exactness on [0, max(500000, n_cell)]
++            d->n_set_m = (uint32_t) m;
++            d->n_set_s = sh;
++            const uint32_t check_n = std::max<uint32_t>(500000u, (uint32_t) d->n_cell);
++            for (uint32_t c = 0; c < check_n; ++c) {
++                uint32_t q = (uint32_t) (((uint64_t) c * d->n_set_m) >> (32 + d->n_set_s));
++                int r = (int) (c - q * div);
++                if (r >= (int) div) { r -= (int) div; }
++                GGML_ASSERT(r == (int) (c % div));
++            }
++        }
++    }
+     void * p[9];
+     const size_t s[9] = { d->bytes, (size_t) d->rows()*4, (size_t) d->rows()*4, d->n_cell*8, KT_STAGE*4, (KT_STAGE + 64)*4, sizeof(kt_state), KT_PUT*8, (size_t) KT_PUT*row_k };
+     for (int i = 0; i < 9; ++i) {
+@@ -245,33 +269,87 @@ void ggml_cuda_kv_tier_written(const void * ptr) {
+     }
+ }
+ 
++static __device__ __forceinline__ int kt_mod(int c, int n_set, uint32_t m, uint32_t sh) {
++    if (m == 0u) { return c & (int) sh; } // power of two
++    uint32_t q = __umulhi((uint32_t) c, m) >> sh;
++    int r = c - (int) (q * (uint32_t) n_set);
++    return r >= n_set ? r - n_set : r;
++}
++
++static constexpr uint32_t KT_TS_MASK = 0x3FFFFFFFu; // lower 30 bits = timestamp, top 2 bits = freq (0..3)
++static constexpr int      KT_SINK_N  = 64;          // protect attention sink cells 0..63
++
++// Pick best victim way in a 4-way set, respecting active round (now), attention sinks, and 2-bit freq.
++static __device__ __forceinline__ int kt_pick_victim(
++        const int * __restrict__ tag, const uint32_t * __restrict__ use,
++        int s, uint32_t now, bool use_freq, uint32_t & out_bu) {
++    int b = -1;
++    uint32_t bu = 0;
++    uint64_t best_sc = 0;
++    for (int w = 0; w < KT_WAYS; ++w) {
++        const int tc = ((const volatile int *) tag)[s + w];
++        const uint32_t u = ((const volatile uint32_t *) use)[s + w];
++        if (tc < 0) {
++            out_bu = u;
++            return s + w;
++        }
++        const uint32_t ts = u & KT_TS_MASK;
++        if (ts == now) { continue; }
++        const uint32_t age = (now - ts) & KT_TS_MASK;
++        uint64_t sc;
++        if (use_freq) {
++            if (tc < KT_SINK_N) {
++                sc = 1ull; // evict attention sinks only if all other ways are active in this round
++            } else {
++                const uint32_t freq = u >> 30;
++                sc = (uint64_t) (age >> freq) + 2ull;
++            }
++        } else {
++            sc = (uint64_t) age + 1ull;
++        }
++        if (b < 0 || sc > best_sc) { best_sc = sc; bu = u; b = s + w; }
++    }
++    out_bu = bu;
++    return b;
++}
++
+ // new contents of cells: their old copies in the table are void
+ template <typename idx_t>
+-static __global__ void kt_void(const idx_t * __restrict__ idxs, int n, int * tag, uint32_t * use, int n_set) {
++static __global__ void kt_void(const idx_t * __restrict__ idxs, int n, int * tag, uint32_t * use, int n_set, uint32_t m, uint32_t sh) {
+     const int i = blockIdx.x*blockDim.x + threadIdx.x;
+     if (i >= n) { return; }
+     const int c = (int) idxs[i];
+-    int * t = tag + (c % n_set)*KT_WAYS;
++    const int s = kt_mod(c, n_set, m, sh) * KT_WAYS;
++    int * t = tag + s;
+     for (int w = 0; w < KT_WAYS; ++w) {
+-        if (t[w] == c) { t[w] = -1; use[t + w - tag] = 0; }
++        if (t[w] == c) { t[w] = -1; use[s + w] = 0; }
+     }
+ }
+ 
+ // in: per query stride ints, the cells and in the last one their number. hits become rows of the table, misses go to the list
++template <bool USE_FREQ>
+ static __global__ void kt_lookup(const int * __restrict__ in, int * __restrict__ out, const int * __restrict__ tag, uint32_t * use, unsigned long long * claim,
+-        int * miss, kt_state * st, int stride, int n, int base, int n_set) {
+-    const uint32_t now = st->fl_now + 1, start = st->miss_next;
++        int * miss, kt_state * st, int stride, int n, int base, int n_set, uint32_t m_inv, uint32_t sh) {
++    const uint32_t now = (st->fl_now + 1u) & KT_TS_MASK, start = st->miss_next;
+     if (blockIdx.x == 0 && threadIdx.x == 0) { st->lk_now = now; st->miss_cur = start; }
+     const int i = blockIdx.x*blockDim.x + threadIdx.x;
+     if (i >= n) { return; }
+     const int col = i % stride, num = in[i - col + stride - 1];
+     if (col == stride - 1) { out[i] = num; return; }
+     if (col >= num) { out[i] = 0; return; }
+-    const int  c = in[i], s = (c % n_set)*KT_WAYS;
++    const int  c = in[i], s = kt_mod(c, n_set, m_inv, sh)*KT_WAYS;
+     const int4 t = *(const int4 *) (tag + s);
+     const int  w = t.x == c ? 0 : t.y == c ? 1 : t.z == c ? 2 : t.w == c ? 3 : -1;
+     if (w >= 0) {
+-        use[s + w] = now;
++        if (USE_FREQ) {
++            const uint32_t prev = use[s + w];
++            const uint32_t pts  = prev & KT_TS_MASK;
++            uint32_t freq = prev >> 30;
++            if (pts != now && freq < 3u) { ++freq; }
++            use[s + w] = (freq << 30) | now;
++        } else {
++            use[s + w] = now;
++        }
+         out[i] = base + s + w;
+         return;
+     }
+@@ -280,9 +358,10 @@ static __global__ void kt_lookup(const int * __restrict__ in, int * __restrict__
+     atomicMax(&claim[c], ((unsigned long long) now << 32) | m); // two queries miss the same cell: the higher entry reads it
+ }
+ 
+-template <int ROW_V>
++template <int ROW_V, bool USE_FREQ, bool PAR_KV>
+ static __global__ void kt_fill(const int * __restrict__ in, int * __restrict__ out, int * tag, uint32_t * use, const unsigned long long * __restrict__ claim,
+-        const int * __restrict__ miss, kt_state * st, int base, int n_set, const char * hk, const char * hv, char * tk, char * tv, int stage) {
++        const int * __restrict__ miss, kt_state * st, int base, int n_set, uint32_t m_inv, uint32_t sh,
++        const char * hk, const char * hv, char * tk, char * tv, int stage) {
+     const uint32_t now = st->lk_now, n = st->miss_tot - st->miss_cur;
+     const int lane = threadIdx.x & 31;
+     if (blockIdx.x == 0 && threadIdx.x == 0) { st->fl_now = now; st->miss_next = st->miss_tot; }
+@@ -291,37 +370,58 @@ static __global__ void kt_fill(const int * __restrict__ in, int * __restrict__ o
+         const uint32_t own = (uint32_t) claim[c];
+         if (lane == 0) { out[i] = stage + own; }
+         if (own != m) { continue; }
+-        uint4 k, v;
+-        if (lane < KT_ROW_K/16) { k = ((const uint4 *) (hk + (size_t) c*KT_ROW_K))[lane]; }
+-        if (lane < ROW_V/16)    { v = ((const uint4 *) (hv + (size_t) c*ROW_V))[lane]; }
++
++        uint4 kv_reg;
++        uint4 k_seq, v_seq;
++        if (PAR_KV && ROW_V == KT_ROW_VQ4) {
++            // 17 + 9 = 26 <= 32 lanes: load K (lanes 0..16) and V (lanes 17..25) simultaneously over PCIe!
++            if (lane < KT_ROW_K/16) {
++                kv_reg = ((const uint4 *) (hk + (size_t) c*KT_ROW_K))[lane];
++            } else if (lane < KT_ROW_K/16 + KT_ROW_VQ4/16) {
++                kv_reg = ((const uint4 *) (hv + (size_t) c*KT_ROW_VQ4))[lane - KT_ROW_K/16];
++            }
++        } else {
++            if (lane < KT_ROW_K/16) { k_seq = ((const uint4 *) (hk + (size_t) c*KT_ROW_K))[lane]; }
++            if (lane < ROW_V/16)    { v_seq = ((const uint4 *) (hv + (size_t) c*ROW_V))[lane]; }
++        }
++
+         int slot = -1;
+         if (lane == 0) {
+-            const int s = (c % n_set)*KT_WAYS;
++            const int s = kt_mod(c, n_set, m_inv, sh)*KT_WAYS;
+             for (int tries = 0; tries < KT_WAYS && slot < 0; ++tries) {
+-                int b = -1; uint32_t bu = 0, age = 0;
+-                for (int w = 0; w < KT_WAYS; ++w) {
+-                    const uint32_t u = ((volatile uint32_t *) use)[s + w];
+-                    if (u != now && now - u > age) { age = now - u; bu = u; b = s + w; }
+-                }
+-                if (b < 0) { break; }                                  // all four are in use in this round: only the stage area
++                uint32_t bu = 0;
++                const int b = kt_pick_victim(tag, use, s, now, USE_FREQ, bu);
++                if (b < 0) { break; }
+                 if (atomicCAS(&use[b], bu, now) == bu) { slot = b; tag[b] = c; }
+             }
+         }
+         slot = __shfl_sync(0xffffffffu, slot, 0);
+-        if (lane < KT_ROW_K/16) {
+-            const size_t rk = (size_t) (stage + m)*KT_ROW_K;
+-            ((uint4 *) (tk + rk))[lane] = k;
+-            if (slot >= 0) {
+-                const size_t qk = (size_t) (base + slot)*KT_ROW_K;
+-                ((uint4 *) (tk + qk))[lane] = k;
++
++        if (PAR_KV && ROW_V == KT_ROW_VQ4) {
++            if (lane < KT_ROW_K/16) {
++                ((uint4 *) (tk + (size_t) (stage + m)*KT_ROW_K))[lane] = kv_reg;
++                if (slot >= 0) {
++                    ((uint4 *) (tk + (size_t) (base + slot)*KT_ROW_K))[lane] = kv_reg;
++                }
++            } else if (lane < KT_ROW_K/16 + KT_ROW_VQ4/16) {
++                const int vl = lane - KT_ROW_K/16;
++                ((uint4 *) (tv + (size_t) (stage + m)*KT_ROW_VQ4))[vl] = kv_reg;
++                if (slot >= 0) {
++                    ((uint4 *) (tv + (size_t) (base + slot)*KT_ROW_VQ4))[vl] = kv_reg;
++                }
+             }
+-        }
+-        if (lane < ROW_V/16) {
+-            const size_t rv = (size_t) (stage + m)*ROW_V;
+-            ((uint4 *) (tv + rv))[lane] = v;
+-            if (slot >= 0) {
+-                const size_t qv = (size_t) (base + slot)*ROW_V;
+-                ((uint4 *) (tv + qv))[lane] = v;
++        } else {
++            if (lane < KT_ROW_K/16) {
++                ((uint4 *) (tk + (size_t) (stage + m)*KT_ROW_K))[lane] = k_seq;
++                if (slot >= 0) {
++                    ((uint4 *) (tk + (size_t) (base + slot)*KT_ROW_K))[lane] = k_seq;
++                }
++            }
++            if (lane < ROW_V/16) {
++                ((uint4 *) (tv + (size_t) (stage + m)*ROW_V))[lane] = v_seq;
++                if (slot >= 0) {
++                    ((uint4 *) (tv + (size_t) (base + slot)*ROW_V))[lane] = v_seq;
++                }
+             }
+         }
+     }
+@@ -348,6 +448,54 @@ static __global__ void kt_store(const char * __restrict__ src, char * dst, const
+     }
+ }
+ 
++// Decode write-allocate (n <= 4): writes new K/V row to BOTH pinned host RAM AND hot VRAM table in 1 launch!
++// Order-independent between K and V: first writer allocates/reuses the tag slot; second writer finds tag==c.
++// Uses st->fl_now (NOT fl_now+1) so the upcoming kt_lookup (now=fl_now+1) sees a hit and promotes freq/ts.
++template <typename idx_t, int ROW_BYTES, bool USE_FREQ>
++static __global__ void kt_store_wa(
++        const char * __restrict__ src, char * host_dst, char * tab_dst,
++        const idx_t * __restrict__ idxs, int n,
++        int * tag, uint32_t * use, const kt_state * st,
++        int base, int n_set, uint32_t m_inv, uint32_t sh) {
++    const int lane = threadIdx.x & 31;
++    const int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
++    if (r >= n) { return; }
++    const int c = (int) idxs[r];
++    uint4 val;
++    if (lane < ROW_BYTES/16) {
++        val = ((const uint4 *) (src + (size_t) r * ROW_BYTES))[lane];
++        ((uint4 *) (host_dst + (size_t) c * ROW_BYTES))[lane] = val;
++    }
++    int slot = -1;
++    if (lane == 0) {
++        const int s = kt_mod(c, n_set, m_inv, sh) * KT_WAYS;
++        // 1. Check if cell c already has a slot (either peer K/V just allocated it, or rollback overwrite)
++        for (int w = 0; w < KT_WAYS; ++w) {
++            if (((const volatile int *) tag)[s + w] == c) { slot = s + w; break; }
++        }
++        if (slot < 0) {
++            const uint32_t now = st->fl_now & KT_TS_MASK;
++            // Use sentinel ts = (now + 1) only during CAS? No: n <= 4 consecutive cells never share a set,
++            // and we want kt_lookup (now = fl_now + 1) to hit it. Set ts = now (distinct from fl_now+1).
++            for (int tries = 0; tries < KT_WAYS && slot < 0; ++tries) {
++                uint32_t bu = 0;
++                const int b = kt_pick_victim(tag, use, s, (now + 1u) & KT_TS_MASK, USE_FREQ, bu);
++                if (b < 0) { break; }
++                // Claim with (0 << 30) | now (freshly written, freq=0)
++                const uint32_t new_u = now ? now : 1u;
++                if (atomicCAS(&use[b], bu, new_u) == bu) {
++                    tag[b] = c;
++                    slot = b;
++                }
++            }
++        }
++    }
++    slot = __shfl_sync(0xffffffffu, slot, 0);
++    if (slot >= 0 && lane < ROW_BYTES/16) {
++        ((uint4 *) (tab_dst + (size_t) (base + slot) * ROW_BYTES))[lane] = val;
++    }
++}
++
+ template <typename idx_t>
+ static void kt_set_rows(ggml_backend_cuda_context & ctx, kt_dev * d, ggml_tensor * dst, int n) {
+     const ggml_tensor * idxs = dst->src[1];
+@@ -357,15 +505,27 @@ static void kt_set_rows(ggml_backend_cuda_context & ctx, kt_dev * d, ggml_tensor
+     const int row_bytes = is_k ? d->row_k : d->row_v;
+     GGML_ASSERT(dst->nb[1] == (size_t) row_bytes &&
+         (is_k ? dst->type == GGML_TYPE_Q8_0 : (d->row_v == KT_ROW_VQ4 ? dst->type == GGML_TYPE_Q4_0 : dst->type == GGML_TYPE_Q8_0)));
+-    if (is_k) { // K and V of a cell share their place in the table
+-        const int off = il*d->n_set*KT_WAYS;
+-        kt_void<idx_t><<<(n + 255)/256, std::min(n, 256), 0, ctx.stream()>>>(ix, n, d->tag + off, d->use + off, d->n_set);
++    static const bool kt_wa   = !getenv("KG_KT_WA")   || atoi(getenv("KG_KT_WA"))   != 0;
++    static const bool kt_freq = !getenv("KG_KT_FREQ") || atoi(getenv("KG_KT_FREQ")) != 0;
++    const int off = il*d->n_set*KT_WAYS;
++    const bool do_wa = kt_wa && n <= KT_QUERIES;
++    if (is_k && !do_wa) { // prefill / non-WA: void old copies in the table
++        kt_void<idx_t><<<(n + 255)/256, std::min(n, 256), 0, ctx.stream()>>>(ix, n, d->tag + off, d->use + off, d->n_set, d->n_set_m, d->n_set_s);
+     }
+     ggml_tensor i2 = *idxs, d2 = *dst;
+     i2.type = GGML_TYPE_I64; i2.data = d->iota; i2.nb[0] = 8; i2.nb[1] = i2.nb[2] = i2.nb[3] = (size_t) n*8;
+     d2.src[1] = &i2; d2.data = d->put;
+     ggml_cuda_op_set_rows(ctx, &d2);
+-    if (row_bytes == KT_ROW_VQ4) {
++    if (do_wa) {
++        char * tab_dst = is_k ? d->tk() : d->tv();
++        if (row_bytes == KT_ROW_VQ4) {
++            if (kt_freq) kt_store_wa<idx_t, KT_ROW_VQ4, true ><<<1, n*32, 0, ctx.stream()>>>(d->put, (char *) dst->data, tab_dst, ix, n, d->tag + off, d->use + off, d->st, off, d->n_set, d->n_set_m, d->n_set_s);
++            else         kt_store_wa<idx_t, KT_ROW_VQ4, false><<<1, n*32, 0, ctx.stream()>>>(d->put, (char *) dst->data, tab_dst, ix, n, d->tag + off, d->use + off, d->st, off, d->n_set, d->n_set_m, d->n_set_s);
++        } else {
++            if (kt_freq) kt_store_wa<idx_t, KT_ROW_K, true ><<<1, n*32, 0, ctx.stream()>>>(d->put, (char *) dst->data, tab_dst, ix, n, d->tag + off, d->use + off, d->st, off, d->n_set, d->n_set_m, d->n_set_s);
++            else         kt_store_wa<idx_t, KT_ROW_K, false><<<1, n*32, 0, ctx.stream()>>>(d->put, (char *) dst->data, tab_dst, ix, n, d->tag + off, d->use + off, d->st, off, d->n_set, d->n_set_m, d->n_set_s);
++        }
++    } else if (row_bytes == KT_ROW_VQ4) {
+         kt_store<idx_t, KT_ROW_VQ4><<<std::min((n + 7)/8, 30), 256, 0, ctx.stream()>>>(d->put, (char *) dst->data, ix, n);
+     } else {
+         kt_store<idx_t, KT_ROW_K><<<std::min((n + 7)/8, 30), 256, 0, ctx.stream()>>>(d->put, (char *) dst->data, ix, n);
+@@ -401,13 +561,21 @@ bool ggml_cuda_kv_tier_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+         K->nb[1] == (size_t) d->row_k && V->nb[1] == (size_t) d->row_v &&
+         ggml_nelements(rows) <= KT_STAGE && ggml_is_contiguous(rows) && ggml_cuda_kepler_qsa_dec_supported(dst, cc)) {
+         const int stride = (int) rows->ne[0], n = (int) ggml_nelements(rows), base = il*d->n_set*KT_WAYS;
+-        kt_lookup<<<(n + 255)/256, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, stride, n, base, d->n_set);
++        static const bool kt_freq = !getenv("KG_KT_FREQ") || atoi(getenv("KG_KT_FREQ")) != 0;
++        static const bool kt_parv = !getenv("KG_KT_PARV") || atoi(getenv("KG_KT_PARV")) != 0;
++        if (kt_freq) kt_lookup<true ><<<(n + 255)/256, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, stride, n, base, d->n_set, d->n_set_m, d->n_set_s);
++        else         kt_lookup<false><<<(n + 255)/256, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, stride, n, base, d->n_set, d->n_set_m, d->n_set_s);
+         if (d->row_v == KT_ROW_VQ4) {
+-            kt_fill<KT_ROW_VQ4><<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set,
+-                (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++            if (kt_freq) {
++                if (kt_parv) kt_fill<KT_ROW_VQ4, true,  true ><<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++                else         kt_fill<KT_ROW_VQ4, true,  false><<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++            } else {
++                if (kt_parv) kt_fill<KT_ROW_VQ4, false, true ><<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++                else         kt_fill<KT_ROW_VQ4, false, false><<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++            }
+         } else {
+-            kt_fill<KT_ROW_K><<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set,
+-                (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++            if (kt_freq) kt_fill<KT_ROW_K, true,  false><<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++            else         kt_fill<KT_ROW_K, false, false><<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
+         }
+         CUDA_CHECK(cudaGetLastError());
+         r2 = *rows; r2.data = d->out; d2.src[5] = &r2;
+-- 
+2.34.1
+

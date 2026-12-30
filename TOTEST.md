@@ -3,17 +3,29 @@
 How to check each open idea. The order of work is in PLAN.md; a confirmed item moves there or to DONE.md, numbers go to RESULTS.md. Checked and closed claims: `research/closed-claims.md`; 2026-12-29 audit breakdown: `research/2026-12-29-audit-notes.md`; post-0151 research & Colab A100 MTP pilot: `research/2026-12-29-post-0151-research.md`.
 Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path sits behind an env switch.
 
-## Open lossless items (from post-0151 research, `PLAN.md` A46-A49)
-- **A46 — HISA 2-level F16 QSA indexer (`arXiv:2603.28458`, `est. -1.20..-1.80 ms/r` on 380k-400k, `+3-5 t/s`):**
+## Open lossless items (`PLAN.md` A50-A53, A46-A48)
+- **A50 — `kepler-kvtier.cu` write-allocate + parallel `K+V` `kt_fill<144>` + `__umulhi` `% n_set` + sink pin — DONE (`0152`, 2026-12-30):**
+  - Landed in `patches/0152-cuda-Kepler-KV-tier-write-allocate-parallel-K-V-fill.patch` (`STACK:0 LOCAL:0`, `0 MiB` extra VRAM, 100 % bit-exact): `head_test` `77.38/77.37 -> 77.73 t/s` (6/6 faster), `T=0` `82.69/82.63 -> 82.85`, `T=0.7` `77.69/77.78 -> 78.04 t/s` (6/6 faster).
+- **A51 — Target `lm_head` fast path (`kgs2_score_bp -> kgs2_rescore -> ktm`, `est. -0.35..-0.55 ms/r` + better KLD):**
+  - Global top-384..512 across 30 blocks + persistent `PRMT` `q6_K` rescore + direct `top-M` bypassing 124k DRAM rescan in `ktm_part/collect`. Gate: KLD `<=` current `0130` (`KG_TSK_T=64`), standalone `bench/sketch2b.cu` win `>= 0.3 ms/r`, E2E `head_test` + `draftlog` gain.
+- **A52 — `k_qsa_merge` (`0149`) PCIe reduction (`est. -0.15..-0.30 ms/r` at 100k-400k, 100 % bit-exact):**
+  - 8B `uint2 {col, val}`, read peer-only over PCIe (keep own half in local VRAM), fold `k_qsa_sync` into `k_qsa_merge`. Gate: 0/61,440 mismatches in `test_qsa_2gpu.cu`, bit-exact 380k A/B.
+- **A53 — `kepler_hc_site_q8r<3>` 1024-thread block + shrink `hc_site<2,2,true>` code size (`14.8 -> ~8-10 KB`):**
+  - First gate: cold-I-cache microbench (`sitephase` / `cold.cuh`) on K40m & K40c, 0 spills, bit-exact.
+- **A54 — Deep-chat short turns (`n = 5..80` tokens) without `kt_forget` / full-layer PCIe copy (`est. -0.5..-0.7 s`/turn at 380k):**
+  - First gate: time a 15-token user turn + first 64 decode tokens at 100k and 380k (`turnfix.py` style). Then process `n = 5..64` in chunks of `4` through `kt_lookup`/`kt_fill` (no `kt_forget`, hot table stays warm!). Gate: bit-exact text, clear latency win on 15-64 tok turns at 100k & 380k.
+- **A55 — Keep `decode_cache` across requests (`0067` workaround, `est. -0.1 s`/request):**
+  - First gate: build new graph alongside cached graph instead of clearing `decode_cache`, diff tensors/nodes/metadata to pinpoint what `can_reuse` missed in `0067`. Never remove the clear without fixing the root cause.
+- **A46 — HISA 2-level F16 QSA indexer (`arXiv:2603.28458`, `est. -0.4..-0.8 ms/r` post-0149 on 380k-400k):**
   - First gate (offline/rig dump): measure top-512 recall of `B=16` super-pools (`+16.4 MiB`, top-512 super-pools -> F16 fine scan over `8192` pools) on real 380k QSA keys. Require `>= 99.5 %` recall (or exact Canopy `[min, max]` bound `+32.8 MiB`, `arXiv:2612.21620`). Plan B if recall < 99.5 %: 2-bit LSH `popc` + F16 rescore (`Twindex`, `arXiv:2611.25078`, `est. -0.90..-1.40 ms/r`).
   - Kernel gate: `bench_qsa_idx.cu` at 380k `T=2/3`, `STACK:0 LOCAL:0`, `>= 1.0 ms` saved across 10 layers; then 380k multi-needle + `fulltest.sh`.
 - **A47 — 2-bit Frequency-Protected 4-way eviction + ECHO intra-layer UVA prefetch (`est. -0.50..-1.10 ms/r` on 380k-400k):**
   - First gate: instrument `kepler-kvtier.cu` at 380k (`longtest.py`) to log cold-miss rate and how often attention sinks (`0..63`) get evicted. Stop if cold misses account for `< 0.4 ms/r`.
   - Implementation: 2-bit freq/second-chance metadata in existing host/tag slots (`0 B` VRAM, pin sinks `0..63`), plus async intra-layer UVA prefetch (`ECHO`, OSDI 2026) overlapping `kt_fill` with `kepler_qsa_dec`. Gate: bit-exact output, `>= 0.4 ms/r` saved at 380k.
-- **A48 — Two-stage `EVICT` + online logistic `K in {1, 2}` gate (`est. -0.25..-0.50 ms/r`, `+1-2 %` on RU prose & `temp=0.7`):**
-  - First gate: replay logged `draftlog` / `head_test2` traces (`T=0` & `T=0.6-0.7`) in `bench/draftsim.py` using `logit(q_max,2)` from the 480 sketch candidates to decide `post-draft2 abort-to-T2` when `p_hat_1 * p_hat_2 <= 0.20 * (1 + p_hat_1)`. Stop if simulated E2E gain `< +0.8 %` across 10 categories (or regresses code).
-- **A49 — `0x4B000000` (`PRMT+FADD`) for 16 `Q4_K`/`Q5_K` MoE expert layers + 8-byte smem banks on `T=3` (`est. -0.15..-0.35 ms/r`, bit-exact):**
-  - First gate: standalone `bench/moeprod.cu` + `cold.cuh` (cold I-cache, K40m & K40c, `0` spills, bit-exact `max_diff <= 1e-6`). Stop if cold-I-cache gain across the 16 layers is `< 0.15 ms/r`.
+- **A48 — Post-draft2 abort-to-T2 gate — DONE (`0153`, 2026-12-30):**
+  - Landed in `patches/0153-speculative-post-draft2-abort-to-T2-gate-KG_MTP_EVIC.patch` (`KG_MTP_EVICT_P2=0.55`, `adapt=0.60/0.50`, pre-accept check, 6/6 deterministic): `head_test` `77.38 -> 78.26 t/s`, `T=0` 12p `82.66 -> 84.25 t/s` (`+1.92 %`), `T=0.7` 6p `77.73 -> 78.59 t/s` (`+1.10 %`).
+- **A49 — `0x4B000000` (`PRMT+FADD`) for `Q4_K`/`Q5_K` MoE expert layers + 8-byte smem banks — CLOSED (2026-12-30):**
+  - Cold-I-cache microbench (`bench_a49_fast.cu`, K40m & K40c, `NT=2/3`, 0 spills): all 32 `Q4_K`/`Q5_K` weights already use `KG_NIB2F` (`PRMT`); moving the 4 `I2F` scales to `0x4B000000` slowed K40m `Q4_K GLU` by `+6.1/+6.2 %` (`+4.10/+5.92 us`); best hybrid saves `<= 0.03-0.05 ms/r` (< `0.15 ms` gate); 8B smem banks neutral. Closed.
 
 ## GPU-streamed `mmproj` reusing `kepler-kvtier` VRAM table (A45, lossless — **done, 0151**)
 - Landed & deployed as `patches/0151-cuda-mtmd-GPU-streamed-mmproj-weights-in-pinned-RAM-.patch` (`KG_MMPROJ_TIER=1`, `KG_KV_SLOT_MIB=250`): `512x384` `12.2 -> 1.9-2.4 s` (`5-6x`), `1600x1200` `69.8 -> 6.9-8.0 s` (`9-10x`), `BIG=2 NMAX=2 CTV=q4_0 SLOT_MIB=250 MMTIER=1 fulltest.sh` **17/17 PASS** (`31m46s`, `12069 MiB`, `76 C`).
