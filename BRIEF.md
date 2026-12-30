@@ -56,6 +56,6 @@ dense q8 5.4, delta net 1.9, sparse attention ~1.5, draft head 1.7, lm_head 0.8.
   one list of cells as a union, int8 / BF16 wire for decode, partial results written to host memory by the producer kernels, write-combined memory, `cublasGemmEx` (does not run on Kepler), a cubic instead of the iq4_xs codebook.
 
 ## Open (PLAN.md & COLAB-PLAN.md)
-1. Lossless CUDA queue (`PLAN.md` A53): `hc_site<3>` 1024-thread occupancy + shrink `hc_site<2,2,true>` under 8 KiB I-cache (`A50`, `A51`, `A52`, `A54`, `A55`, `A48` landed & deployed in `0152`–`0158`; `A46`, `A47`, `A49` closed by hardware data).
-2. Colab offline R&D (`COLAB-PLAN.md`): Phase 0 recon (`C3` HC SVD rank 160 passed 0.005 KLD gate -> needs QAT/KD; `C4` activation sparsity closed; `C2` GPTQ+QAT & `C1` multi-domain imatrix in progress).
+1. **Top priority (`C2`, `COLAB-PLAN.md`):** Nightly Colab L4 (`2026-12-30`) proved **pure GPTQ `FWHT-256 + Q4_0 b64`** on `gate/up` layers 16-23 **strictly beats `IQ4_XS` in quality** (`dNLL -6.2 ± 2.7` free routing) at **`0 B` extra VRAM** (`4.25 bpw`) with `1 PRMT/wt` & `0 I2F` on Kepler. **Next:** cold-I-cache K40 microbench `bench_q40b64.cu` (`>= 0.5 ms/r` gate, est. `+2-3.5 t/s` decode + `+4-7 %` prefill) -> if GO, full 24-layer Colab GPTQ (~3 h L4) + K40 kernels. (`C2-down` `Q5_K` closed; `C4` sparsity closed; `C1` custom `imatrix` done/ties; `C3` HC `r=160/128` parked pending full PyTorch KL.)
+2. Lossless CUDA queue (`PLAN.md` A53): `hc_site<3>` 1024-thread occupancy + shrink `hc_site<2,2,true>` under 8 KiB I-cache (run on same rig boot as `C2-K40`).
 3. Core clock by VBIOS (`875 -> 1000–1025 MHz`, GDDR5 `3004 MHz`, est. `+8–10 %` decode / `+12–14 %` prefill), owner only, very last.
