@@ -3313,6 +3313,39 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **`K=0` skip before `blk.40`:** break-even `p1 < 31.98 %` (already closed in `ab181 <= +0.15 %`).
 - **Lossless cold-KV compression (`KVTC`/`CacheGen`/`PanoSpec`) & cross-layer QSA indexer inheritance:** Hadamard `q8/q4` KV already near max entropy; 3 intervening GDN layers break cross-layer indexer recall.
 
+### C2-K40 speed gate: `Q4_0 b64` for the 24 IQ4_XS gate/up layers - GO without FWHT, no gain on prompts (2026-12-30)
+- **Microbenchmark** (`bench/bench_q40b64.cu`, `bench/bench_c2grid.cu`; cold caches, 8 experts, checked against a CPU sum, error ~1e-6 except the LUT kernel, see below), us per launch, K40m / K40c:
+
+| kernel | 2 tokens | 3 tokens |
+|---|---|---|
+| IQ4_XS, production `kx_glu<0,1,12>`, 64 blocks | 78.8 / 75.0 | 110.4 / 105.6 |
+| IQ4_XS, 2 rows, 32 blocks | 76.5 / 73.9 | 103.7 / 99.4 |
+| **`Q4_0 b64`, no FWHT**, 32 blocks | **58.1 / 57.5** | **79.9 / 77.2** |
+| `Q4_0 b64`, `k_fwht` as its own launch before it, 32 blocks | 63.4 / 63.5 | 85.4 / 83.3 |
+| `Q4_0 b64`, FWHT inside the GLU, 64 blocks | 72.4 / 67.8 | 98.5 / 92.0 |
+| the same, 32 blocks | 66.8 / 64.0 | 89.1 / 84.5 |
+| 8-entry LUT b64, no FWHT, best setting | 67.2 / 64.3 | 92.9 / 87.2 |
+
+  - The estimate "FWHT fused into the load of x costs 0.3-0.5 us per layer" was wrong: every block of every expert repeats it (~350 instructions per lane against 256 weights of work). As one launch per layer it costs 5.4-7.2 us.
+  - Scales of a row first, then the nibbles (16-byte loads) is 3-5 us faster than 136-byte blocks. Half of the weights through I2F, half through PRMT is the best mix.
+  - The LUT kernel did not reproduce the CPU reference (not debugged, format not chosen): its times are for the instruction mix only.
+- **Server, real weights** (`bench/q40b64-retype.cpp`: the IQ4_XS values rounded to `Q4_0 b64`, no GPTQ, relative squared error 0.0088 on top of IQ4_XS; kernels `bench/q40b64.diff`; `bench/ab274.sh`, one run each, 400k setup):
+
+| | IQ4_XS | `Q4_0 b64` |
+|---|---|---|
+| ms per round, two drafts (1.39 / 1.38 drafted) | 24.8 (24.6-24.8 in five runs) | **24.1** |
+| ms per round, one draft | 21.9 | **21.5** |
+| `llama-bench` tg128, t/s | 56.75, 56.74 | 57.41, 57.54 (+1.3 %) |
+| `llama-bench` pp4096, t/s | 475.3, 471.2 | 476.3, 473.4 (+0.35 %, noise) |
+
+  - The texts differ (other weights), so t/s of the server depends on the acceptance; compare ms per round. At equal acceptance about +2 to +2.8 %.
+  - **Prompts: the promised +4-7 % is not there.** The unpacking of the weights is not what the grouped GEMM waits for.
+  - With FWHT ~0.3-0.4 ms per round would remain (est. from the microbenchmark): below the 0.5 ms gate.
+- **Verdict:** GO for `Q4_0 b64` + GPTQ **without** FWHT, if its quality holds. That variant was never measured on Colab. The only pair with and without FWHT is the LUT: +8 % output error without FWHT.
+
+### Closed: 32 blocks per expert and 2 rows for IQ4_XS (`bench/ab273.sh`, 2026-12-30)
+- 1-6 us per launch faster in the microbenchmark (table above), same texts, but 83.46 / 83.37 against 83.41 / 83.33 / 83.14 t/s in the server: noise. Not integrated.
+
 ### Colab L4 Nightly Gate (2026-12-30, 6h 24m): `C2` (`FWHT-256 + Q4_0 b64` GPTQ **GO**), `C3` (parked), `C4` (**CLOSED**), `C1` (done)
 - Archive `kepler_night_2026-12-30.zip` (`Mix-33G`, KLD/dNLL x10^-3, noise = 268 flipped LSBs).
 - **Task 2 (`C2-Gate`, `gate/up` layers 16-23 vs F16 ref, 64 docs, delta vs `IQ4_XS`, negative = better):**

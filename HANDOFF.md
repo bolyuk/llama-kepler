@@ -55,12 +55,9 @@ server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55,
   (~80 MiB left). v3 with 2 drafts is still 2.4-3.4 % behind on it: closed.
 
 ## Next, in order (handoff for next session)
-1. **Top priority — `C2-K40` microbench gate (`COLAB-PLAN.md` Step 1, ~15-20 min on rig, 0 Colab units):**
-   - Nightly Colab L4 (`2026-12-30`, `kepler_night_2026-12-30.zip`) proved **pure GPTQ `FWHT-256 + Q4_0 b64`** on `gate/up` layers 16-23 **strictly beats `IQ4_XS` in quality** (free routing median `2.192` vs `2.386`, trimmed `19.01` vs `19.94`, dNLL `-6.2 ± 2.7`; no QAT needed) at **`0 B` extra VRAM** (`136 B / 256 = 4.25 bpw`). `down` `Q5_K` -> 4-bit **CLOSED**; `C4` sparsity **CLOSED**; `C1` custom `imatrix` **DONE** (ties `IQ4_XS`); `C3` HC `r=160/128` **PARKED** (local distillation plateaus at `-27..30 %` KLD; needs full PyTorch end-to-end KL).
-   - **First check before spending Colab units on all 24 layers:** boot rig, stop `llama-server`, write cold-I-cache `bench_q40b64.cu` comparing `kx_glu<IQ4_XS>` vs `kx_glu<FWHT-256 + Q4_0 b64>` (1 `PRMT/wt` `KG_NIB2F`, `0 I2F`, `0 dmin`, fused 8-step warp-shuffle FWHT-256 on `x`, `STACK:0 LOCAL:0`) on K40m & K40c (`NT=2/3`), plus quick `LUT b64` check.
-   - **Same rig boot:** also run `A53` microbench (`kepler_hc_site_q8r<3>` 1024-thread block + shrinking `hc_site<2,2,true>` from `14.8 KB` toward `8-10 KB` cold I-cache).
-2. **If `bench_q40b64.cu` confirms `>= 0.50 ms/round` across 24 layers (est. `-0.55..-0.95 ms/r` = `+2.0-3.5 t/s` decode + `+4-7 %` prefill):**
-   - Run full 24-layer `gate_exps` + `up_exps` GPTQ (`FWHT-256 + Q4_0 b64`, scripts `g/fit.py` + `g/rq.py`) on Colab (~3 h L4 / ~45 min A100), verify full-model KLD/QA, then implement `kx_glu<Q4_0_b64>` + `kepler_mmid_gemm` + loader and pass `fulltest.sh` 17/17.
+1. **C2:** the speed gate is done (RESULTS, C2-K40): `Q4_0 b64` saves 0.4-0.7 ms per round **only without FWHT**, prompts stay the same. Waiting for the Colab
+   quality gate of `Q4_0 b64` + GPTQ without FWHT, layers 16-23 (`COLAB-PLAN.md` step 2a, owner's yes). Then all 24 layers, loader and kernels (`bench/q40b64.diff`), full test.
+2. **A53** microbenchmark: `kepler_hc_site_q8r<3>` with 1024 threads, less code in `hc_site<2,2,true>`. A gain in a microbenchmark below ~0.1 ms per round does not show in the server (`bench/ab273.sh`).
 3. **Very last (owner only):** VBIOS Core OC (`875 -> 1000-1025 MHz`, GDDR5 `3004 MHz`, checklist in `PLAN.md`).
 4. Compare KLD with the noise floor of the text (RESULTS, "Noise floor"): below ~0.005 a mean says nothing on our text; use the median too.
 

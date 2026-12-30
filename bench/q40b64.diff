@@ -1,0 +1,110 @@
+diff --git a/ggml/src/ggml-cuda/kepler-gemv.cu b/ggml/src/ggml-cuda/kepler-gemv.cu
+index 54e2f30..968c47c 100644
+--- a/ggml/src/ggml-cuda/kepler-gemv.cu
++++ b/ggml/src/ggml-cuda/kepler-gemv.cu
+@@ -1567,6 +1567,48 @@ static __global__ void __launch_bounds__(NW*32, MINB) kx_down(const kg_args a) {
+     }
+ }
+ 
++// Q4_0 b64 (KG_Q40B64=1): the iq4_xs experts of the file hold q4_0 weights with an F16 scale per 64, row of 2048 = 32 scales, then 1024 bytes of nibbles
++// (bench/q40b64-retype.cpp). 32 weights per lane: words w.x..w.w, low nibbles of a word = weights 8w..8w+3, high = 8w+4..8w+7. Half of them through I2F
++static bool kg_q40b64() { static const bool en = getenv("KG_Q40B64") && atoi(getenv("KG_Q40B64")) != 0; return en; }
++template <int RP, int MINB>
++static __global__ void __launch_bounds__(64, MINB) kx_glu_q40(const kg_args a) {
++    constexpr int R = 2*RP;
++    __shared__ float red[2][2][R];
++    const int tid = threadIdx.x, lane = tid & 31, seg = tid;
++    const char * W, * W2; const float * xb; float * y;
++    if (!kg_channel(a, W, xb, y, &W2)) { for (int i = blockIdx.x*64 + tid; i < a.nrows; i += gridDim.x*64) y[i] = 0.0f; return; }
++    float4 xv[8]; float op = 0.0f, oi = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) { xv[i] = __ldg((const float4 *) (xb + 32*seg) + i); op += xv[i].x + xv[i].y; oi += xv[i].z + xv[i].w; }
++    const float off = 136.0f*op + 8.0f*oi; // KG_NIB2F: 0.5 + q/256
++    const uint32_t bo = 64 + 16*seg, so = 2*(seg >> 1); int buf = 0;
++    for (int row0 = blockIdx.x*RP; row0 < a.nrows; row0 += gridDim.x*RP) {
++        uint4 q[R]; uint32_t sc[R]; float acc[R];
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++            const char * p = (r >= RP ? W2 : W) + (uint32_t) min(row0 + r % RP, a.nrows - 1)*(uint32_t) a.row_stride;
++            q[r] = __ldg((const uint4 *) (p + bo)); sc[r] = __ldcg((const unsigned short *) (p + so));
++        }
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++            const uint32_t qq[4] = {q[r].x, q[r].y, q[r].z, q[r].w}; float sp = 0.0f, si = 0.0f;
++#pragma unroll
++            for (int w = 0; w < 4; ++w) {
++                const uint32_t t0 = qq[w] & 0x0F0F0F0Fu, t1 = (qq[w] >> 4) & 0x0F0F0F0Fu; const float4 A = xv[2*w], C = xv[2*w + 1];
++                sp = fmaf(KG_NIB2F(t0, 0), A.x, sp); sp = fmaf(KG_NIB2F(t0, 1), A.y, sp); si = fmaf(kg_cvt_u8<2>(t0), A.z, si); si = fmaf(kg_cvt_u8<3>(t0), A.w, si);
++                sp = fmaf(KG_NIB2F(t1, 0), C.x, sp); sp = fmaf(KG_NIB2F(t1, 1), C.y, sp); si = fmaf(kg_cvt_u8<2>(t1), C.z, si); si = fmaf(kg_cvt_u8<3>(t1), C.w, si);
++            }
++            acc[r] = __half2float(__ushort_as_half((unsigned short) sc[r]))*fmaf(256.0f, sp, si - off);
++        }
++        kx_reduce<R, 32>(acc, lane);
++        if (lane % (32/R) == 0) red[buf][tid >> 5][lane/(32/R)] = acc[0];
++        __syncthreads();
++        if (tid < RP && row0 + tid < a.nrows)
++            y[row0 + tid] = kg_swiglu(red[buf][0][RP + tid] + red[buf][1][RP + tid], red[buf][0][tid] + red[buf][1][tid]);
++        buf ^= 1;
++    }
++}
++
+ static bool kg_launch_xreg(const kg_args & a, const ggml_type type, const bool glu, const int channels, cudaStream_t stream) {
+     static const bool en = !getenv("KG_XREG") || atoi(getenv("KG_XREG")) != 0;
+     if (!en || a.ids == nullptr || a.nb != (glu ? 8 : 1)) {
+@@ -1575,7 +1617,10 @@ static bool kg_launch_xreg(const kg_args & a, const ggml_type type, const bool g
+     if (glu) {
+         const dim3 grid(min(64, a.nrows), channels);
+         switch (type) {
+-            case GGML_TYPE_IQ4_XS: kx_glu<0, 1, 12><<<grid, 64, 0, stream>>>(a); return true;
++            case GGML_TYPE_IQ4_XS:
++                if (kg_q40b64()) kx_glu_q40<2, 12><<<dim3(min(32, a.nrows), channels), 64, 0, stream>>>(a);
++                else kx_glu<0, 1, 12><<<grid, 64, 0, stream>>>(a);
++                return true;
+             case GGML_TYPE_Q4_K:   kx_glu<1, 2, 12><<<grid, 64, 0, stream>>>(a); return true;
+             default: return false;
+         }
+@@ -5391,6 +5436,7 @@ void ggml_cuda_kepler_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         }
+         return;
+     }
++    GGML_ASSERT(!(kg_q40b64() && src0->type == GGML_TYPE_IQ4_XS && dst->op == GGML_OP_MUL_MAT_ID) && "q4_0 b64 experts: only the fused GLU reads them");
+     if (dst->op == GGML_OP_MUL_MAT_ID && kg_launch_xreg(a, src0->type, false, channels, ctx.stream())) {
+         return;
+     }
+@@ -5597,6 +5643,9 @@ static __device__ __forceinline__ void km_load(const char * __restrict__ row, co
+         const uint2 qa = __ldg((const uint2 *) (blk + 8 + 16*j)), qb = __ldg((const uint2 *) (blk + 16 + 16*j));
+         r.h = make_uint4(hd.x, hd.y, 0, 0);
+         r.q = make_uint4(qa.x, qa.y, qb.x, qb.y); // all 16 bytes: low nibbles = weights 0..15, high = 16..31
++    } else if constexpr (type == GGML_TYPE_Q4_0) { // q4_0 b64, see kg_q40b64
++        const uint2 q = __ldg((const uint2 *) (row + 64 + 16*kc + 8*half));
++        r.q = make_uint4(q.x, q.y, 0, 0); r.h.x = __ldg((const unsigned short *) (row + 2*(kc >> 1)));
+     }
+ }
+ 
+@@ -5638,6 +5687,14 @@ static __device__ __forceinline__ void km_deq16(const km_raw & r, const int kc,
+                 w[4*i + k] = dl * (float) (int8_t) (v >> (8*k));
+             }
+         }
++    } else if constexpr (type == GGML_TYPE_Q4_0) {
++        const float d = __half2float(__ushort_as_half((unsigned short) r.h.x)), o = -8.0f*d;
++        const uint32_t qq[2] = {r.q.x, r.q.y};
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const uint32_t v = (i & 1 ? qq[i >> 1] >> 4 : qq[i >> 1]) & 0x0F0F0F0Fu;
++            w[4*i + 0] = fmaf(d, kg_cvt_u8<0>(v), o); w[4*i + 1] = fmaf(d, kg_cvt_u8<1>(v), o); w[4*i + 2] = fmaf(d, kg_cvt_u8<2>(v), o); w[4*i + 3] = fmaf(d, kg_cvt_u8<3>(v), o);
++        }
+     }
+ }
+ 
+@@ -6128,7 +6185,10 @@ void ggml_cuda_kepler_mmid(ggml_backend_cuda_context & ctx, const ggml_tensor *
+     switch (src0->type) {
+         case GGML_TYPE_Q4_K:   kepler_mmid_gemm<GGML_TYPE_Q4_K>  <<<grid, 256, 0, stream>>>(KM_ARGS); break;
+         case GGML_TYPE_Q5_K:   kepler_mmid_gemm<GGML_TYPE_Q5_K>  <<<grid, 256, 0, stream>>>(KM_ARGS); break;
+-        case GGML_TYPE_IQ4_XS: kepler_mmid_gemm<GGML_TYPE_IQ4_XS><<<grid, 256, 0, stream>>>(KM_ARGS); break;
++        case GGML_TYPE_IQ4_XS:
++            if (kg_q40b64()) kepler_mmid_gemm<GGML_TYPE_Q4_0><<<grid, 256, 0, stream>>>(KM_ARGS);
++            else kepler_mmid_gemm<GGML_TYPE_IQ4_XS><<<grid, 256, 0, stream>>>(KM_ARGS);
++            break;
+         default: GGML_ABORT("fatal error");
+     }
+ #undef KM_ARGS
