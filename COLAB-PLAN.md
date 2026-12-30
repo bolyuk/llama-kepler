@@ -35,6 +35,16 @@ Archive: `kepler_night_2026-12-30.zip` (scripts `g/fit.py`, `g/rq.py`, `g/down.p
 | **3. `C2-Runtime`** | `Q4_0 b64` kernels + tensor type | **gpu-rig, done 2026-12-30 (0160), 17/17** | `STACK:0 LOCAL:0`, `0 MiB` extra VRAM, `fulltest.sh` 17/17 PASS + KLD/QA parity. New weights in production need the owner's word. |
 | **Parked: `C3`** | **`hc_down`/`hc_up` `r=160/128` via full end-to-end PyTorch KL distillation** | **Colab A100** (~60-120 units) | Only revisit after `C2` (and only if a full PyTorch Qwen4-35B forward/backward KL loop is built; local per-site training is insufficient). |
 
+### Task 2c in detail (not started, needs the owner's yes for the session)
+1. Same method, tools and row format as 2b: `Q4_0 b64`, GPTQ, no FWHT, scales in F16, about half of them negative. Layers 24-39, `ffn_gate_exps` and `ffn_up_exps`.
+2. Collect the Hessians with layers 0-23 already in the new format (the v2 files, in production since 2026-12-30).
+3. Compare with the present file: layers 0-23 new in both, 24-39 `Q4_K` against `Q4_0 b64`; reference = 24-39 in F16. 64 documents, frozen and free routing, median / trimmed 99 % / mean KLD and dNLL.
+4. **128 documents for JSON:** 2b left +25 +- 15 of dNLL there, 64 documents cannot settle it.
+5. PASS: median and trimmed KLD not worse than `Q4_K` in both modes. If only some layers lose, report the error per layer: a mix of both formats is possible, the type is per tensor.
+6. Output: one archive per layer with SHA-256 per tensor, as in 2b.
+
+`down` of layers 0-23 (`Q4_0 b32`) comes only after a kernel has shown a gain on the K40s.
+
 ## Closed on Colab (do not re-run)
 - `R7` (`DFlash2` width 2-3): `p12 = 48.9 %` (< 50 % break-even), Russian `48 %` -> **CLOSED** (2026-12-29).
 - `A12` (RTN `FWHT-256 + Q4_0 b64 / Q4_1 b128`): worse KLD than `IQ4_XS` -> **CLOSED** for RTN (superseded by **GPTQ `C2`** above).
