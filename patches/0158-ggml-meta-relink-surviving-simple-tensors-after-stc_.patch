@@ -1,0 +1,114 @@
+From e498ef3232a20ae0c883e3cb647c41cf04d9639c Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 30 Dec 2026 05:14:12 +0100
+Subject: [PATCH] ggml-meta: relink surviving simple tensors after stc_compute
+ eviction
+
+---
+ ggml/src/ggml-backend-meta.cpp | 80 ++++++++++++++++++++++++++++++----
+ 1 file changed, 72 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 060247c..530ea67 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -2567,9 +2567,80 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+         size_t n_subgraphs  = 0;
+         size_t max_tmp_size = 0;
+ 
++        // When a cached graph (e.g. decode_cache kept across long prefills) survives while its views
++        // in a shared meta buffer (KV/indexer/recurrent) were evicted from stc_compute, re-initialize
++        // missing views bottom-up (view_src & src before consumer) into the clean next compute slot,
++        // then relink src/view_src pointers on surviving compute tensors so none point into recycled slots.
++        auto ensure_simple = [&](auto && self, ggml_tensor * t, int depth) -> void {
++            if (t == nullptr || depth > 8 || !ggml_backend_buffer_is_meta(t->buffer)) {
++                return;
++            }
++            if (ggml_backend_meta_buffer_simple_tensor(t, 0) != nullptr) {
++                return;
++            }
++            if (t->view_src != nullptr && t->view_src != t) {
++                self(self, t->view_src, depth + 1);
++            }
++            for (int s = 0; s < GGML_MAX_SRC; s++) {
++                if (t->src[s] != nullptr && t->src[s] != t) {
++                    self(self, t->src[s], depth + 1);
++                }
++            }
++            if (ggml_backend_meta_buffer_simple_tensor(t, 0) == nullptr) {
++                ggml_backend_meta_buffer_init_tensor(t->buffer, t);
++            }
++        };
++        for (int i = 0; i < cgraph->n_leafs; i++) {
++            ensure_simple(ensure_simple, cgraph->leafs[i], 0);
++        }
++        for (int i = 0; i < cgraph->n_nodes; i++) {
++            ggml_tensor * node = cgraph->nodes[i];
++            if (ggml_backend_buffer_is_meta(node->buffer)) {
++                ensure_simple(ensure_simple, node, 0);
++            }
++            for (int s = 0; s < GGML_MAX_SRC; s++) {
++                if (node->src[s] != nullptr && node->src[s] != node) {
++                    ensure_simple(ensure_simple, node->src[s], 0);
++                }
++            }
++        }
++
++        auto relink_simple = [&](ggml_tensor * t, size_t j) -> ggml_tensor * {
++            ggml_tensor * t_ij = ggml_backend_meta_buffer_simple_tensor(t, j);
++            GGML_ASSERT(t_ij != nullptr);
++            if (t->view_src != nullptr && t->view_src != t && ggml_backend_buffer_is_meta(t->view_src->buffer)) {
++                ggml_tensor * vs = ggml_backend_meta_buffer_simple_tensor(t->view_src, j);
++                GGML_ASSERT(vs != nullptr);
++                if (t_ij->view_src != vs) {
++                    t_ij->view_src = vs;
++                    t_ij->data = (char *) vs->data + t_ij->view_offs;
++                    if (vs->buffer != nullptr) {
++                        t_ij->buffer = vs->buffer;
++                        ggml_backend_buffer_init_tensor(vs->buffer, t_ij);
++                    }
++                }
++            }
++            for (int s = 0; s < GGML_MAX_SRC; s++) {
++                if (t->src[s] != nullptr && t->src[s] != t && ggml_backend_buffer_is_meta(t->src[s]->buffer)) {
++                    ggml_tensor * ts = ggml_backend_meta_buffer_simple_tensor(t->src[s], j);
++                    GGML_ASSERT(ts != nullptr);
++                    if (t_ij->src[s] != ts) {
++                        t_ij->src[s] = ts;
++                    }
++                }
++            }
++            return t_ij;
++        };
++
+         for (size_t j = 0; j < n_backends; j++) {
+             auto & bcj = backend_ctx->backend_configs[j];
+ 
++            for (int i = 0; i < cgraph->n_leafs; i++) {
++                ggml_tensor * leaf = cgraph->leafs[i];
++                if (ggml_backend_buffer_is_meta(leaf->buffer)) {
++                    relink_simple(leaf, j);
++                }
++            }
+             for (int i = 0; i < cgraph->n_nodes; i++) {
+                 ggml_tensor * node = cgraph->nodes[i];
+                 if (!ggml_backend_buffer_is_meta(node->buffer)) {
+@@ -2580,14 +2651,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                     bcj.nodes[i] = node;
+                     continue;
+                 }
+-                bcj.nodes[i] = ggml_backend_meta_buffer_simple_tensor(node, j);
+-                if (!bcj.nodes[i]) {
+-                    auto * bctx = (ggml_backend_meta_buffer_context *) node->buffer->context;
+-                    bctx->stc_compute_index_next = bctx->stc_compute_index;
+-                    ggml_backend_meta_buffer_init_tensor(node->buffer, node);
+-                    bcj.nodes[i] = ggml_backend_meta_buffer_simple_tensor(node, j);
+-                }
+-                GGML_ASSERT(bcj.nodes[i]);
++                bcj.nodes[i] = relink_simple(node, j);
+             }
+         }
+ 
+-- 
+2.34.1
+

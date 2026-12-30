@@ -3313,6 +3313,22 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **`K=0` skip before `blk.40`:** break-even `p1 < 31.98 %` (already closed in `ab181 <= +0.15 %`).
 - **Lossless cold-KV compression (`KVTC`/`CacheGen`/`PanoSpec`) & cross-layer QSA indexer inheritance:** Hadamard `q8/q4` KV already near max entropy; 3 intervening GDN layers break cross-layer indexer recall.
 
+### 0158 (2026-12-30) & Full Production Test (`0001-0158` deployed): `ggml-backend-meta` relink after `stc_compute` eviction
+- **Bug isolated by `fulltest.sh` `cancel.py` on `0157` (`16/17`, `texts part at char 26`):** `KG_DCACHE_KEEP=0` passed (`texts equal`), `KG_DCACHE_KEEP=1` + `GGML_CUDA_DISABLE_GRAPHS=1` still parted at char 26 (not CUDA graphs). Root cause in `ggml/src/ggml-backend-meta.cpp`: after `> 16` prefill graph reallocs (`N_STC_SLOTS = 16`, `24` reallocs on `cancel.py`'s 30k prompt), `stc_compute` LRU evicted shared KV/indexer/recurrent view slots while `decode_cache`'s private compute buffer survived; on `needs_rebuild`, existing compute `t_ij` skipped `init_tensor` so **`506` `t_ij->src[s]` / `t_ij->view_src` pointers remained dangling into recycled prefill slots** (also slowing `cancel.py` `run(False)` from `84.4` to `78.0 t/s`).
+- **Fix (`patches/0158-ggml-meta-relink-surviving-simple-tensors-after-stc_.patch`):** during `needs_rebuild`, re-initialize missing meta `simple_tensors` bottom-up (`view_src` & `src` before consumer) into the buffer's clean next compute slot, then relink `t_ij->src[s]` and `t_ij->view_src` (`data`/`buffer`) across all surviving `leafs` and `nodes`.
+  - `cancel.py` (30k, 2/3 aborts, `KG_DCACHE_KEEP=1`): **`texts equal`** (`127/152` drafts on both `run(True)` `86.7 t/s` and `run(False)` **`84.4 t/s`** vs `82.4 t/s` with `KG_DCACHE_KEEP=0`).
+- **Full production test (`BIG=2 NMAX=2 CTV=q4_0 SLOT_MIB=250 MMTIER=1 bench/fulltest.sh` on `0158` `e498ef3`, `31m24s`) — 17/17 PASS:**
+  - `pp4096`: `469.32 t/s` (`>= 455`)
+  - **`decode (head_test)`:** **`82.41 t/s`** (`>= 73`; vs `77.28` in `0151`, **`+5.13 t/s` / `+6.64 %`** lossless!)
+  - `repeated prompts`: `13/13`
+  - **`turn of 15 new tokens`:** **`271 ms`** (`<= 350`; vs `294 ms` in `0151`, `-23 ms`)
+  - `long prompt (380k)`: `374 t/s`, `needle 1/1`, `decode after it 64.7 t/s` (`68.57 t/s` steady warm)
+  - `restored checkpoints`: `1/1`; **`aborted prompts (cancel.py)`:** **`1/1`**; `logprobs`: `1/1`; `varied`: `40/40`; `edits slowest`: `106.40 t/s`; `images`: `30/30`
+  - `errors`: `0`, `server still running`: `1`, `peak VRAM`: **`12074 MiB`** (`<= 12150`), `hottest card`: **`76 C`** (`<= 78`).
+- **Live `:8080` production verification (`0158`, `400k`, `-ctv q4_0`, `KG_MMPROJ_TIER=1`, `SLOT_MIB=250`):**
+  - Startup `/health` in `63 s`, idle VRAM **`11509 / 11509 MiB`**, RAM avail **`10161 MiB`**.
+  - `512x384` PNG image: **`1.84 s` prompt (`2.80 s` total wall)**, `71.5 t/s`; post-load VRAM **`11933 / 11839 MiB`**, RAM avail **`9153 MiB`**, temps `61 / 60 C`, `0` server errors.
+
 ### 0157 (A55, 2026-12-30): Keep per-`n_tokens` `decode_cache` across prefill ubatches (`src/llama-context.cpp`)
 - `0067` (`8f3cfd4`) fixed both the `ggml-backend-meta.cpp` `stc_compute` slot-aliasing bug AND added a belt-and-suspenders `reset_decode_cache(false)` on every prefill ubatch (`ubatch.n_tokens > DECODE_CACHE_MAX`), forcing every request/turn to rebuild & re-capture its decode graphs (~100–120 ms overhead). Audit of `llm_graph_params::allow_reuse()`, `llm_graph_input_mem_hybrid::can_reuse()`, `llm_graph_input_qwen4exp_idx::can_reuse()`, and `llm_graph_input_qwen4exp_ple::can_reuse()` confirmed every shape/memory/KV-step/head/rs field is checked (while `memory_update` & `sched_reserve` still call `reset_decode_cache`).
 - Gated behind `KG_DCACHE_KEEP=1` (default ON, `0` disables).

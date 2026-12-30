@@ -1,21 +1,21 @@
-# To test (state 0151, 2026-12-29)
+# To test (state 0158, 2026-12-30)
 
 How to check each open idea. The order of work is in PLAN.md; a confirmed item moves there or to DONE.md, numbers go to RESULTS.md. Checked and closed claims: `research/closed-claims.md`; 2026-12-29 audit breakdown: `research/2026-12-29-audit-notes.md`; post-0151 research & Colab A100 MTP pilot: `research/2026-12-29-post-0151-research.md`.
 Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path sits behind an env switch.
 
-## Open lossless items (`PLAN.md` A50-A53, A46-A48)
-- **A50 — `kepler-kvtier.cu` write-allocate + parallel `K+V` `kt_fill<144>` + `__umulhi` `% n_set` + sink pin — DONE (`0152`, 2026-12-30):**
+## Open lossless items (`PLAN.md` A53)
+- **A50 — `kepler-kvtier.cu` write-allocate + parallel `K+V` `kt_fill<144>` + `__umulhi` `% n_set` + sink pin — DONE & DEPLOYED (`0152`, 2026-12-30):**
   - Landed in `patches/0152-cuda-Kepler-KV-tier-write-allocate-parallel-K-V-fill.patch` (`STACK:0 LOCAL:0`, `0 MiB` extra VRAM, 100 % bit-exact): `head_test` `77.38/77.37 -> 77.73 t/s` (6/6 faster), `T=0` `82.69/82.63 -> 82.85`, `T=0.7` `77.69/77.78 -> 78.04 t/s` (6/6 faster).
-- **A51 — Target & draft `lm_head` fast rescore (`kgs2_rescore_st<4,3>`) — DONE (`0154`, 2026-12-30):**
+- **A51 — Target & draft `lm_head` fast rescore (`kgs2_rescore_st<4,3>`) — DONE & DEPLOYED (`0154`, 2026-12-30):**
   - Landed in `patches/0154-cuda-vectorized-persistent-PRMT-Q6_K-rescore-for-Kep.patch` (`REG:159 STACK:0 LOCAL:0`, 8B smem banks, 18/18 bit-exact hashes): `bench_a51` `-240/-359 us` (`NC=2/3`), `head_test` `78.38 -> 79.19 t/s` (`+1.04 %`), `T=0` `84.66 -> 85.39 t/s`, `T=0.7` `79.20 -> 79.76 t/s` (`KG_TSK_GLOB=512` tested opt-in, within `0.07 t/s` of exact `1920`, kept default `0`).
-- **A52 — `k_qsa_merge` (`0149`) PCIe reduction — DONE (`0155`, 2026-12-30):**
+- **A52 — `k_qsa_merge` (`0149`) PCIe reduction — DONE & DEPLOYED (`0155`, 2026-12-30):**
   - Landed in `patches/0155-cuda-8B-uint2-local-VRAM-mirror-and-fused-sync-in-sh.patch` (`STACK:0 LOCAL:0`, 6x fewer PCIe read txns, `-10` launches/round): standalone `16.6->8.9 / 18.9->9.5 us/layer` (`T=2/3`), 405k steady `66.34 -> 67.98 t/s`.
 - **A53 — `kepler_hc_site_q8r<3>` 1024-thread block + shrink `hc_site<2,2,true>` code size (`14.8 -> ~8-10 KB`):**
   - First gate: cold-I-cache microbench (`sitephase` / `cold.cuh`) on K40m & K40c, 0 spills, bit-exact.
-- **A54 — Deep-chat short turns (`n = 5..64` tokens) without `kt_forget` — DONE (`0156`, 2026-12-30):**
+- **A54 — Deep-chat short turns (`n = 5..64` tokens) without `kt_forget` — DONE & DEPLOYED (`0156`, 2026-12-30):**
   - Landed in `patches/0156-cuda-chunk-short-deep-chat-turns-5.64-tok-through-KV.patch` (`KG_KT_CHUNK_MAX=64`, `0 MiB` VRAM): at 92k `-58..-72 ms` prompt + `+7.4 t/s` warm decode; at 405k `-208..-324 ms` prompt (`-25..-35 %`) + `+3.4..+7.5 t/s` warm decode (`68.57 t/s` steady).
-- **A55 — Keep `decode_cache` across prefill ubatches — DONE (`0157`, 2026-12-30):**
-  - Landed in `patches/0157-context-keep-per-n_tokens-decode_cache-across-prefil.patch` (`KG_DCACHE_KEEP=1`, 100 % bit-exact 19/19 hashes incl. repeated SAM edits): `head_test` `79.13 -> 81.52 t/s` (`+3.02 %`), `10x64-tok` `79.5 -> 89.3 t/s` (`+12.3 %`, `-114 ms/req`). Full 17/17 `fulltest.sh` running now.
+- **A55 — Keep `decode_cache` across prefill ubatches + meta relink — DONE & DEPLOYED (`0157` + `0158`, 2026-12-30):**
+  - Landed in `patches/0157` (`KG_DCACHE_KEEP=1`) + `patches/0158` (`ggml-backend-meta.cpp` relink of surviving compute `src`/`view_src` pointers after `stc_compute` eviction): `head_test` `79.13 -> 81.52 t/s` (`82.41` in fulltest), `10x64-tok` `79.5 -> 89.3 t/s` (`+12.3 %`, `-114 ms/req`), `BIG=2 NMAX=2 CTV=q4_0 SLOT_MIB=250 MMTIER=1 fulltest.sh` **17/17 PASS** (`cancel.py` `texts equal`, `0` errors, `12074 MiB`, `76 C`).
 - **A46 — HISA 2-level F16 QSA indexer / Canopy exact UB / Twindex — CLOSED (2026-12-30):**
   - Evaluated (`eval_a46.cpp`) on `101,189` real 405k pools across all 10 QSA layers: HISA `B=16` recall `84.86 %` (`@8k`) / `93.89 %` (`@16k`), `B=8` `90.62 %` (RoPE destroys spatial locality); Canopy exact lossless UB lets `100.00 %` of super-pools survive (`0.00 %` pruned); 1-bit `86.25 %`; 2-bit Lloyd `@8k` `99.71 %` (lossy, `+36 MiB/card` for `<= 0.5 ms/r`). Closed.
 - **A47 — 2-bit Frequency-Protected eviction + ECHO intra-layer UVA prefetch — CLOSED (2026-12-30):**

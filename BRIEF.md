@@ -1,4 +1,4 @@
-# llama-kepler in one page (state 2026-12-30, patches 0001-0151; production runs 0151 with 400k, `-ctv q4_0`, GPU-streamed `mmproj`)
+# llama-kepler in one page (state 2026-12-30, patches 0001-0158; production runs 0158 with 400k, `-ctv q4_0`, GPU-streamed `mmproj`)
 
 Compact context for reviewers with a small context window. Full numbers: RESULTS.md, open items: PLAN.md.
 
@@ -16,17 +16,17 @@ Compact context for reviewers with a small context window. Full numbers: RESULTS
   `--spec-type draft-mtp --spec-draft-n-max 1`, `KG_MTP_SKETCH=1 KG_Q8R_EXACT=0`; long context `-c 102400 -ub 1024 --spec-draft-n-ubatch 256`
   with q8_0 K/V for model and draft.
 
-## Numbers (0151, 400k, `-ctv q4_0`, head A1, up to 2 drafts, `KG_MMPROJ_TIER=1`)
-| metric | start (2026-12-15) | now (0151) |
+## Numbers (0158, 400k, `-ctv q4_0`, head A1, up to 2 drafts, `KG_MMPROJ_TIER=1`)
+| metric | start (2026-12-15) | now (0158) |
 |---|---|---|
-| server, MTP, short context (`head_test` / 10-text mean) | 28 (without MTP) | **77.3–79.5 / 85.8–86.0 t/s** |
+| server, MTP, short context (`head_test` / 64-tok short reqs) | 28 (without MTP) | **82.4 / 89.3 t/s** |
 | server, MTP, code edits and copies (suffix drafts) | - | **106–115 t/s** |
-| server, MTP, after 98k / 380k prompt | OOM | **74.5 / 65–69 t/s** |
-| prompts, 4k / 98k / 380k, `-ub 1024` | 143 (pp512) | **470–476 / 453 / 376–381 t/s** |
-| 15 new tokens in a chat, time to the answer | - | **0.29 s** |
+| server, MTP, after 98k / 380k–405k prompt | OOM | **74.5+ / 64.7–68.6 t/s** |
+| prompts, 4k / 98k / 380k, `-ub 1024` | 143 (pp512) | **469–476 / 453 / 374–381 t/s** |
+| 15 new tokens in a chat, time to the answer | - | **0.27 s** (`-25..35 %` on deep 405k turns) |
 | back to a 380k chat with `--cache-disk` | - | **9 s** (~1000 s without) |
-| images (`mmproj-F16`, lossless GPU-streamed) | 12.2 s / 69.8 s (CPU) | **1.9–2.4 s** (`512×384`) / **6.9–8.0 s** (`1600×1200`) |
-| context | 32k | **409,600** (K/V in pinned RAM `q8_0/q4_0`, `62k` hot VRAM slots/layer, peak `12069 MiB`) |
+| images (`mmproj-F16`, lossless GPU-streamed) | 12.2 s / 69.8 s (CPU) | **1.84–2.4 s** (`512×384`) / **6.9–8.0 s** (`1600×1200`) |
+| context | 32k | **409,600** (K/V in pinned RAM `q8_0/q4_0`, `62k` hot VRAM slots/layer, peak `12074 MiB`) |
 
 All at 0136 with the stock head. 0137 adds a second draft for the retrained head A1: code, JSON, maths +4-9 %, prose about the same. A round with one draft takes 22.7 ms (2-token verify + draft, 1.76 tokens on average). On the K40m: hyper-connection sites with the exchange 6.9 ms, experts 5.0,
 dense q8 5.4, delta net 1.9, sparse attention ~1.5, draft head 1.7, lm_head 0.8. Only alternating A/Bs compare.
@@ -56,6 +56,6 @@ dense q8 5.4, delta net 1.9, sparse attention ~1.5, draft head 1.7, lm_head 0.8.
   one list of cells as a union, int8 / BF16 wire for decode, partial results written to host memory by the producer kernels, write-combined memory, `cublasGemmEx` (does not run on Kepler), a cubic instead of the iq4_xs codebook.
 
 ## Open (PLAN.md & COLAB-PLAN.md)
-1. Lossless CUDA/runtime queue (`PLAN.md` A50–A55, A46–A48): `kepler-kvtier.cu` write-allocate + parallel K+V `kt_fill` + `__umulhi` (`A50`), fast target `lm_head` rescore + global top-512 (`A51`), `k_qsa_merge` PCIe reduction (`A52`), `hc_site<3>` 1024-thread occupancy (`A53`), deep-chat short-turn no-`kt_forget` (`A54`), `decode_cache` reuse across requests (`A55`), 400k HISA/Canopy indexer recall gate (`A46`).
-2. Colab offline R&D (`COLAB-PLAN.md`): Phase 0 recon (HC SVD spectrum `C3`, 8-layer GPTQ+QAT `C2`, custom v3.5 imatrix `C1`).
+1. Lossless CUDA queue (`PLAN.md` A53): `hc_site<3>` 1024-thread occupancy + shrink `hc_site<2,2,true>` under 8 KiB I-cache (`A50`, `A51`, `A52`, `A54`, `A55`, `A48` landed & deployed in `0152`–`0158`; `A46`, `A47`, `A49` closed by hardware data).
+2. Colab offline R&D (`COLAB-PLAN.md`): Phase 0 recon (`C3` HC SVD rank 160 passed 0.005 KLD gate -> needs QAT/KD; `C4` activation sparsity closed; `C2` GPTQ+QAT & `C1` multi-domain imatrix in progress).
 3. Core clock by VBIOS (`875 -> 1000–1025 MHz`, GDDR5 `3004 MHz`, est. `+8–10 %` decode / `+12–14 %` prefill), owner only, very last.
