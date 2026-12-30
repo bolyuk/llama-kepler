@@ -1,4 +1,4 @@
-# To test (state 0158, 2026-12-30)
+# To test (state 0159, 2026-12-30)
 
 How to check each open idea. The order of work is in PLAN.md; a confirmed item moves there or to DONE.md, numbers go to RESULTS.md. Checked and closed claims: `research/closed-claims.md`; 2026-12-29 audit breakdown: `research/2026-12-29-audit-notes.md`; post-0151 research & Colab A100 MTP pilot: `research/2026-12-29-post-0151-research.md`.
 Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path sits behind an env switch.

@@ -1,0 +1,118 @@
+From c5a41fbd8077aca115e49e8342f5b71dc5a74902 Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 30 Dec 2026 14:28:44 +0100
+Subject: [PATCH] cuda: KV table, no two cells in one row; top-k fallback
+ writes its result
+
+kt_pick_victim (0152) returned an empty way before it looked at the call number. Between the CAS on use[] and the write of tag[] another
+warp saw "empty, claimed in this call", its CAS (now -> now) succeeded, and two cells were copied into the same row: the tag named one of
+them, K and V were a mix of both, and later rounds read them. It happened after every prompt that emptied the table.
+kt_store_wa: rows of one launch mark the ways of their own cells first, then take others.
+k_mb_finish (0155): without the shard, the fallback selection stayed in shared memory, dst was never written.
+Test: bench/ktrace.py, bench/ktrace_main.cu.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/kepler-kvtier.cu | 38 +++++++++++++----------------
+ ggml/src/ggml-cuda/top-k.cu         |  7 +++++-
+ 2 files changed, 23 insertions(+), 22 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-kvtier.cu b/ggml/src/ggml-cuda/kepler-kvtier.cu
+index 6612b66..9353a01 100644
+--- a/ggml/src/ggml-cuda/kepler-kvtier.cu
++++ b/ggml/src/ggml-cuda/kepler-kvtier.cu
+@@ -289,12 +289,12 @@ static __device__ __forceinline__ int kt_pick_victim(
+     for (int w = 0; w < KT_WAYS; ++w) {
+         const int tc = ((const volatile int *) tag)[s + w];
+         const uint32_t u = ((const volatile uint32_t *) use)[s + w];
++        const uint32_t ts = u & KT_TS_MASK;
++        if (ts == now) { continue; } // before the test for an empty way: another warp may have claimed it without having written its tag yet
+         if (tc < 0) {
+             out_bu = u;
+             return s + w;
+         }
+-        const uint32_t ts = u & KT_TS_MASK;
+-        if (ts == now) { continue; }
+         const uint32_t age = (now - ts) & KT_TS_MASK;
+         uint64_t sc;
+         if (use_freq) {
+@@ -450,7 +450,6 @@ static __global__ void kt_store(const char * __restrict__ src, char * dst, const
+ 
+ // Decode write-allocate (n <= 4): writes new K/V row to BOTH pinned host RAM AND hot VRAM table in 1 launch!
+ // Order-independent between K and V: first writer allocates/reuses the tag slot; second writer finds tag==c.
+-// Uses st->fl_now (NOT fl_now+1) so the upcoming kt_lookup (now=fl_now+1) sees a hit and promotes freq/ts.
+ template <typename idx_t, int ROW_BYTES, bool USE_FREQ>
+ static __global__ void kt_store_wa(
+         const char * __restrict__ src, char * host_dst, char * tab_dst,
+@@ -459,35 +458,32 @@ static __global__ void kt_store_wa(
+         int base, int n_set, uint32_t m_inv, uint32_t sh) {
+     const int lane = threadIdx.x & 31;
+     const int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+-    if (r >= n) { return; }
++    if (r >= n) { return; } // never: the launch has n warps
+     const int c = (int) idxs[r];
+     uint4 val;
+     if (lane < ROW_BYTES/16) {
+         val = ((const uint4 *) (src + (size_t) r * ROW_BYTES))[lane];
+         ((uint4 *) (host_dst + (size_t) c * ROW_BYTES))[lane] = val;
+     }
++    // Claims carry the call number of the upcoming kt_lookup. First every row marks the way that already holds its cell (its V, or a
++    // cell that is written again), after the barrier the others take ways without the mark: no two rows of a launch can get the same one.
++    const uint32_t now = (st->fl_now + 1u) & KT_TS_MASK;
++    const int s = kt_mod(c, n_set, m_inv, sh) * KT_WAYS;
+     int slot = -1;
+     if (lane == 0) {
+-        const int s = kt_mod(c, n_set, m_inv, sh) * KT_WAYS;
+-        // 1. Check if cell c already has a slot (either peer K/V just allocated it, or rollback overwrite)
+         for (int w = 0; w < KT_WAYS; ++w) {
+             if (((const volatile int *) tag)[s + w] == c) { slot = s + w; break; }
+         }
+-        if (slot < 0) {
+-            const uint32_t now = st->fl_now & KT_TS_MASK;
+-            // Use sentinel ts = (now + 1) only during CAS? No: n <= 4 consecutive cells never share a set,
+-            // and we want kt_lookup (now = fl_now + 1) to hit it. Set ts = now (distinct from fl_now+1).
+-            for (int tries = 0; tries < KT_WAYS && slot < 0; ++tries) {
+-                uint32_t bu = 0;
+-                const int b = kt_pick_victim(tag, use, s, (now + 1u) & KT_TS_MASK, USE_FREQ, bu);
+-                if (b < 0) { break; }
+-                // Claim with (0 << 30) | now (freshly written, freq=0)
+-                const uint32_t new_u = now ? now : 1u;
+-                if (atomicCAS(&use[b], bu, new_u) == bu) {
+-                    tag[b] = c;
+-                    slot = b;
+-                }
+-            }
++        if (slot >= 0) { use[slot] = (use[slot] & ~KT_TS_MASK) | now; }
++    }
++    __syncthreads();
++    if (lane == 0 && slot < 0) {
++        const uint32_t new_u = USE_FREQ ? (1u << 30) | now : now; // freq 1, as after the first hit of kt_lookup
++        for (int tries = 0; tries < KT_WAYS && slot < 0; ++tries) {
++            uint32_t bu = 0;
++            const int b = kt_pick_victim(tag, use, s, now, USE_FREQ, bu);
++            if (b < 0) { break; }
++            if (atomicCAS(&use[b], bu, new_u) == bu) { tag[b] = c; slot = b; }
+         }
+     }
+     slot = __shfl_sync(0xffffffffu, slot, 0);
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index 5c0b1bb..c7537f3 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -1075,7 +1075,12 @@ static __global__ void k_mb_finish(const float * __restrict__ src, const kg_topk
+     const int n = sc->cnt[row];
+     if (n < k || n > CAP) {
+         kg_fallback_range(src, out_cols, out_hcv, out_lcv, ncols_stride, k_beg, k_end, k);
+-        if (sh_host != nullptr) { __syncthreads(); __threadfence_system(); }
++        __syncthreads();
++        if (sh_host != nullptr) { __threadfence_system(); }
++        if (do_sort) { // the selection is in out_s
++            kg_bitonic_sort_512(out_s, tid, k);
++            if (tid < k) dst[(int64_t) row * k + tid] = out_s[tid];
++        }
+         return;
+     }
+     for (int i = tid; i < n; i += BLOCK_SIZE) {
+-- 
+2.34.1
+

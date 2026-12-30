@@ -3313,6 +3313,31 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **`K=0` skip before `blk.40`:** break-even `p1 < 31.98 %` (already closed in `ab181 <= +0.15 %`).
 - **Lossless cold-KV compression (`KVTC`/`CacheGen`/`PanoSpec`) & cross-layer QSA indexer inheritance:** Hadamard `q8/q4` KV already near max entropy; 3 intervening GDN layers break cross-layer indexer recall.
 
+### 0159: two cells in one row of the KV table (bug of 0152), found in the review of 0148-0158 (2026-12-30, deployed)
+- **Bug (production 0152-0158):** `kt_pick_victim` returned an empty way before it looked at the call number in `use[]`. Between the CAS on `use[]` and the write of `tag[]` a second warp saw "empty, claimed in this call",
+  its CAS (`now -> now`) succeeded, and two cells were copied into the same row. The tag named one of them, K and V were a mix of both, later rounds read them without any error. It needs empty ways, so it came after every prompt that empties the table (> 64 new tokens).
+- `kt_store_wa` had the same hole for new cells of one set (only after deleted parts of a chat). Now each row marks the way of its own cell first, then a barrier, then the others take ways without the mark.
+- `k_mb_finish` (0155): in the fallback without the shard the selection stayed in shared memory and `dst` was never written. Not reachable with the production flags (`KG_QSA_SHARD=45`).
+- **Kernels alone** (`bench/ktrace.py`, 1500 rounds, 1024 cells x 3 queries, 4315 sets): rows with foreign contents K40m 3244 / K40c 3381 -> **0 / 0**, wrong rows read 21 / 9 -> **0 / 0**. 600 rounds with the 15536 sets of production: 370 / 396 -> **0 / 0**.
+- **Server** (`bench/kvrace.sh`, 4 prompts of 18-21k tokens in turn, temperature 0, 500 tokens, 4 rounds): 0158 gave another text in **12 of 12** repeats (they part after 115-1128 characters), 0159 the same text in **12 of 12**.
+  `KG_DCACHE_KEEP=0` and `1` give the same texts with 0159, so 0157 / 0158 are fine.
+- Speed unchanged. `fulltest.sh` (`BIG=2 NMAX=2 CTV=q4_0 SLOT_MIB=250 MMTIER=1`) **17/17**: pp4096 473.7, decode 83.09, turn 269 ms, 380k prompt 377 t/s then 68.0, edits 107.4, images 30/30, 12074 MiB, 76 C. Live on :8080 82.97 t/s.
+- **For later tests:** texts of 0152-0158 after long prompts are not a reference. Any change of `kepler-kvtier.cu` has to pass `ktrace.py` and `kvrace.sh`.
+- The rest of 0148-0158 was read without another finding: shard conditions of index and top-k agree, the merge reads the peer's slot after the wait without `__ldg`, `can_reuse` covers the KV size, head, rs and pool shapes.
+
+### C2 step 2a (Colab L4, 2026-12-30): `Q4_0 b64` + GPTQ without FWHT is not worse than `IQ4_XS` - PASS, small margin
+KLD x1e-3, `gate/up` of layers 16-23, reference = the same tensors in F16, 64 documents. Reported by the Colab session, computed on `(q-8)*d`, not on the K40 kernel.
+
+| routing | | median | trimmed 99 % | mean |
+|---|---|---|---|---|
+| frozen | IQ4_XS | 0.616 | 3.098 | 5.28 |
+| frozen | Q4_0 b64 | **0.573** | **2.967** | 5.29 |
+| free | IQ4_XS | 2.382 | 19.97 | 35.4 |
+| free | Q4_0 b64 | **2.311** | **19.56** | 34.7 |
+
+- Paired differences, frozen: median -0.043 +- 0.010, trimmed -0.131 +- 0.038; free: -0.071 +- 0.023, -0.41 +- 0.26. The gain is in JSON and English; Russian and code are equal within the noise.
+- Output error relative to IQ4_XS: plain rounding 1.53, GPTQ 0.84 (0.74 with FWHT): **GPTQ is required, never ship a rounded file.** About half of the scales are negative, the kernel has to keep the sign (`bench/q40b64.diff` does, the files of `q40b64-retype.cpp` have them too).
+
 ### Closed: A53, hyper-connection site with 1024 threads per block, and cheaper int8 -> float (`bench/hc/hc_site_k.cuh`, `mksitek.py`, `mksiteb.py`, `siteb.sh`, 2026-12-30)
 - **1024 threads** (a thread holds 8 instead of 16 weights, 64 registers, 32 warps per SMX on the K40m): outputs agree to 8e-8, but slower everywhere. us per site, cold, both cards:
 

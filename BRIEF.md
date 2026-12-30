@@ -1,4 +1,4 @@
-# llama-kepler in one page (state 2026-12-30, patches 0001-0158; production runs 0158 with 400k, `-ctv q4_0`, GPU-streamed `mmproj`)
+# llama-kepler in one page (state 2026-12-30, patches 0001-0159; production runs 0159 with 400k, `-ctv q4_0`, GPU-streamed `mmproj`)
 
 Compact context for reviewers with a small context window. Full numbers: RESULTS.md, open items: PLAN.md.
 
