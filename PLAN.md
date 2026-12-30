@@ -1,7 +1,7 @@
 # Plan: open work for Qwen4-35B-A3B on two K40s
 
 Single-model project: anything that helps only this model is in scope. Numbers and negatives: RESULTS.md; patch log: DONE.md; how to check an idea: TOTEST.md;
-all closed rows and the old queue: PLAN-OLD.md. Work through the list without asking between items (owner); push after each finished item. "est." = not measured.
+Colab weight-adaptation / distillation track: COLAB-PLAN.md; all closed rows and the old queue: PLAN-OLD.md. Work through the list without asking between items (owner); push after each finished item. "est." = not measured.
 
 ## Status (2026-12-29, patches up to 0151)
 - `head_test` **77.3–79.5 t/s** (10-text mean **85.8–86.0 t/s** with head A1 & up to 2 drafts); prompts **470–476 t/s**; 98k prompt 453 t/s then **74.5 t/s**; 380k prompt **376–381 t/s** then **64.9–68.9 t/s**; edits and copies **106–115 t/s**; back to a 380k chat in 9 s; **images on GPU (lossless `mmproj-F16`)**: `512x384` in **1.9–2.4 s** (was 12.2 s, `5-6x`), `1600x1200` (996 tok) in **6.9–8.0 s** (was 69.8 s, `9-10x`).
