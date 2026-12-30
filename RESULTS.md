@@ -3313,6 +3313,16 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **`K=0` skip before `blk.40`:** break-even `p1 < 31.98 %` (already closed in `ab181 <= +0.15 %`).
 - **Lossless cold-KV compression (`KVTC`/`CacheGen`/`PanoSpec`) & cross-layer QSA indexer inheritance:** Hadamard `q8/q4` KV already near max entropy; 3 intervening GDN layers break cross-layer indexer recall.
 
+### 0155 (A52) & 0156 (A54) (2026-12-30): `k_qsa_merge` 6x PCIe reduction (`top-k.cu`) & short deep-chat turn chunking (`kepler-kvtier.cu`)
+- **0155 (A52, `top-k.cu`, all kernels `STACK:0 LOCAL:0`):** packs `{col, val}` into 8B `uint2` (`ld.global.cv.v2.u32`), mirrors each card's own half in `80 KiB` local VRAM so `k_qsa_merge` reads ONLY peer's half over PCIe (6x fewer PCIe read txns), and folds `k_qsa_sync` into `k_qsa_merge` (`-10` launches/round; `ctr_dev[0]` advanced once in `k_mb_sample` `row==0 && tid==0`).
+  - Standalone 2-GPU `bench_a52_2gpu`: `T=2` `16.60 ->` **`8.92 us/layer`** (`1.86x`), `T=3` `18.85 ->` **`9.52 us/layer`** (`1.98x`).
+- **0156 (A54, `kepler-kvtier.cu`, `KG_KT_CHUNK_MAX=64`, `KG_KT_CHUNK_MIN_KV=8192`, `0` disables):** processes short user turns / tool calls (`5 <= nq <= 64` at `n_kv >= 8192`) in 4-query slices through `kt_lookup` + `kt_fill` + `kepler_qsa_dec`, avoiding `kt_forget` and the ~1.6 GB full-layer PCIe copy at 400k while keeping the 62k-slot hot VRAM table warm.
+- **92k deep-chat turns (`run_a52_a54_100k.py`):** `A54` cut prompt latency by **`-58 to -72 ms`** (`warm 459 -> 394 ms`, `26 tok 503 -> 431 ms`, `44 tok 609 -> 551 ms`, `57 tok 656 -> 598 ms`, `36 tok 557 -> 491 ms`) and kept the hot table warm (`44 tok` 64-tok decode **`64.3 -> 71.7 t/s`**, `-167 ms` wall).
+- **405k deep-chat alternating A/B (`run_360k_suite.py`, `404,750`-tok disk cache reloaded in `11 s`, `base_a / a52_only / a52_a54 / base_b`, `-c 409600 -ctk q8_0 -ctv q4_0`, `NMAX=2`, `headA1`, `SLOT_MIB=250`):**
+  - `base_a` / `base_b` (`0154` baseline): `warm (19 tok)` `1172 / 1356 ms`, `t1 (27 tok)` `799 / 807 ms`, `t3 (57 tok)` `973 / 971 ms` (`62.4 / 58.7 t/s`), `steady (36 tok + 256 gen)` prompt `855 / 857 ms`, decode **`65.15 / 67.53 t/s` (mean `66.34 t/s`)**.
+  - **`a52_only` (`0155`):** `steady` decode **`67.98 t/s`** (`+1.64 t/s` vs baseline mean), `t2` `63.7`, `t3` `63.3 t/s`.
+  - **`a52_a54` (`0155 + 0156`):** `warm` **`943 ms` (`-321 ms`)**, `t1` **`525 ms` (`-278 ms`, `-34.6 %`)**, `t3` **`764 ms` (`-208 ms`) + `68.0 t/s` warm decode (`+7.5 t/s`)**, `steady` prompt **`583 ms` (`-273 ms`, `-31.9 %`) + `68.57 t/s` decode (`-458 ms` wall vs `base_a`)**.
+
 ### 0154 (A51, 2026-12-30): Vectorized persistent `PRMT` `Q6_K` rescore for target & draft `lm_head` sketches (`kepler-gemv.cu`)
 - Replaced scalar `I2F` `kgs2_rescore` (`5,760` blocks at `NC=3`, re-reading `x` 1,920x/token) and draft `kgs_rescore` (`240` blocks) with persistent warp-per-row `kgs2_rescore_st<4,3>` (`45` blocks x `4` warps, `REG:159 STACK:0 LOCAL:0`, `SHARED:6720`, 8-byte smem banks, reusing exact `kg_q6_sdec` `PRMT` decoder, double-buffered `uint4 __ldg` row prefetch, `KG_TSK_FAST=1` default ON, `0` disables; also adds opt-in `KG_TSK_GLOB` global top-K via `kgs2_global_topk` `REG:25 STACK:0`, default `0` = exact same 1,920 candidates).
 - **Microbench (`bench_a51`, K40m / K40c, exact `ncand=1920`, `diff=2.4-2.8e-4`):**

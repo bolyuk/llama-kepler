@@ -1,0 +1,99 @@
+From 21cd59a1a1261c0ab8f825a4f2731a8abec42d9d Mon Sep 17 00:00:00 2001
+From: Claude <claude@bolyuk.org>
+Date: Wed, 30 Dec 2026 03:28:13 +0100
+Subject: [PATCH] cuda: chunk short deep-chat turns (5..64 tok) through KV-tier
+ hot table without kt_forget
+
+---
+ ggml/src/ggml-cuda/kepler-kvtier.cu | 72 ++++++++++++++++++++---------
+ 1 file changed, 50 insertions(+), 22 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/kepler-kvtier.cu b/ggml/src/ggml-cuda/kepler-kvtier.cu
+index 693de07..6612b66 100644
+--- a/ggml/src/ggml-cuda/kepler-kvtier.cu
++++ b/ggml/src/ggml-cuda/kepler-kvtier.cu
+@@ -557,31 +557,59 @@ bool ggml_cuda_kv_tier_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     d2.src[1] = &k2; d2.src[2] = &v2;
+     const int cc = ggml_cuda_info().devices[ctx.device].cc, il = kt_layer(d, K->data, k_ok), iv = kt_layer(d, V->data, v_ok);
+     GGML_ASSERT(k_ok && !v_ok && il == iv);
+-    if (rows && !dst->src[3] && dst->src[0]->ne[3] <= KT_QUERIES && K->ne[2] == 1 &&
++    static const int chunk_max    = getenv("KG_KT_CHUNK_MAX")    ? atoi(getenv("KG_KT_CHUNK_MAX"))    : 64;
++    static const int chunk_min_kv = getenv("KG_KT_CHUNK_MIN_KV") ? atoi(getenv("KG_KT_CHUNK_MIN_KV")) : 8192;
++    const ggml_tensor * Q = dst->src[0];
++    const int nq = (int) Q->ne[3];
++    const bool use_table = rows && !dst->src[3] && !dst->src[4] && K->ne[2] == 1 &&
+         K->nb[1] == (size_t) d->row_k && V->nb[1] == (size_t) d->row_v &&
+-        ggml_nelements(rows) <= KT_STAGE && ggml_is_contiguous(rows) && ggml_cuda_kepler_qsa_dec_supported(dst, cc)) {
+-        const int stride = (int) rows->ne[0], n = (int) ggml_nelements(rows), base = il*d->n_set*KT_WAYS;
+-        static const bool kt_freq = !getenv("KG_KT_FREQ") || atoi(getenv("KG_KT_FREQ")) != 0;
+-        static const bool kt_parv = !getenv("KG_KT_PARV") || atoi(getenv("KG_KT_PARV")) != 0;
+-        if (kt_freq) kt_lookup<true ><<<(n + 255)/256, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, stride, n, base, d->n_set, d->n_set_m, d->n_set_s);
+-        else         kt_lookup<false><<<(n + 255)/256, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, stride, n, base, d->n_set, d->n_set_m, d->n_set_s);
+-        if (d->row_v == KT_ROW_VQ4) {
+-            if (kt_freq) {
+-                if (kt_parv) kt_fill<KT_ROW_VQ4, true,  true ><<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
+-                else         kt_fill<KT_ROW_VQ4, true,  false><<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
+-            } else {
+-                if (kt_parv) kt_fill<KT_ROW_VQ4, false, true ><<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
+-                else         kt_fill<KT_ROW_VQ4, false, false><<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++        ggml_is_contiguous(rows) && ggml_is_contiguous(dst) && nq >= 1 &&
++        (nq <= KT_QUERIES || (nq <= chunk_max && K->ne[1] >= chunk_min_kv)) &&
++        (int64_t) rows->ne[0] * std::min(nq, KT_QUERIES) <= KT_STAGE &&
++        dst->ne[3] == nq && rows->ne[1] == nq && rows->ne[2] == 1 && rows->ne[3] == 1;
++    if (use_table) {
++        const int stride = (int) rows->ne[0], base = il*d->n_set*KT_WAYS;
++        ggml_tensor q_chk = *Q, r_chk = *rows, d_chk = *dst;
++        const int cq0 = std::min(nq, KT_QUERIES);
++        q_chk.ne[3] = cq0; r_chk.ne[1] = cq0; d_chk.ne[3] = cq0;
++        d_chk.src[0] = &q_chk; d_chk.src[1] = &k2; d_chk.src[2] = &v2; d_chk.src[5] = &r_chk;
++        if (ggml_cuda_kepler_qsa_dec_supported(&d_chk, cc)) {
++            static const bool kt_freq = !getenv("KG_KT_FREQ") || atoi(getenv("KG_KT_FREQ")) != 0;
++            static const bool kt_parv = !getenv("KG_KT_PARV") || atoi(getenv("KG_KT_PARV")) != 0;
++            k2.data = d->tk(); v2.data = d->tv();
++            for (int q0 = 0; q0 < nq; q0 += KT_QUERIES) {
++                const int cq = std::min(KT_QUERIES, nq - q0);
++                const int n  = stride * cq;
++                const int * rows_ptr = (const int *) ((const char *) rows->data + (size_t) q0 * rows->nb[1]);
++                if (kt_freq) kt_lookup<true ><<<(n + 255)/256, 256, 0, ctx.stream()>>>(rows_ptr, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, stride, n, base, d->n_set, d->n_set_m, d->n_set_s);
++                else         kt_lookup<false><<<(n + 255)/256, 256, 0, ctx.stream()>>>(rows_ptr, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, stride, n, base, d->n_set, d->n_set_m, d->n_set_s);
++                if (d->row_v == KT_ROW_VQ4) {
++                    if (kt_freq) {
++                        if (kt_parv) kt_fill<KT_ROW_VQ4, true,  true ><<<KT_FILL, 256, 0, ctx.stream()>>>(rows_ptr, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++                        else         kt_fill<KT_ROW_VQ4, true,  false><<<KT_FILL, 256, 0, ctx.stream()>>>(rows_ptr, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++                    } else {
++                        if (kt_parv) kt_fill<KT_ROW_VQ4, false, true ><<<KT_FILL, 256, 0, ctx.stream()>>>(rows_ptr, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++                        else         kt_fill<KT_ROW_VQ4, false, false><<<KT_FILL, 256, 0, ctx.stream()>>>(rows_ptr, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++                    }
++                } else {
++                    if (kt_freq) kt_fill<KT_ROW_K, true,  false><<<KT_FILL, 256, 0, ctx.stream()>>>(rows_ptr, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++                    else         kt_fill<KT_ROW_K, false, false><<<KT_FILL, 256, 0, ctx.stream()>>>(rows_ptr, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++                }
++                CUDA_CHECK(cudaGetLastError());
++                ggml_tensor q_sub = *Q;
++                q_sub.ne[3] = cq;
++                q_sub.data  = (char *) Q->data + (size_t) q0 * Q->nb[3];
++                r2 = *rows;
++                r2.ne[1] = cq;
++                r2.data  = d->out;
++                d2 = *dst;
++                d2.ne[3] = cq;
++                d2.data  = (char *) dst->data + (size_t) q0 * dst->nb[3];
++                d2.src[0] = &q_sub; d2.src[1] = &k2; d2.src[2] = &v2; d2.src[5] = &r2;
++                ggml_cuda_kepler_qsa_dec(ctx, &d2);
+             }
+-        } else {
+-            if (kt_freq) kt_fill<KT_ROW_K, true,  false><<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
+-            else         kt_fill<KT_ROW_K, false, false><<<KT_FILL, 256, 0, ctx.stream()>>>((const int *) rows->data, d->out, d->tag + base, d->use + base, d->claim, d->miss, d->st, base, d->n_set, d->n_set_m, d->n_set_s, (const char *) K->data, (const char *) V->data, d->tk(), d->tv(), d->rows());
++            return true;
+         }
+-        CUDA_CHECK(cudaGetLastError());
+-        r2 = *rows; r2.data = d->out; d2.src[5] = &r2;
+-        k2.data = d->tk(); v2.data = d->tv();
+-        ggml_cuda_kepler_qsa_dec(ctx, &d2);
+-        return true;
+     }
+     // everything else reads the whole layer
+     const size_t nk = ggml_nbytes(K), nv = ggml_nbytes(V);
+-- 
+2.34.1
+

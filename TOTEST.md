@@ -8,12 +8,12 @@ Numbers are `measured` (RESULTS) or `est.` (calculated, not run). Each new path 
   - Landed in `patches/0152-cuda-Kepler-KV-tier-write-allocate-parallel-K-V-fill.patch` (`STACK:0 LOCAL:0`, `0 MiB` extra VRAM, 100 % bit-exact): `head_test` `77.38/77.37 -> 77.73 t/s` (6/6 faster), `T=0` `82.69/82.63 -> 82.85`, `T=0.7` `77.69/77.78 -> 78.04 t/s` (6/6 faster).
 - **A51 — Target & draft `lm_head` fast rescore (`kgs2_rescore_st<4,3>`) — DONE (`0154`, 2026-12-30):**
   - Landed in `patches/0154-cuda-vectorized-persistent-PRMT-Q6_K-rescore-for-Kep.patch` (`REG:159 STACK:0 LOCAL:0`, 8B smem banks, 18/18 bit-exact hashes): `bench_a51` `-240/-359 us` (`NC=2/3`), `head_test` `78.38 -> 79.19 t/s` (`+1.04 %`), `T=0` `84.66 -> 85.39 t/s`, `T=0.7` `79.20 -> 79.76 t/s` (`KG_TSK_GLOB=512` tested opt-in, within `0.07 t/s` of exact `1920`, kept default `0`).
-- **A52 — `k_qsa_merge` (`0149`) PCIe reduction (`est. -0.15..-0.30 ms/r` at 100k-400k, 100 % bit-exact):**
-  - 8B `uint2 {col, val}`, read peer-only over PCIe (keep own half in local VRAM), fold `k_qsa_sync` into `k_qsa_merge`. Gate: 0/61,440 mismatches in `test_qsa_2gpu.cu`, bit-exact 380k A/B.
+- **A52 — `k_qsa_merge` (`0149`) PCIe reduction — DONE (`0155`, 2026-12-30):**
+  - Landed in `patches/0155-cuda-8B-uint2-local-VRAM-mirror-and-fused-sync-in-sh.patch` (`STACK:0 LOCAL:0`, 6x fewer PCIe read txns, `-10` launches/round): standalone `16.6->8.9 / 18.9->9.5 us/layer` (`T=2/3`), 405k steady `66.34 -> 67.98 t/s`.
 - **A53 — `kepler_hc_site_q8r<3>` 1024-thread block + shrink `hc_site<2,2,true>` code size (`14.8 -> ~8-10 KB`):**
   - First gate: cold-I-cache microbench (`sitephase` / `cold.cuh`) on K40m & K40c, 0 spills, bit-exact.
-- **A54 — Deep-chat short turns (`n = 5..80` tokens) without `kt_forget` / full-layer PCIe copy (`est. -0.5..-0.7 s`/turn at 380k):**
-  - First gate: time a 15-token user turn + first 64 decode tokens at 100k and 380k (`turnfix.py` style). Then process `n = 5..64` in chunks of `4` through `kt_lookup`/`kt_fill` (no `kt_forget`, hot table stays warm!). Gate: bit-exact text, clear latency win on 15-64 tok turns at 100k & 380k.
+- **A54 — Deep-chat short turns (`n = 5..64` tokens) without `kt_forget` — DONE (`0156`, 2026-12-30):**
+  - Landed in `patches/0156-cuda-chunk-short-deep-chat-turns-5.64-tok-through-KV.patch` (`KG_KT_CHUNK_MAX=64`, `0 MiB` VRAM): at 92k `-58..-72 ms` prompt + `+7.4 t/s` warm decode; at 405k `-208..-324 ms` prompt (`-25..-35 %`) + `+3.4..+7.5 t/s` warm decode (`68.57 t/s` steady).
 - **A55 — Keep `decode_cache` across requests (`0067` workaround, `est. -0.1 s`/request):**
   - First gate: build new graph alongside cached graph instead of clearing `decode_cache`, diff tensors/nodes/metadata to pinpoint what `can_reuse` missed in `0067`. Never remove the clear without fixing the root cause.
 - **A46 — HISA 2-level F16 QSA indexer (`arXiv:2603.28458`, `est. -0.4..-0.8 ms/r` post-0149 on 380k-400k):**
