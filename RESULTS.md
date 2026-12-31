@@ -3325,6 +3325,20 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **For later tests:** texts of 0152-0158 after long prompts are not a reference. Any change of `kepler-kvtier.cu` has to pass `ktrace.py` and `kvrace.sh`.
 - The rest of 0148-0158 was read without another finding: shard conditions of index and top-k agree, the merge reads the peer's slot after the wait without `__ldg`, `can_reuse` covers the KV size, head, rs and pool shapes.
 
+### A59 (rig, 2026-12-31): text loss of the deployed `q4_0_b64` layers 0-23 against the old IQ4_XS file - no loss of +0.038 on our text, the deployed file stays
+`llama-perplexity`, `-c 2048 -b 512 -ub 512`, both files on the rig, same texts. dNLL = new minus old, paired per block of 2048 tokens, +-1 SE over blocks (`llama-perplexity` scores the second half of each block).
+
+| text | blocks | PPL old | PPL new | dNLL | blocks worse |
+|---|---|---|---|---|---|
+| RU | 19 | 6.6270 | 6.6636 | +0.0055 +- 0.0044 | 11/19 |
+| JSON / tool calls | 40 | 3.5253 | 3.5287 | +0.0010 +- 0.0010 | 22/40 |
+| code | 40 | 1.8598 | 1.8594 | -0.0002 +- 0.0011 | 20/40 |
+| EN | 40 | 5.5662 | 5.5796 | +0.0024 +- 0.0017 | 24/40 |
+| all | 139 | | | +0.0017 +- 0.0009 | 77/139 |
+
+- No single text is outside 2 SE. All together the new file is worse by about 0.2 % PPL, just under 2 SE: if there is a loss, it is ~20 times smaller than the +0.038 of the Colab session. RU is the least certain (19 blocks, up to about +0.015).
+- **Why Colab saw +0.038 is not explained.** Its corpus also has reasoning and math, which were not in this test, and it computes the format in PyTorch, not with the K40 kernel.
+
 ### C2 step 2c / C2+ (Colab A100, 2026-12-31): `Q4_K` -> `Q4_0 b64` in layers 24-39 - FAIL, `Q4_K` stays
 KLD and dNLL x1e-3, new minus `Q4_K`, +-1 SE over documents. Layers 0-23 = the deployed files in both, reference = `gate/up` 24-39 in F16, 64 documents, JSON 128. Reported by the Colab session.
 
@@ -3338,7 +3352,7 @@ KLD and dNLL x1e-3, new minus `Q4_K`, +-1 SE over documents. Layers 0-23 = the d
 - The output error is the same as `Q4_K` on average (0.75-1.14 per layer, mean 1.00), the KLD is not: **equal output error does not mean equal KLD.**
 - The four best layers hold the KLD but fail the JSON rule. Against F16 that mix is only +2.2 / +1.7, because `Q4_K` itself scores 10-11 better than F16 on JSON. Not a pass: the rule was set before.
 - **About the deployed layers 0-23 (step 2b):** on the calibration corpus (agent code, tool calls, reasoning, math, RU, EN) the NLL is 1.908 with them and 1.870 with the old IQ4_XS file (+0.038, 80 blocks of 2048 tokens).
-  Same direction as the free JSON dNLL of 2b (+0.033 between the two files). KLD, JSON and tool tests did not show it. Against F16 it was not measured. To check on the rig: PLAN, A59.
+  Same direction as the free JSON dNLL of 2b (+0.033 between the two files). KLD, JSON and tool tests did not show it. Against F16 it was not measured. Checked on the rig: A59 above, not seen on our text.
 
 ### C2 step 2b (all 24 layers) and patch 0160: `Q4_0 b64` experts work on the rig, +2.8..3.3 % decode - deployed (2026-12-30)
 KLD x1e-3, `gate/up` of layers 0-23 replaced together, reference = the same 48 tensors in F16, 64 documents. Reported by the Colab session, computed on `(q-8)*d`, not on the K40 kernel.

@@ -35,7 +35,7 @@ Colab weight-adaptation / distillation track: COLAB-PLAN.md; all closed rows and
 | **A56** | **limits tuned on short contexts only: `KG_MTP_EVICT_P2` / `KG_MTP_ADAPT` and `KG_KT_CHUNK_MAX` above 64, A/B at 380k** | open, no code, one long session (`research/2026-12-30-review-notes.md`) |
 | A57 | 400k: carry the top-k threshold over from the last round, collect candidates while scoring | open, low: at most ~0.3 ms per round |
 | A58 | images: keep the cuBLAS handle between images, copy the next weights while the card computes | open, measure the handle first |
-| **A59** | text loss of the deployed `q4_0_b64` layers 0-23 against the old IQ4_XS file, same text, both files on the rig | **open, next.** The Colab session saw +0.038 NLL on its calibration corpus. If it holds on our text, the owner decides between +3 % speed and the old file |
+| **A59** | text loss of the deployed `q4_0_b64` layers 0-23 against the old IQ4_XS file, same text, both files on the rig | **closed 2026-12-31: the deployed file stays.** dNLL +0.0017 +- 0.0009 over 139 blocks (RU, JSON, code, EN), the +0.038 of the Colab corpus is not there. Reasoning and math text not tested |
 | A21 | `kepler_gemv_q8r_t2_multi` keeps the loop form that nvcc 11.8 compiled wrongly in 0109 | robustness only, no gain; the current build is bit-identical |
 | A5 | expert dedup for 2-3 tokens | **closed at `NMAX=2`** (2026-12-29): `smem`/`__ldg`/`kx8`/`half2` all slower; bit-exact register `kx_glu_pair<0,10>` (96 regs, 0 spills, `0110` I2F) tied E2E (`79.00` vs `79.10/79.15 t/s`, RESULTS) |
 
