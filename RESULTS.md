@@ -3325,6 +3325,21 @@ error; at most 12063 of 12206 MiB, 73 C. One kernel spills: `kepler_hc_site_q8r<
 - **For later tests:** texts of 0152-0158 after long prompts are not a reference. Any change of `kepler-kvtier.cu` has to pass `ktrace.py` and `kvrace.sh`.
 - The rest of 0148-0158 was read without another finding: shard conditions of index and top-k agree, the merge reads the peer's slot after the wait without `__ldg`, `can_reuse` covers the KV size, head, rs and pool shapes.
 
+### C2 step 2c / C2+ (Colab A100, 2026-12-31): `Q4_K` -> `Q4_0 b64` in layers 24-39 - FAIL, `Q4_K` stays
+KLD and dNLL x1e-3, new minus `Q4_K`, +-1 SE over documents. Layers 0-23 = the deployed files in both, reference = `gate/up` 24-39 in F16, 64 documents, JSON 128. Reported by the Colab session.
+
+| | routing | median | trimmed 99 % | dNLL, 128 JSON |
+|---|---|---|---|---|
+| all 16 layers | frozen | +0.072 +- 0.016 (0.897 -> 0.969) | +0.66 +- 0.08 | +6.6 +- 1.0 |
+| all 16 layers | free | +0.159 +- 0.023 (1.582 -> 1.741) | +0.95 +- 0.13 | +6.2 +- 1.5 |
+| only 26, 37, 38, 39 | frozen | -0.023 +- 0.010 | -0.005 +- 0.033 | +12.3 +- 0.5 |
+| only 26, 37, 38, 39 | free | -0.008 +- 0.012 | -0.04 +- 0.06 | +13.1 +- 0.8 |
+
+- The output error is the same as `Q4_K` on average (0.75-1.14 per layer, mean 1.00), the KLD is not: **equal output error does not mean equal KLD.**
+- The four best layers hold the KLD but fail the JSON rule. Against F16 that mix is only +2.2 / +1.7, because `Q4_K` itself scores 10-11 better than F16 on JSON. Not a pass: the rule was set before.
+- **About the deployed layers 0-23 (step 2b):** on the calibration corpus (agent code, tool calls, reasoning, math, RU, EN) the NLL is 1.908 with them and 1.870 with the old IQ4_XS file (+0.038, 80 blocks of 2048 tokens).
+  Same direction as the free JSON dNLL of 2b (+0.033 between the two files). KLD, JSON and tool tests did not show it. Against F16 it was not measured. To check on the rig: PLAN, A59.
+
 ### C2 step 2b (all 24 layers) and patch 0160: `Q4_0 b64` experts work on the rig, +2.8..3.3 % decode - deployed (2026-12-30)
 KLD x1e-3, `gate/up` of layers 0-23 replaced together, reference = the same 48 tensors in F16, 64 documents. Reported by the Colab session, computed on `(q-8)*d`, not on the K40 kernel.
 

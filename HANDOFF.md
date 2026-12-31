@@ -58,7 +58,7 @@ server MTP 64.65 t/s, server plain 54.87, CLI MTP 6-prompt mean 62.78 (p1 62.55,
 
 ## Next, in order (handoff for next session)
 1. **C2 is done and deployed.**
-   Then C2+ on Colab (`COLAB-PLAN.md` 2c) and A56 (A/B at 380k).
+   C2+ (layers 24-39) failed on Colab, closed. Next: A59 (text loss of the deployed layers against the old file), then A56 (A/B at 380k).
 2. **A53** is closed (RESULTS). A gain in a microbenchmark below ~0.1 ms per round does not show in the server (`bench/ab273.sh`).
 3. **Very last (owner only):** VBIOS Core OC (`875 -> 1000-1025 MHz`, GDDR5 `3004 MHz`, checklist in `PLAN.md`).
 4. Compare KLD with the noise floor of the text (RESULTS, "Noise floor"): below ~0.005 a mean says nothing on our text; use the median too.

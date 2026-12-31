@@ -31,11 +31,11 @@ Archive: `kepler_night_2026-12-30.zip` (scripts `g/fit.py`, `g/rq.py`, `g/down.p
 | **1. `C2-K40`** | K40 speed gate | **gpu-rig, done 2026-12-30** | **GO only WITHOUT FWHT** (RESULTS, C2-K40). Server, real weights rounded to `Q4_0 b64`: round `24.8 -> 24.1 ms` (`NMAX=2`), `21.9 -> 21.5 ms` (`NMAX=1`), prompts unchanged. FWHT-256 on `x` costs 5-7 us per layer and round, which leaves ~0.3-0.4 ms: below the gate. LUT b64 decodes slower than `Q4_0`. |
 | **2a. `C2-Colab` gate** | `Q4_0 b64` + GPTQ without FWHT, `gate/up` layers 16-23 | **Colab L4, done 2026-12-30** | **PASS**, small margin (RESULTS): median KLD 0.573 against 0.616 frozen, 2.311 against 2.382 free. |
 | **2b. `C2-Colab` full** | the same for all 24 `IQ4_XS` layers (0-23), raw codes + scales as arrays | **Colab L4, done 2026-12-30** | **PASS** (RESULTS): median KLD 1.013 against 1.112 frozen, 5.524 against 5.895 free. JSON checked on the rig, equal. |
-| **2c. `C2+`** | the same for `gate/up` of layers 24-39, now `Q4_K` | **Colab L4, open** | Full-model KLD not worse than `Q4_K`. Gain if it passes: about -0.15 / -0.26 ms per round with 2 / 3 tokens, ~80 MiB per card. |
+| **2c. `C2+`** | the same for `gate/up` of layers 24-39, now `Q4_K` | **Colab A100, done 2026-12-31: FAIL** | KLD worse with all 16 layers, JSON dNLL worse with the best four (RESULTS). `Q4_K` stays. |
 | **3. `C2-Runtime`** | `Q4_0 b64` kernels + tensor type | **gpu-rig, done 2026-12-30 (0160), 17/17** | `STACK:0 LOCAL:0`, `0 MiB` extra VRAM, `fulltest.sh` 17/17 PASS + KLD/QA parity. New weights in production need the owner's word. |
 | **Parked: `C3`** | **`hc_down`/`hc_up` `r=160/128` via full end-to-end PyTorch KL distillation** | **Colab A100** (~60-120 units) | Only revisit after `C2` (and only if a full PyTorch Qwen4-35B forward/backward KL loop is built; local per-site training is insufficient). |
 
-### Task 2c in detail (not started, needs the owner's yes for the session)
+### Task 2c in detail (done, FAIL)
 1. Same method, tools and row format as 2b: `Q4_0 b64`, GPTQ, no FWHT, scales in F16, about half of them negative. Layers 24-39, `ffn_gate_exps` and `ffn_up_exps`.
 2. Collect the Hessians with layers 0-23 already in the new format (the v2 files, in production since 2026-12-30).
 3. Compare with the present file: layers 0-23 new in both, 24-39 `Q4_K` against `Q4_0 b64`; reference = 24-39 in F16. 64 documents, frozen and free routing, median / trimmed 99 % / mean KLD and dNLL.
@@ -49,6 +49,7 @@ Archive: `kepler_night_2026-12-30.zip` (scripts `g/fit.py`, `g/rq.py`, `g/down.p
 - `R7` (`DFlash2` width 2-3): `p12 = 48.9 %` (< 50 % break-even), Russian `48 %` -> **CLOSED** (2026-12-29).
 - `A12` (RTN `FWHT-256 + Q4_0 b64 / Q4_1 b128`): worse KLD than `IQ4_XS` -> **CLOSED** for RTN (superseded by **GPTQ `C2`** above).
 - `R7b` (MTP `blk.40` retrain `A1 K=1`, `A2 K=2 1/0.25`, `B EAGLE-3 h2+h20+h37`): all trail deployed `headA1` (`2.397 tok/r`, `p12 = 59.6 %`) -> **CLOSED** (2026-12-30).
+- `C2+` (layers 24-39 `gate/up` `Q4_K` -> `Q4_0 b64`, GPTQ): worse KLD, and worse JSON dNLL with the best four layers -> **CLOSED** (2026-12-31).
 - `C2-down` (layers 32-39 `Q5_K` -> 4-bit): 2x worse KLD -> **CLOSED** (2026-12-30).
 - `C4` (`A17`, 20 % activation sparsity): fails JSON KLD + unviable on Kepler -> **CLOSED** (2026-12-30).
 - `C1` (custom `imatrix_kepler.gguf`): ties current `IQ4_XS` (`-0.03/-0.11`), no re-quant needed -> **DONE** (2026-12-30).

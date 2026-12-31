@@ -35,6 +35,7 @@ Colab weight-adaptation / distillation track: COLAB-PLAN.md; all closed rows and
 | **A56** | **limits tuned on short contexts only: `KG_MTP_EVICT_P2` / `KG_MTP_ADAPT` and `KG_KT_CHUNK_MAX` above 64, A/B at 380k** | open, no code, one long session (`research/2026-12-30-review-notes.md`) |
 | A57 | 400k: carry the top-k threshold over from the last round, collect candidates while scoring | open, low: at most ~0.3 ms per round |
 | A58 | images: keep the cuBLAS handle between images, copy the next weights while the card computes | open, measure the handle first |
+| **A59** | text loss of the deployed `q4_0_b64` layers 0-23 against the old IQ4_XS file, same text, both files on the rig | **open, next.** The Colab session saw +0.038 NLL on its calibration corpus. If it holds on our text, the owner decides between +3 % speed and the old file |
 | A21 | `kepler_gemv_q8r_t2_multi` keeps the loop form that nvcc 11.8 compiled wrongly in 0109 | robustness only, no gain; the current build is bit-identical |
 | A5 | expert dedup for 2-3 tokens | **closed at `NMAX=2`** (2026-12-29): `smem`/`__ldg`/`kx8`/`half2` all slower; bit-exact register `kx_glu_pair<0,10>` (96 regs, 0 spills, `0110` I2F) tied E2E (`79.00` vs `79.10/79.15 t/s`, RESULTS) |
 
@@ -56,7 +57,7 @@ Report for `research/2026-12-26-prompt.md` saved in `research/2026-12-26-report.
 | **A44** Indexer `kpool` `F16 -> int8` (132 B vs 256 B) for 400k | **closed for speed (2026-12-29):** `bench_qsa_idx.cu` @ 380k `T=2` measured `INT8` `197.5 us` vs `F16` `184.6 us` (`-7 %` slower on Kepler due to `I2F`) |
 | A9 V cache in `q4_0` (`q5_0` backup), K stays `q8_0` | **done & deployed (`0150`, 2026-12-29, owner OK):** Colab 32k+98k QA **95/96** (0 regressions; keep KV Hadamard rotation ON); 2x K40 `-c 409600` (`KG_KV_HOST=1`): **`-1.0 GiB` pinned RAM** (`4250 -> 3250 MiB`), **`+31.2 %` hot VRAM slots** (`56,952 -> 74,748`/layer), 40-prompt `draftlog` **`85.79` vs `85.56 t/s`**, 380k 3-depth needles **3/3**, `BIG=2 NMAX=2 CTV=q4_0 fulltest.sh` **17/17 PASS** (`pp4096 476.39`, 380k `381 t/s` -> `65.7 t/s`, `11978 MiB`, `76 C`); `-ctv q8_0` remains 100 % bit-identical to `0149` |
 | A12 / **C2** `gate/up` layers 0-23 `IQ4_XS` -> **`Q4_0 b64` (GPTQ)** (4.25 bpw, no extra VRAM) | **done & deployed (`0160`, 2026-12-30, owner's yes):** Colab 2b passed, patch 0160, full test 17/17, 81.8 -> 84.6 t/s, JSON and tool calls equal (RESULTS) |
-| **C2+** `gate/up` layers 24-39 `Q4_K` -> `Q4_0 b64` (GPTQ) | **open, next Colab task.** Kernel measured: 67.6 -> 58.1 us (2 tokens), 96.1 -> 79.9 (3) per layer = about -0.15 / -0.26 ms per round, ~80 MiB per card free. `Q4_K` is better than `IQ4_XS`, so the quality has to be tested first. Then `down` layers 0-23 (`Q4_0 b32`, no kernel yet) |
+| **C2+** `gate/up` layers 24-39 `Q4_K` -> `Q4_0 b64` (GPTQ) | **closed 2026-12-31: FAIL.** KLD worse with all 16 layers, JSON dNLL worse with the best four (RESULTS, step 2c). `Q4_K` stays. |
 | A17 (`C4`) LaRoSA / TEAL: skip small `|SiLU(gate)*up|` activations | **closed (Colab L4, 2026-12-30):** 20 % exceeds `0.005` on JSON (`5.25` trimmed, `13.9` mean) and 20 % unstructured sparsity cannot speed up Kepler |
 | A13 one cell list for both verify tokens | low: high risk, est. -0.5 ms at 95k |
 | A14 delta net state in FP16 | low; est. -0.25 ms per token |
